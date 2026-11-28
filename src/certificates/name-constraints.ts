@@ -104,7 +104,8 @@
  */
 
 import { readTlv } from "./der.js";
-import { TlsHandshakeError } from "../errors.js";
+import { TlsMalformedExtensionError } from "../errors.js";
+import { NAME_CONSTRAINTS_OID } from "./extension-policy.js";
 import {
     GENERAL_NAME_TAGS,
     formatIpAddress,
@@ -179,6 +180,15 @@ export interface NameConstraints {
 }
 
 /**
+ * Throw the typed malformed-extension error — one helper so every rejection
+ * in this module names the extension OID uniformly
+ * (TlsMalformedExtensionError; BoringSSL's kFailedParsingNameConstraints).
+ */
+function malformed(detail: string): never {
+    throw new TlsMalformedExtensionError(NAME_CONSTRAINTS_OID, detail);
+}
+
+/**
  * Parse the nameConstraints extnValue content (unwrapped OCTET STRING) — the
  * NameConstraints::Parse twin. Throws the typed certificate-phase error on
  * any fault: BoringSSL runs this for EVERY nameConstraints extension in
@@ -190,16 +200,12 @@ export function parseNameConstraints(value: Uint8Array, isCritical: boolean): Na
     //                                 excludedSubtrees [1] OPTIONAL }
     const seq = readTlv(value, 0);
     if (seq.tag !== 0x30) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("nameConstraints: expected NameConstraints SEQUENCE"),
-        });
+        malformed("expected NameConstraints SEQUENCE");
     }
     // "By definition the input was a single NameConstraints sequence, so
     // there shouldn't be unconsumed data" (extension_parser.HasMore()).
     if (seq.end !== value.length) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("nameConstraints: trailing data after the NameConstraints SEQUENCE"),
-        });
+        malformed("trailing data after the NameConstraints SEQUENCE");
     }
     let o = seq.valueStart;
     let permitted: GeneralSubtrees | undefined;
@@ -223,18 +229,12 @@ export function parseNameConstraints(value: Uint8Array, isCritical: boolean): Na
     if (o !== seq.end) {
         // sequence_parser.HasMore() after both optional reads — an element
         // that is neither [0] nor [1] (or an extra one) is the fault.
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("nameConstraints: unexpected element (only [0] permittedSubtrees and [1] excludedSubtrees are allowed)"),
-        });
+        malformed("unexpected element (only [0] permittedSubtrees and [1] excludedSubtrees are allowed)");
     }
     // RFC 5280 §4.2.1.10 via name_constraints.cc:360-366: at least one side
     // MUST be present.
     if (permitted === undefined && excluded === undefined) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(
-                "nameConstraints: empty sequence — RFC 5280 §4.2.1.10 requires permittedSubtrees or excludedSubtrees to be present",
-            ),
-        });
+        malformed("empty sequence — RFC 5280 §4.2.1.10 requires permittedSubtrees or excludedSubtrees to be present");
     }
     const permittedSubtrees = permitted ?? EMPTY_SUBTREES;
     const excludedSubtrees = excluded ?? EMPTY_SUBTREES;
@@ -266,9 +266,7 @@ function parseGeneralSubtrees(value: Uint8Array): GeneralSubtrees {
     // empty [0]/[1] is a parse failure (name_constraints.cc:146-148,
     // `if (!sequence_parser.HasMore()) { return false; }`).
     if (value.length === 0) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("nameConstraints: GeneralSubtrees must have at least one element"),
-        });
+        malformed("GeneralSubtrees must have at least one element");
     }
     const dnsNames: string[] = [];
     const rfc822Names: string[] = [];
@@ -280,9 +278,7 @@ function parseGeneralSubtrees(value: Uint8Array): GeneralSubtrees {
     while (o < value.length) {
         const subtree = readTlv(value, o);
         if (subtree.tag !== 0x30) {
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error("nameConstraints: expected GeneralSubtree SEQUENCE"),
-            });
+            malformed("expected GeneralSubtree SEQUENCE");
         }
         let p = subtree.valueStart;
         const base = readTlv(value, p);
@@ -292,11 +288,9 @@ function parseGeneralSubtrees(value: Uint8Array): GeneralSubtrees {
         // explicit minimum [0] (even the DEFAULT value 0) or a maximum [1] —
         // fails the parse (name_constraints.cc:179-181).
         if (p !== subtree.end) {
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(
-                    "nameConstraints: GeneralSubtree carries minimum/maximum — RFC 5280 §4.2.1.10 requires minimum omitted (DEFAULT 0) and maximum absent",
-                ),
-            });
+            malformed(
+                "GeneralSubtree carries minimum/maximum — RFC 5280 §4.2.1.10 requires minimum omitted (DEFAULT 0) and maximum absent",
+            );
         }
         const parsed = parseGeneralName(value, base, "address-and-netmask", "nameConstraints");
         if (parsed === undefined) {

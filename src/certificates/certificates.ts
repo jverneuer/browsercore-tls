@@ -481,7 +481,7 @@ export function verifyChain(
         //    the first fully valid one, never verify a pair twice.
         const built = buildCertificatePath(chain, trustAnchors, provider, now);
         if (built.kind === "unanchored") {
-            throw new TlsCertificateError(built.reason, built.message);
+            throw new TlsCertificateError(built.reason, built.message, built.details === undefined ? undefined : { details: built.details });
         }
         return Promise.resolve();
     } catch (cause) {

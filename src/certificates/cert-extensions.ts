@@ -12,7 +12,7 @@
  */
 
 import { readTlv, peekTag, parseOid } from "./der.js";
-import { TlsHandshakeError } from "../errors.js";
+import { TlsHandshakeError, TlsMalformedExtensionError } from "../errors.js";
 import type { CertificateExtension } from "./certificate-path.js";
 import { parseGeneralNames, type GeneralNames } from "./general-names.js";
 import { parseNameConstraints, type NameConstraints } from "./name-constraints.js";
@@ -224,18 +224,20 @@ export function parseExtensionsBlock(buf: Uint8Array, start: number, _end: numbe
 export function parseExtendedKeyUsage(value: Uint8Array): readonly string[] {
     const seq = readTlv(value, 0);
     if (seq.tag !== 0x30) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(`expected extendedKeyUsage SEQUENCE, got tag 0x${seq.tag.toString(16)}`),
-        });
+        throw new TlsMalformedExtensionError(
+            EXTENDED_KEY_USAGE_OID,
+            `expected extendedKeyUsage SEQUENCE, got tag 0x${seq.tag.toString(16)}`,
+        );
     }
     const oids: string[] = [];
     let o = seq.valueStart;
     while (o < seq.end) {
         const oidTlv = readTlv(value, o);
         if (oidTlv.tag !== 0x06) {
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(`expected KeyPurposeId OBJECT IDENTIFIER in extendedKeyUsage, got tag 0x${oidTlv.tag.toString(16)}`),
-            });
+            throw new TlsMalformedExtensionError(
+                EXTENDED_KEY_USAGE_OID,
+                `expected KeyPurposeId OBJECT IDENTIFIER in extendedKeyUsage, got tag 0x${oidTlv.tag.toString(16)}`,
+            );
         }
         oids.push(parseOid(value, oidTlv.valueStart, oidTlv.end));
         o = oidTlv.end;
@@ -278,26 +280,21 @@ export function parseKeyUsage(value: Uint8Array): {
 } {
     const bitString = readTlv(value, 0);
     if (bitString.tag !== 0x03) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("keyUsage: expected a single BIT STRING"),
-        });
+        throw new TlsMalformedExtensionError(KEY_USAGE_OID, "expected a single BIT STRING");
     }
     if (bitString.end !== value.length) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("keyUsage: trailing data after the BIT STRING"),
-        });
+        throw new TlsMalformedExtensionError(KEY_USAGE_OID, "trailing data after the BIT STRING");
     }
     const content = value.subarray(bitString.valueStart, bitString.end);
     const unusedBits = content[0];
     if (unusedBits === undefined) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("keyUsage: BIT STRING without an unused-bits byte"),
-        });
+        throw new TlsMalformedExtensionError(KEY_USAGE_OID, "BIT STRING without an unused-bits byte");
     }
     if (unusedBits > 7 || (content.length === 1 && unusedBits !== 0)) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("keyUsage: BIT STRING unused-bits byte must be 0..7 (and 0 when there is no data byte)"),
-        });
+        throw new TlsMalformedExtensionError(
+            KEY_USAGE_OID,
+            "BIT STRING unused-bits byte must be 0..7 (and 0 when there is no data byte)",
+        );
     }
     const usedBytes = content.subarray(1);
     let allZero = true;
@@ -309,9 +306,10 @@ export function parseKeyUsage(value: Uint8Array): {
     }
     if (allZero) {
         // RFC 5280 §4.2.1.3 — "at least one of the bits MUST be set to 1".
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("keyUsage: BIT STRING is all zero — RFC 5280 §4.2.1.3 requires at least one asserted bit (BoringSSL ParseKeyUsage fails the certificate)"),
-        });
+        throw new TlsMalformedExtensionError(
+            KEY_USAGE_OID,
+            "BIT STRING is all zero — RFC 5280 §4.2.1.3 requires at least one asserted bit (BoringSSL ParseKeyUsage fails the certificate)",
+        );
     }
     // The bits are left-aligned; the real bit 0 is the most significant bit of
     // the first used byte. digitalSignature = bit 0, keyEncipherment = bit 2.
@@ -367,14 +365,10 @@ export interface BasicConstraints {
 export function parseBasicConstraints(value: Uint8Array): BasicConstraints {
     const seq = readTlv(value, 0);
     if (seq.tag !== 0x30) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("basicConstraints: expected a single SEQUENCE"),
-        });
+        throw new TlsMalformedExtensionError(BASIC_CONSTRAINTS_OID, "expected a single SEQUENCE");
     }
     if (seq.end !== value.length) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("basicConstraints: trailing data after the SEQUENCE"),
-        });
+        throw new TlsMalformedExtensionError(BASIC_CONSTRAINTS_OID, "trailing data after the SEQUENCE");
     }
     let o = seq.valueStart;
     let isCa = false;
@@ -385,9 +379,10 @@ export function parseBasicConstraints(value: Uint8Array): BasicConstraints {
             // der::ParseBool: exactly one byte; FALSE is 0x00, DER TRUE is 0xFF.
             const byte = content[0];
             if (content.length !== 1 || (byte !== 0x00 && byte !== 0xff)) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error("basicConstraints: cA BOOLEAN must be exactly one byte, 0x00 or 0xFF (der::ParseBool)"),
-                });
+                throw new TlsMalformedExtensionError(
+                    BASIC_CONSTRAINTS_OID,
+                    "cA BOOLEAN must be exactly one byte, 0x00 or 0xFF (der::ParseBool)",
+                );
             }
             isCa = byte === 0xff;
             o = boolTlv.end;
@@ -403,9 +398,7 @@ export function parseBasicConstraints(value: Uint8Array): BasicConstraints {
     }
     if (o !== seq.end) {
         // "There shouldn't be any unconsumed data in the extension."
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("basicConstraints: unexpected element after cA/pathLenConstraint"),
-        });
+        throw new TlsMalformedExtensionError(BASIC_CONSTRAINTS_OID, "unexpected element after cA/pathLenConstraint");
     }
     return { isCa, pathLenConstraint };
 }

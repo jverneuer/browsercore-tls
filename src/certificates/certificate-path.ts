@@ -217,6 +217,8 @@ export type CertificatePath =
         readonly reason: CertificatePathFailureReason;
         /** Diagnostic for the reported (deepest) failure; names the offender. */
         readonly message: string;
+        /** Structured outcome payload of the deepest failure, if it has one. */
+        readonly details?: Record<string, unknown> | undefined;
         /** The certificate the failure is attributed to. */
         readonly certificate: ParsedCertificate;
         /** Wire index of `certificate` in the server-sent list (leaf is 0). */
@@ -228,13 +230,17 @@ export type CertificatePath =
 /**
  * A structured path-check failure: the discriminated reason plus the fully
  * rendered diagnostic (narrowed to the path-check reasons — the cores never
- * produce "no-anchors", which verifyChain raises before building). Exported
- * because the extension-policy path checks live beside the other checks here
- * and share the shape with their throwing wrappers.
+ * produce "no-anchors", which verifyChain raises before building). `details`
+ * carries the structured outcome payload where one exists (the name-constraint
+ * check puts the discriminated BoringSSL outcome under `nameConstraint`);
+ * undefined otherwise. Exported because the extension-policy path checks live
+ * beside the other checks here and share the shape with their throwing
+ * wrappers.
  */
 export interface PathCheckFailure {
     readonly reason: CertificatePathFailureReason;
     readonly message: string;
+    readonly details?: Record<string, unknown> | undefined;
 }
 
 /**
@@ -247,6 +253,7 @@ export interface PathCheckFailure {
 interface AttemptFailure {
     readonly reason: CertificatePathFailureReason;
     readonly message: string;
+    readonly details?: Record<string, unknown> | undefined;
     readonly depth: number;
     readonly certificate: ParsedCertificate;
     readonly certificateIndex: number;
@@ -370,6 +377,7 @@ export function buildCertificatePath(
             note({
                 reason: invalid.reason,
                 message: invalid.message,
+                details: invalid.details,
                 depth: path.length + 1,
                 certificate: current,
                 certificateIndex: path.length - 1,
@@ -398,6 +406,7 @@ export function buildCertificatePath(
             note({
                 reason: invalid.reason,
                 message: invalid.message,
+                details: invalid.details,
                 depth: path.length + 1,
                 certificate: current,
                 certificateIndex: path.length - 1,
@@ -483,6 +492,7 @@ export function buildCertificatePath(
         kind: "unanchored",
         reason: failure.reason,
         message: failure.message,
+        details: failure.details,
         certificate: failure.certificate,
         certificateIndex: failure.certificateIndex,
         candidateCount: failure.candidateCount,
@@ -687,8 +697,9 @@ function nameConstraintViolationMessage(
  * verify_certificate_chain.cc): the constraints of every certificate ABOVE a
  * path certificate apply to it — the trust anchor's included, because this
  * verifier's anchors are caller-supplied, exactly Chrome's
- * `additional_trust_anchors_with_constraints` which
- * cert_verify_proc_builtin.cc arms with `.WithEnforceAnchorConstraints()` —
+ * `additional_trust_anchors_with_constraints` which Chromium's
+ * net/cert/cert_verify_proc_builtin.cc arms with
+ * `WithEnforceAnchorConstraints` —
  * and NEVER the constraints of the certificate itself (BoringSSL accumulates
  * `name_constraints_list_` in PrepareForNextCertificate and checks the NEXT
  * certificates against it; the root's own name is never checked — "Don't do
@@ -749,6 +760,11 @@ export function pathNameConstraintsError(
                 return {
                     reason: "name-constraint-violation",
                     message: nameConstraintViolationMessage(subjectIndex, subject, holder.description, violation),
+                    // The discriminated BoringSSL outcome rides in the thrown
+                    // error's `details.nameConstraint` (see
+                    // TlsCertificateError) — the caller-matchable form of the
+                    // message text.
+                    details: { nameConstraint: violation },
                 };
             }
         }
@@ -760,7 +776,7 @@ export function pathNameConstraintsError(
 export function checkPathNameConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
     const failure = pathNameConstraintsError(path, anchor);
     if (failure !== undefined) {
-        throw new TlsCertificateError(failure.reason, failure.message);
+        throw new TlsCertificateError(failure.reason, failure.message, failure.details === undefined ? undefined : { details: failure.details });
     }
 }
 

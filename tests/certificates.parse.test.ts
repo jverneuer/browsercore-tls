@@ -29,7 +29,7 @@ import {
     pemToDer,
 } from "../src/certificates/certificates.js";
 import type { Certificate, CertificateChain, TrustAnchor } from "../src/certificates/certificates.js";
-import { TlsHandshakeError } from "../src/errors.js";
+import { TlsHandshakeError, TlsMalformedExtensionError } from "../src/errors.js";
 
 // ---------------------------------------------------------------------------
 // Minimal ASN.1 encoding helpers (test-only).
@@ -477,7 +477,8 @@ describe("extensions block parser errors", () => {
         const ext = wrapSequenceOf(wrapOid("2.5.29.19"), wrapTag(0x04, inner));
         const tail = tailWith(wrapSequence(ext));
         const { der } = makeCertWithTail("example.com", tail);
-        expect(() => parseCertificate(der)).toThrow(/basicConstraints: expected a single SEQUENCE/);
+        expect(() => parseCertificate(der)).toThrow(TlsMalformedExtensionError);
+        expect(() => parseCertificate(der)).toThrow(/expected a single SEQUENCE/);
     });
 
     it("parses a BasicConstraints extension with no BOOLEAN (cA absent)", () => {

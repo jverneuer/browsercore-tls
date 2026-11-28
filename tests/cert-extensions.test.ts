@@ -22,7 +22,8 @@ import {
     parseBasicConstraints,
 } from "../src/certificates/cert-extensions.js";
 import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT, parsePathLenConstraint } from "../src/certificates/ca-constraints.js";
-import { TlsHandshakeError } from "../src/errors.js";
+import { BASIC_CONSTRAINTS_OID, KEY_USAGE_OID, SUBJECT_ALT_NAME_OID } from "../src/certificates/extension-policy.js";
+import { TlsHandshakeError, TlsMalformedExtensionError } from "../src/errors.js";
 
 // ---------------------------------------------------------------------------
 // Minimal ASN.1 encoding helpers (test-only). Kept local so this file is
@@ -234,14 +235,20 @@ describe("parseExtensionsBlock", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseSubjectAltNames", () => {
-    it("throws when the value is not a SEQUENCE", () => {
+    it("throws the typed malformed-extension error when the value is not a SEQUENCE", () => {
         // An INTEGER instead of a SEQUENCE OF GeneralName — BoringSSL
         // GeneralNames::Create's ReadTag(CBS_ASN1_SEQUENCE) fails and
         // ParsedCertificate::Create rejects the certificate
         // (kFailedParsingSubjectAltName); the old lenient empty-list result
         // accepted certificates Chrome rejects.
         const bad = wrapTag(0x02, new Uint8Array([0x00]));
-        expect(() => parseSubjectAltNames(bad)).toThrow(/expected GeneralNames SEQUENCE/);
+        expect(() => parseSubjectAltNames(bad)).toThrow(TlsMalformedExtensionError);
+        try {
+            parseSubjectAltNames(bad);
+        } catch (e) {
+            expect((e as TlsMalformedExtensionError).extensionOid).toBe(SUBJECT_ALT_NAME_OID);
+            expect((e as TlsMalformedExtensionError).message).toMatch(/expected GeneralNames SEQUENCE/);
+        }
     });
 
     it("throws for an empty SEQUENCE (kGeneralNamesEmpty)", () => {
@@ -301,12 +308,20 @@ describe("parseSubjectAltNames", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseKeyUsage", () => {
-    it("throws when the value is not a BIT STRING", () => {
+    it("throws the typed malformed-extension error when the value is not a BIT STRING", () => {
         // An INTEGER instead of a BIT STRING (0x03) — BoringSSL
         // parser.ReadBitString fails and rejects the certificate; the old
-        // lenient all-false result accepted certificates Chrome rejects.
+        // lenient all-false result accepted certificates Chrome rejects. One
+        // typed error for every parse-time value failure (README rule 10):
+        // TlsMalformedExtensionError naming the extension OID.
         const bad = wrapTag(0x02, new Uint8Array([0x00]));
-        expect(() => parseKeyUsage(bad)).toThrow(/keyUsage: expected a single BIT STRING/);
+        expect(() => parseKeyUsage(bad)).toThrow(TlsMalformedExtensionError);
+        try {
+            parseKeyUsage(bad);
+        } catch (e) {
+            expect((e as TlsMalformedExtensionError).extensionOid).toBe(KEY_USAGE_OID);
+            expect((e as TlsMalformedExtensionError).message).toMatch(/expected a single BIT STRING/);
+        }
     });
 
     it("throws for a BIT STRING that is all zero (RFC 5280 §4.2.1.3)", () => {
@@ -348,9 +363,15 @@ describe("parseKeyUsage", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseBasicConstraints", () => {
-    it("throws when the value is not a SEQUENCE", () => {
+    it("throws the typed malformed-extension error when the value is not a SEQUENCE", () => {
         const bad = wrapTag(0x02, new Uint8Array([0x00]));
-        expect(() => parseBasicConstraints(bad)).toThrow(/basicConstraints: expected a single SEQUENCE/);
+        expect(() => parseBasicConstraints(bad)).toThrow(TlsMalformedExtensionError);
+        try {
+            parseBasicConstraints(bad);
+        } catch (e) {
+            expect((e as TlsMalformedExtensionError).extensionOid).toBe(BASIC_CONSTRAINTS_OID);
+            expect((e as TlsMalformedExtensionError).message).toMatch(/expected a single SEQUENCE/);
+        }
     });
 
     it("parses an empty SEQUENCE as cA=false with no pathLenConstraint", () => {

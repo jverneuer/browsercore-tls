@@ -58,7 +58,7 @@ import {
     type TrustAnchor,
 } from "../src/certificates/certificate-path.js";
 import { pemToDer } from "../src/certificates/pem.js";
-import { TlsCertificateError, TlsHandshakeError } from "../src/errors.js";
+import { TlsCertificateError, TlsMalformedExtensionError } from "../src/errors.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
 const crypto = createTestCryptoProvider();
@@ -406,10 +406,15 @@ describe("parseExtendedKeyUsage (RFC 5280 §4.2.1.12 SEQUENCE OF KeyPurposeId)",
         expect(parseExtendedKeyUsage(wrapSequence(new Uint8Array(0)))).toEqual([]);
     });
 
-    it("throws the typed certificate-phase error for a non-OID element (BoringSSL kFailedParsingEku)", () => {
+    it("throws the typed malformed-extension error for a non-OID element (BoringSSL kFailedParsingEku)", () => {
         const value = wrapSequence(concatBytes(wrapOid(SERVER_AUTH_EKU_OID), wrapTag(0x02, new Uint8Array([0x00]))));
-        expect(() => parseExtendedKeyUsage(value)).toThrow(TlsHandshakeError);
-        expect(() => parseExtendedKeyUsage(value)).toThrow(/KeyPurposeId OBJECT IDENTIFIER/);
+        expect(() => parseExtendedKeyUsage(value)).toThrow(TlsMalformedExtensionError);
+        try {
+            parseExtendedKeyUsage(value);
+        } catch (e) {
+            expect((e as TlsMalformedExtensionError).extensionOid).toBe(EXTENDED_KEY_USAGE_OID);
+            expect((e as TlsMalformedExtensionError).message).toMatch(/KeyPurposeId OBJECT IDENTIFIER/);
+        }
     });
 
     it("throws when the value is not a SEQUENCE", () => {

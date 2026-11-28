@@ -109,8 +109,8 @@ export type CertificateFailureReason =
      * `NameConstraints::IsPermittedCert` → `kNotPermittedByNameConstraints`
      * / `kTooManyNameConstraintChecks`, both SEVERITY_HIGH). The message
      * names the constrained certificate (wire index + issuer DN), the
-     * constraint-holding certificate, and the offending name; the `details`
-     * of the thrown error carry the discriminated BoringSSL outcome
+     * constraint-holding certificate, and the offending name; the thrown
+     * error's `details.nameConstraint` carries the discriminated outcome
      * (`excluded` matched an excludedSubtrees entry, `not-permitted` matched
      * no permittedSubtrees entry, `unsupported-name-form` is the critical
      * constraint on a name form this verifier does not process,
@@ -155,11 +155,23 @@ export class TlsMalformedExtensionError extends TlsHandshakeError {
  * `kind` stays the inherited "TlsHandshakeError" (the base pins the literal
  * type; every handshake-phase failure IS a TlsHandshakeError) — `reason` is
  * the discriminator callers match on, via instanceof TlsCertificateError.
+ *
+ * `details` carries the structured outcome payload where one exists — for
+ * `name-constraint-violation` it holds `nameConstraint`, the discriminated
+ * BoringSSL outcome object (kind excluded / not-permitted /
+ * unsupported-name-form / subject-email-unreadable / too-many-checks plus the
+ * offending form and name) — so callers can match on it without parsing
+ * messages. Reasons without a payload carry `{}`.
  */
 export class TlsCertificateError extends TlsHandshakeError {
     public readonly reason: CertificateFailureReason;
+    public readonly details: Record<string, unknown>;
 
-    constructor(reason: CertificateFailureReason, message: string, options?: { cause?: Error }) {
+    constructor(
+        reason: CertificateFailureReason,
+        message: string,
+        options?: { cause?: Error; details?: Record<string, unknown> | undefined },
+    ) {
         // The detail message becomes the cause so TlsHandshakeError renders it
         // into the standard "TLS handshake failed during certificate: …"
         // message AND programmatic access to `.cause.message` stays uniform
@@ -168,6 +180,7 @@ export class TlsCertificateError extends TlsHandshakeError {
         super("certificate", { cause });
         this.name = "TlsCertificateError";
         this.reason = reason;
+        this.details = options?.details ?? {};
     }
 }
 

@@ -21,6 +21,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { validateCertificateChain } from "../src/connection/handshake-messages.js";
 import { pemToDer } from "../src/certificates/pem.js";
+import { TlsCertificateError } from "../src/errors.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
 const crypto = createTestCryptoProvider();
@@ -266,7 +267,35 @@ describe("dNSName excluded subtrees", () => {
     it("accepts a.example.com under excluded;DNS:foo.example.com (excluded elsewhere)", async () => {
         await verify("leaf-a-excluded-foo.pem", ["int-excluded-foo.pem"], "ca.pem", "a.example.com");
     });
+
+    it("carries the discriminated BoringSSL outcome in the error's details.nameConstraint", async () => {
+        // errors.ts's CertificateFailureReason contract: the thrown
+        // TlsCertificateError's `details.nameConstraint` is the discriminated
+        // outcome object (kind + form + name) so callers match on it without
+        // parsing the message text.
+        const error = await verifyChainFailure("leaf-example-excluded-bare.pem", ["int-excluded-bare.pem"], "ca.pem", "example.com");
+        expect(error.details).toEqual({
+            nameConstraint: { kind: "excluded", form: "dNSName", name: "example.com" },
+        });
+    });
 });
+
+/**
+ * Run a chain expected to fail path validation and return the thrown
+ * {@link TlsCertificateError} (for assertions on reason/details beyond the
+ * message).
+ */
+async function verifyChainFailure(leaf: string, intermediates: string[], anchor: string, serverName: string): Promise<TlsCertificateError> {
+    try {
+        await verify(leaf, intermediates, anchor, serverName);
+    } catch (e) {
+        if (e instanceof TlsCertificateError) {
+            return e;
+        }
+        throw new Error(`expected TlsCertificateError, got ${String(e)}`);
+    }
+    throw new Error(`expected the chain ${leaf} to be rejected`);
+}
 
 describe("rfc822 excluded subtrees", () => {
     it("rejects an email SAN under an EXCLUDED rfc822 constraint that is structurally invalid (a@b@c — the fault MATCHES)", async () => {

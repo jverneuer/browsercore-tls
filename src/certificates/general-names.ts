@@ -32,7 +32,7 @@
  */
 
 import { parseOid, readTlv } from "./der.js";
-import { TlsHandshakeError } from "../errors.js";
+import { TlsMalformedExtensionError } from "../errors.js";
 
 /** DER content-encoding of one GeneralName CHOICE arm (RFC 5280 §4.2.1.6). */
 export const GENERAL_NAME_TAGS = {
@@ -51,6 +51,17 @@ export const GENERAL_NAME_TAGS = {
 const IPV4_ADDRESS_SIZE = 4;
 const IPV6_ADDRESS_SIZE = 16;
 
+/**
+ * Throw the typed malformed-extension error. One helper so every rejection in
+ * this module names the extension OID uniformly (TlsMalformedExtensionError) —
+ * the parse-time value faults are kFailedParsingGeneralName /
+ * kFailedParsingSubjectAltName in BoringSSL, which reject the certificate the
+ * same way for every extension.
+ */
+function malformed(oid: string, detail: string): never {
+    throw new TlsMalformedExtensionError(oid, detail);
+}
+
 /** True when every byte of `bytes` is ASCII (BoringSSL string_util::IsAscii). */
 function isAscii(bytes: Uint8Array): boolean {
     for (const byte of bytes) {
@@ -64,9 +75,7 @@ function isAscii(bytes: Uint8Array): boolean {
 function asAsciiText(bytes: Uint8Array, what: string, oid: string): string {
     const textDecoder = new TextDecoder("latin1");
     if (!isAscii(bytes)) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(`${oid}: ${what} is not ASCII (BoringSSL kDnsNameNotAscii / kRFC822NameNotAscii / kURINotAscii reject the certificate at parse time)`),
-        });
+        malformed(oid, `${what} is not ASCII (BoringSSL kDnsNameNotAscii / kRFC822NameNotAscii / kURINotAscii reject the certificate at parse time)`);
     }
     return textDecoder.decode(bytes);
 }
@@ -139,9 +148,7 @@ export function parseGeneralName(
             // non-SEQUENCE Name is the fault.
             const name = readTlv(buf, tlv.valueStart);
             if (name.tag !== 0x30) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(`${oid}: directoryName must carry a Name SEQUENCE element`),
-                });
+                malformed(oid, "directoryName must carry a Name SEQUENCE element");
             }
             // Keep the RDNSequence VALUE (without the outer SEQUENCE tag) —
             // the same form BoringSSL stores in `directory_names`.
@@ -158,20 +165,18 @@ export function parseGeneralName(
                 ? [IPV4_ADDRESS_SIZE, IPV6_ADDRESS_SIZE]
                 : [IPV4_ADDRESS_SIZE * 2, IPV6_ADDRESS_SIZE * 2];
             if (content.length !== expected[0] && content.length !== expected[1]) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(
-                        `${oid}: iPAddress GeneralName must be ${expected[0]} or ${expected[1]} octets ` +
-                            `(got ${content.length}) — BoringSSL kFailedParsingIp rejects the certificate`,
-                    ),
-                });
+                malformed(
+                    oid,
+                    `iPAddress GeneralName must be ${expected[0]} or ${expected[1]} octets ` +
+                        `(got ${content.length}) — BoringSSL kFailedParsingIp rejects the certificate`,
+                );
             }
             if (ipMode === "address-and-netmask" && !isValidNetmask(content.subarray(content.length / 2))) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(
-                        `${oid}: iPAddress netmask must be contiguous 1-bits followed by 0-bits ` +
-                            "(RFC 4632 CIDR; BoringSSL IsValidNetmask)",
-                    ),
-                });
+                malformed(
+                    oid,
+                    "iPAddress netmask must be contiguous 1-bits followed by 0-bits " +
+                        "(RFC 4632 CIDR; BoringSSL IsValidNetmask)",
+                );
             }
             return { kind: "ip", value: content } as const;
         }
@@ -184,12 +189,11 @@ export function parseGeneralName(
             // BoringSSL's kSupportedNameTypes either.
             return undefined;
         default:
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(
-                    `${oid}: unknown GeneralName tag 0x${tag.toString(16)} — BoringSSL kUnknownGeneralNameType ` +
-                        "rejects the certificate at parse time",
-                ),
-            });
+            malformed(
+                oid,
+                `unknown GeneralName tag 0x${tag.toString(16)} — BoringSSL kUnknownGeneralNameType ` +
+                    "rejects the certificate at parse time",
+            );
     }
 }
 
@@ -204,16 +208,12 @@ export function parseGeneralName(
 export function parseGeneralNames(value: Uint8Array, oid: string): GeneralNames {
     const seq = readTlv(value, 0);
     if (seq.tag !== 0x30) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(`${oid}: expected GeneralNames SEQUENCE, got tag 0x${seq.tag.toString(16)}`),
-        });
+        malformed(oid, `expected GeneralNames SEQUENCE, got tag 0x${seq.tag.toString(16)}`);
     }
     // "The GeneralNames sequence should have at least 1 element" — an empty
     // SAN is kGeneralNamesEmpty and rejects the certificate (BoringSSL).
     if (seq.valueStart >= seq.end) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(`${oid}: GeneralNames is a sequence of 0 elements (kGeneralNamesEmpty)`),
-        });
+        malformed(oid, "GeneralNames is a sequence of 0 elements (kGeneralNamesEmpty)");
     }
     const dnsNames: string[] = [];
     const rfc822Names: string[] = [];
