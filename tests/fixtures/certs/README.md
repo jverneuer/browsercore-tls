@@ -27,6 +27,7 @@ Path-building special cases (one directory each, real keys and signatures):
 | `cross-signed/` | anchor root + a sub-root key with TWO certificates (self-signed and cross-signed by the anchor) + intermediate + leaf | path building consumes both sub-root certificates and anchors at the cross-signing root; without the cross variant → no-issuer |
 | `no-ca-intermediate/` | intermediate WITHOUT basicConstraints (keyUsage present) | `not-a-ca` |
 | `no-keycertsign/` | intermediate with cA=TRUE but keyUsage without keyCertSign | `missing-key-cert-sign` |
+| `no-keyusage/` | CA WITHOUT the keyUsage extension (only basicConstraints cA=TRUE) + the leaf it signed | keyUsage presence:false parsing; the CA check tolerates an issuer with no keyUsage extension (openssl verifies — RFC 5280 §4.2.1.3 makes the extension optional) |
 | `pathlen-violated/` | root with pathlen:0 above a real intermediate | `path-too-long` (openssl must also reject it — asserted in the generator) |
 | `expired-intermediate/` | root/leaf 100-year valid, intermediate 2020..2021 | `expired` naming the intermediate |
 | `cycle/` | two CAs that signed EACH OTHER (real mutual signatures) + leaf | path building terminates with `no-issuer`, never loops |

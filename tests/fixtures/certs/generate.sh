@@ -26,6 +26,12 @@
 #   no-ca-intermediate/        intermediate WITHOUT basicConstraints → not-a-ca
 #   no-keycertsign/            intermediate with cA=TRUE but keyUsage without
 #                              the keyCertSign bit → missing-key-cert-sign
+#   no-keyusage/               a CA whose extension set is ONLY basicConstraints
+#                              cA=TRUE (NO keyUsage) + the leaf it signed —
+#                              keyUsage presence:false parsing and the path
+#                              checker's tolerated-absent branch against real
+#                              certificates (RFC 5280 §4.2.1.3 makes keyUsage
+#                              optional; openssl verifies the pair)
 #   pathlen-violated/          root with pathlen:0 above a real intermediate
 #                              → path-too-long (openssl must also reject it)
 #   expired-intermediate/      root and leaf valid, intermediate expired
@@ -157,6 +163,16 @@ subjectKeyIdentifier = hash
 NO_KCS_INT_EXT="[ v3_no_kcs_int ]
 basicConstraints = critical, CA:TRUE
 keyUsage = critical, digitalSignature, cRLSign
+subjectKeyIdentifier = hash
+"
+
+# CA WITHOUT keyUsage: RFC 5280 §4.2.1.3 makes the extension optional, so a
+# certificate may carry ONLY basicConstraints cA=TRUE — the fixture for
+# keyUsage PRESENCE:false parsing and for an issuer whose absent keyUsage the
+# path checker tolerates (the keyCertSign demand applies only when the
+# extension is present).
+NO_KEYUSAGE_CA_EXT="[ v3_ca_no_keyusage ]
+basicConstraints = critical, CA:TRUE
 subjectKeyIdentifier = hash
 "
 
@@ -328,6 +344,7 @@ write_ext_files() {
     printf '%s' "$NO_CA_INT_EXT" > "$DIR/.no-ca-int-ext.cnf"
     printf '%s' "$NO_KCS_INT_EXT" > "$DIR/.no-kcs-int-ext.cnf"
     printf '%s' "$PATHLEN0_CA_EXT" > "$DIR/.pathlen0-ca-ext.cnf"
+    printf '%s' "$NO_KEYUSAGE_CA_EXT" > "$DIR/.no-keyusage-ca-ext.cnf"
 }
 
 # gen_pair <name> <ca-key-args> <ca-sign-digest-args> <leaf-csr-key-args> <leaf-sign-digest-args>
@@ -647,6 +664,36 @@ gen_policy_violation() {
         -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
     rm -f "$out/intermediate.csr" "$out/leaf.csr"
     echo "generated $name"
+}
+
+# gen_no_keyusage — a CA whose extension set is ONLY basicConstraints cA=TRUE
+# (NO keyUsage) + the leaf it signed. RFC 5280 §4.2.1.3 makes keyUsage
+# optional, so openssl must VERIFY the pair (an issuer without the extension
+# may sign) and the CA text must contain NO keyUsage — both asserted so a
+# generator mistake cannot silently flip the polarity the tests pin. The
+# fixture keeps the keyUsage-present/absent parser and path-checker branches
+# hermetic: the environment's trust store is not part of the fixture set.
+gen_no_keyusage() {
+    local out="$DIR/no-keyusage"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=no-keyusage-root.example" -days "$DAYS" -set_serial 1070 \
+        -config "$DIR/.no-keyusage-ca-ext.cnf" -extensions v3_ca_no_keyusage -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1071 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr"
+    if "$OPENSSL" x509 -in "$out/ca.pem" -noout -text | grep -q "Key Usage"; then
+        echo "error: no-keyusage CA unexpectedly carries a keyUsage extension" >&2
+        exit 1
+    fi
+    "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1
+    echo "generated no-keyusage"
 }
 
 # gen_pathlen_violated — root with pathlen:0 above a real intermediate: the
@@ -1167,7 +1214,7 @@ gen_unrelated_ca() {
 main() {
     write_ext_files
     write_policy_ext_files
-    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf"' EXIT
+    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.no-keyusage-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf"' EXIT
 
     gen_pair rsa-pkcs1-sha256 "rsa:2048" "-sha256" "rsa:2048" "-sha256"
     gen_pair rsa-pkcs1-sha384 "rsa:2048" "-sha384" "rsa:2048" "-sha384"
@@ -1227,6 +1274,7 @@ main() {
     gen_mutual_cycle
     gen_policy_violation no-ca-intermediate "$DIR/.no-ca-int-ext.cnf" v3_no_ca_int
     gen_policy_violation no-keycertsign "$DIR/.no-kcs-int-ext.cnf" v3_no_kcs_int
+    gen_no_keyusage
     gen_pathlen_violated
     gen_expired_intermediate
     gen_pinned

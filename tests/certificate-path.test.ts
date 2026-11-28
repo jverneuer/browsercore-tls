@@ -227,24 +227,29 @@ describe("parseCertificateDetails — the fields path building consumes", () => 
         expect(ca.pathLenConstraint).toBeNull();
     });
 
-    it("reports a real-world root without keyUsage as present:false only when absent", () => {
-        // Node's trust store contains roots both with and without keyUsage;
-        // at least one variant must exist for the checker's presence branch to
-        // be exercised against real data (pinned to the invariant, not to the
-        // store's exact composition — see the corpus note in
-        // certificate-signature-algorithms.test.ts).
-        let withKeyUsage = 0;
-        let withoutKeyUsage = 0;
+    it("reports a CA certificate without keyUsage as present:false", () => {
+        // The committed no-keyusage fixture (basicConstraints cA=TRUE, NO
+        // keyUsage extension) pins the parser's presence branch against real
+        // data: absent extension → keyUsagePresent false, every bit false.
+        const noKeyUsageCa = parsed("no-keyusage", "ca.pem");
+        expect(noKeyUsageCa.isCa).toBe(true);
+        expect(noKeyUsageCa.keyUsagePresent).toBe(false);
+        expect(noKeyUsageCa.keyUsageKeyCertSign).toBe(false);
+        // A fixture WITH keyUsage pins the other polarity of the same branch.
+        const keyUsageCa = parsed("rsa-pkcs1-sha256", "ca.pem");
+        expect(keyUsageCa.keyUsagePresent).toBe(true);
+        expect(keyUsageCa.keyUsageKeyCertSign).toBe(true);
+    });
+
+    it("parses every Node trust-store root, reporting booleans for the keyUsage fields", () => {
+        // The environment's trust store is not part of the fixture set; its
+        // composition differs between Node builds. Only invariants hold for
+        // ANY store: every root parses, and the keyUsage fields are booleans.
         for (const pem of tls.rootCertificates) {
             const cert = parseCertificateDetails(pemToDer(pem));
-            if (cert.keyUsagePresent) {
-                withKeyUsage++;
-            } else {
-                withoutKeyUsage++;
-            }
+            expect(typeof cert.keyUsagePresent).toBe("boolean");
+            expect(typeof cert.keyUsageKeyCertSign).toBe("boolean");
         }
-        expect(withKeyUsage).toBeGreaterThan(0);
-        expect(withoutKeyUsage).toBeGreaterThan(0);
     });
 
     it("throws a typed error for a negative pathLenConstraint INTEGER", () => {
@@ -758,15 +763,15 @@ describe("checkPathCaConstraints", () => {
     });
 
     it("tolerates an intermediate whose keyUsage extension is absent", () => {
-        // Real data: at least one Node trust-store root carries no keyUsage
-        // extension — used as the intermediate so the tolerated branch is
-        // exercised against a real certificate, not a hand-built one.
-        const noKeyUsageRoot = tls.rootCertificates
-            .map((pem) => parseCertificateDetails(pemToDer(pem)))
-            .find((cert) => !cert.keyUsagePresent && cert.isCa);
-        expect(noKeyUsageRoot).toBeDefined();
-        const leaf = parsed("pinned", "cert.pem");
-        expect(() => checkPathCaConstraints([leaf, noKeyUsageRoot as ParsedCertificate])).not.toThrow();
+        // The committed no-keyusage CA is the intermediate, so the tolerated
+        // branch is exercised against a real certificate. The environment's
+        // trust store is not part of the fixture set; its composition differs
+        // between Node builds.
+        const noKeyUsageCa = parsed("no-keyusage", "ca.pem");
+        expect(noKeyUsageCa.keyUsagePresent).toBe(false);
+        expect(noKeyUsageCa.isCa).toBe(true);
+        const leaf = parsed("no-keyusage", "leaf.pem");
+        expect(() => checkPathCaConstraints([leaf, noKeyUsageCa])).not.toThrow();
     });
 });
 
