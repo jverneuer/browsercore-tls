@@ -2,14 +2,20 @@
  * Types and wire constants for TLS 1.2 AEAD record protection (RFC 5246 §6.2.3.3,
  * RFC 5288, RFC 7905).
  *
- * WHY this file exists: the TLS 1.2 record-protection layer needs its own typed
- * suite vocabulary and wire-format constants, separate from the TLS 1.3 shapes in
+ * WHY this file exists: the TLS 1.2 record-protection layer needs wire-format
+ * constants and typed shapes, separate from the TLS 1.3 shapes in
  * `../types.ts`. The two record layers share almost nothing — per-record nonce
  * construction, AAD layout, explicit-nonce carriage, and inner-content-type /
  * padding all differ — so a dedicated module keeps the boundary that the
  * integrating commit will wire deliberately explicit. This is an internal
  * building block: it is intentionally NOT re-exported from the package barrel
  * yet (the integrating commit owns that wiring and documentation).
+ *
+ * The suite vocabulary (the {@link Tls12AeadCipherSuite} union and the
+ * membership guard) is DERIVED from the one cipher-suite table in
+ * `./suites.js` — this module deliberately does not define its own copy of the
+ * six-suite list, so key derivation and record protection cannot disagree
+ * about which suites exist or what lengths they use.
  *
  * Sequence numbers are `bigint` by necessity: TLS sequence numbers are uint64
  * (RFC 5246 §6.1) while JS `number` loses integer precision above 2^53, so a
@@ -23,48 +29,22 @@
 import type { CryptoProvider } from "@browsercore/contracts";
 import type { AeadAlgorithm, CipherSuite } from "../types.js";
 import type { ContentType } from "../record/record.js";
-
-/**
- * The six TLS 1.2 ECDHE AEAD cipher suites this module protects (RFC 5288 §2,
- * RFC 7905 §2) — wire codes 0xC02B / 0xC02F / 0xC02C / 0xC030 (AES-GCM) and
- * 0xCCA9 / 0xCCA8 (ChaCha20-Poly1305). The name→code table lives in
- * `iana/cipher-suites.ts`; record protection keys off the names only.
- *
- * Non-ECDHE and CBC suites (including RSA-key-exchange GCM) are out of scope:
- * this client never negotiates them (see `Tls12AeadCipherSuite` membership),
- * and the factory rejects them with a typed error so an integrating record
- * layer cannot silently protect records under a suite this module does not
- * implement correctly.
- */
-export type Tls12AeadCipherSuite =
-    | "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
-    | "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
-    | "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
-    | "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
-    | "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
-    | "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256";
-
-/**
- * The six {@link Tls12AeadCipherSuite} names, typed as the broad CipherSuite
- * union so {@link isTls12AeadCipherSuite} can test a negotiated suite with
- * `includes` without a contravariance error.
- */
-export const TLS12_AEAD_CIPHER_SUITES: readonly CipherSuite[] = [
-    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
-    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
-    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
-    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
-    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
-    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
-];
+import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
 
 /**
  * Type guard: is a negotiated suite one of the six TLS 1.2 ECDHE AEAD suites
- * this module protects? Used by the factory to fail closed on anything else
- * (TLS 1.3 suites, CBC, RSA-GCM, GREASE).
+ * this module protects? Membership is tested against the single suite table in
+ * `./suites.js` (RFC 5288 §2, RFC 7905 §2), NOT a local list — one source of
+ * truth for both the key-derivation and record-protection consumers.
+ *
+ * Used by the factory to fail closed on anything else (TLS 1.3 suites, CBC,
+ * RSA-GCM, GREASE). Non-ECDHE and CBC suites (including RSA-key-exchange GCM)
+ * are out of scope: this client never negotiates them, and the factory rejects
+ * them with a typed error so an integrating record layer cannot silently
+ * protect records under a suite this module does not implement correctly.
  */
 export function isTls12AeadCipherSuite(suite: CipherSuite): suite is Tls12AeadCipherSuite {
-    return TLS12_AEAD_CIPHER_SUITES.includes(suite);
+    return TLS12_SUPPORTED_CIPHER_SUITES.some((row) => row.name === suite);
 }
 
 /** Per-direction TLS 1.2 AEAD key material (RFC 5246 §6.3 write keys). */

@@ -66,11 +66,13 @@ import {
     TLS12_RECORD_VERSION,
     TLS12_SEQUENCE_NUMBER_LENGTH,
     isTls12AeadCipherSuite,
-    type Tls12AeadCipherSuite,
     type Tls12KeyMaterial,
     type Tls12RecordProtection,
     type Tls12RecordProtectionOptions,
 } from "./record-types.js";
+// The suite union lives with the ONE cipher-suite table (suites.ts); this
+// module consumes it — it does not define its own copy (single-source rule).
+import type { Tls12AeadCipherSuite } from "./suites.js";
 
 /**
  * AEAD parameters per suite: the provider algorithm plus the exact key and
@@ -91,6 +93,12 @@ interface Tls12AeadParams {
  * so the table is typed with the six names as its exact keys — anything else
  * (TLS 1.3 suites, CBC, RSA-GCM, GREASE) fails closed in the guard instead of
  * guessing a layout.
+ *
+ * This record-protection table must stay in agreement with the canonical
+ * derivation table in `./suites.js` (same names, same key/fixed-IV lengths):
+ * tests/tls12/suite-agreement.test.ts pins the two consumers together by
+ * driving the factory with lengths taken from the suites.ts table, so a
+ * one-byte disagreement in either direction fails the build's tests.
  */
 const SUITE_PARAMS: Readonly<Record<Tls12AeadCipherSuite, Tls12AeadParams>> = {
     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: { algorithm: "AES-128-GCM", keyLength: 16, fixedIvLength: TLS12_GCM_FIXED_IV_LENGTH },
