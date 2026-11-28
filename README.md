@@ -64,6 +64,7 @@ await tls.close();
 | `ProtocolVersion` | discriminated union | `TLS 1.2` / `TLS 1.3` with wire codes |
 | `CipherSuite` | string-literal union | Negotiated AEAD + hash |
 | `ClientHelloConfig` | interface | ClientHello configuration (placeholder for @browsercore/profiles) |
+| `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
 | `TlsProfile` | interface | Named, reusable ClientHello config |
 | `resolveProfile()` | function | Look up a profile by name and fill in serverName |
 | `TlsError` | class | Base typed error |
@@ -374,8 +375,18 @@ directly and receives the engine via injection, exactly like crypto/transport
 
 ## Not implemented
 
-- NewSessionTicket / session resumption / PSK / 0-RTT
+- Session resumption from `connectTls` — today no connection ever offers a
+  PSK, so every ClientHello stays byte-identical to a non-resuming one. The
+  wire-level library pieces exist and are unit-tested: `buildClientHello`
+  accepts an optional `PskIdentity` and encodes `pre_shared_key` as the last
+  extension with a zero-placeholder binder; `src/session/` provides the binder
+  computation (`computePskBinder`, RFC 8446 §4.2.11.2), the truncation rule,
+  the placeholder patch, and the offer-decision helpers. What is not wired
+  yet: the ticket store consult (no `TlsOptions.sessionStore`), the
+  PSK-aware key schedule, and the resumed-state-machine — so tickets received
+  today cannot be reused by the client itself.
 - Mutual TLS (client certificate)
+- 0-RTT early data (never offered; `max_early_data_size` from a ticket is stored informationally only)
 - Certificate compression
 - Key-share groups beyond X25519, secp256r1, secp384r1, and the X25519MLKEM768 hybrid (secp521r1 / x448 / FFDHE fail with a typed error — the crypto backend does not expose them)
 

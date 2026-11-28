@@ -74,6 +74,7 @@ export type {
     ServerHello,
     ServerHelloValidation,
     HandshakeType as TlsHandshakeType,
+    PskIdentity,
 } from "./handshake/handshake.js";
 
 export { ExtensionType, parseExtensions, findExtension, wireToNamedGroup } from "./extensions/extensions.js";
