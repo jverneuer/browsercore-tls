@@ -82,11 +82,22 @@ export interface Tls12DirectionKeyMaterial {
     readonly fixedIv: Uint8Array;
 }
 
-/** Key material for both directions, as the handshake key schedule produces it. */
+/**
+ * Key material for both directions, as the handshake key schedule produces it.
+ *
+ * Convention (SOURCE-oriented, and the one the implementation, tests and every
+ * doc below use): a direction is named after WHO WRITES the records protected
+ * under it — `client` = client_write material, `server` = server_write
+ * material (RFC 5246 §6.3). Consequently keys.client is what the CLIENT
+ * endpoint seals with (sealClient) and what the peer uses to open
+ * client-written records (openClient); keys.server is what the SERVER endpoint
+ * seals with (sealServer) and what a client endpoint uses to open
+ * server-written records (openServer).
+ */
 export interface Tls12KeyMaterial {
-    /** Keys used to PROTECT records this endpoint SENDS as the client role. */
+    /** Client_write material: seals client→server records (sealClient). */
     readonly client: Tls12DirectionKeyMaterial;
-    /** Keys used to UNPROTECT records this endpoint RECEIVES from the server. */
+    /** Server_write material: seals server→client records (sealServer). */
     readonly server: Tls12DirectionKeyMaterial;
 }
 
@@ -115,20 +126,30 @@ export interface Tls12RecordProtectionOptions {
  * TLSCompressed.fragment — NO inner content type byte and NO padding, unlike
  * TLS 1.3 (RFC 5246 §6.2.3.3 vs RFC 8446 §5.2). Seal returns the
  * GeneralFragment bytes only (the 5-byte record header is the caller's job);
- * open takes the fragment and returns TLSCompressed.fragment.
+ * open takes the fragment and returns TLSCompressed.fragment. open() throws
+ * the package's TlsDecryptError on any failure (tag mismatch, truncated
+ * fragment, wrong AAD); seal() throws TlsError on caller-contract violations
+ * (oversized plaintext, out-of-range sequence number).
+ *
+ * Direction convention (same source-oriented convention as
+ * {@link Tls12KeyMaterial}): sealClient/openServer are the CLIENT endpoint's
+ * send/receive pair — sealClient seals client→server records with
+ * client_write material, openServer opens server→client records (written by
+ * the peer) with server_write material. sealServer/openClient are the mirror
+ * SERVER endpoint pair.
  */
 interface Tls12RecordProtectionBase {
     /** The negotiated suite, echoed for observability/debugging. */
     readonly suite: Tls12AeadCipherSuite;
     /** AEAD primitive this member dispatches to in the CryptoProvider. */
     readonly algorithm: AeadAlgorithm;
-    /** Encrypt one client→server record body. Throws typed errors (see impl). */
+    /** Encrypt one client→server record body (the client endpoint's send). */
     sealClient(seq: bigint, contentType: ContentType, plaintext: Uint8Array): Uint8Array;
-    /** Decrypt one client→server record body. Throws TlsDecryptError on failure. */
+    /** Decrypt one server→client record body (the client endpoint's receive). */
     openServer(seq: bigint, contentType: ContentType, fragment: Uint8Array): Uint8Array;
-    /** Encrypt one server→client record body (mirror of sealClient). */
+    /** Encrypt one server→client record body (the server endpoint's send). */
     sealServer(seq: bigint, contentType: ContentType, plaintext: Uint8Array): Uint8Array;
-    /** Decrypt one server→client record body (mirror of openServer). */
+    /** Decrypt one client→server record body (the server endpoint's receive). */
     openClient(seq: bigint, contentType: ContentType, fragment: Uint8Array): Uint8Array;
 }
 

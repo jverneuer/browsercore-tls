@@ -659,6 +659,48 @@ describe("explicit nonce policy (BoringSSL: seq_num as explicit nonce)", () => {
 });
 
 /* -------------------------------------------------------------------------
+ * d2. GCM receive behaviour (BoringSSL ssl_aead_ctx.cc Open): the explicit
+ * nonce is taken from the WIRE, never re-derived from the receiver's own
+ * sequence number; the sequence number enforces integrity only through the
+ * AAD. An implementation that derives the explicit nonce from its own seq
+ * must fail test (a).
+ * ------------------------------------------------------------------------- */
+
+describe("GCM open trusts the wire explicit nonce (BoringSSL Open path)", () => {
+    // A wire explicit nonce deliberately different from any plausible seq.
+    const WIRE_EXPLICIT = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00]);
+    const SEQ = 7n;
+
+    /** Oracle-sealed server-written fragment: explicit from the wire, AAD seq = SEQ. */
+    function sealedByPeer(fixture: ProtectionFixture): Uint8Array {
+        const plaintext = plaintextFixture(16);
+        return expectedGcmFragment(
+            "AES-128-GCM",
+            fixture.server.key,
+            fixture.server.fixedIv,
+            WIRE_EXPLICIT,
+            SEQ,
+            ContentType.APPLICATION_DATA,
+            plaintext,
+        );
+    }
+
+    it("(a) fragment sealed with explicit nonce ≠ AAD seq → open(seq) succeeds", () => {
+        const fixture = makeProtection(GCM_SUITE);
+        const fragment = sealedByPeer(fixture);
+        expect(fixture.protection.openServer(SEQ, ContentType.APPLICATION_DATA, fragment)).toEqual(plaintextFixture(16));
+    });
+
+    it("(b) the same fragment opened with a wrong AAD seq → TlsDecryptError", () => {
+        const fixture = makeProtection(GCM_SUITE);
+        const fragment = sealedByPeer(fixture);
+        expectTypedDecryptError(() => {
+            fixture.protection.openServer(SEQ + 1n, ContentType.APPLICATION_DATA, fragment);
+        });
+    });
+});
+
+/* -------------------------------------------------------------------------
  * e. Failure paths — every tampering mode must surface as the package's
  * typed TlsDecryptError, for one suite per cipher family.
  * ------------------------------------------------------------------------- */

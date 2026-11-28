@@ -169,9 +169,9 @@ function buildChaCha20Nonce(fixedIv: Uint8Array, seq: bigint): Uint8Array {
     for (let i = 0; i < TLS12_SEQUENCE_NUMBER_LENGTH; i++) {
         const seqByte = seqBytes[i];
         const nonceByte = nonce[seqOffset + i];
-        // Both bounds are invariants (seqBytes is 8 bytes, fixedIv was
-        // length-validated in the factory) — checked only to satisfy
-        // noUncheckedIndexedAccess.
+        // Unreachable by construction: seqBytes was built 8 bytes above and
+        // fixedIv was length-validated in the factory — the guard exists only
+        // to satisfy noUncheckedIndexedAccess on the element reads.
         if (seqByte === undefined || nonceByte === undefined) {
             throw new TlsError("ChaCha20 nonce assembly indexed out of bounds", { index: i });
         }
@@ -233,7 +233,10 @@ function sealTls12GcmFragment(
  * explicit-nonce policy differs, while the sequence number still protects the
  * record through the AAD. Minimum fragment = explicit nonce + tag: anything
  * shorter cannot carry a ciphertext-and-tag pair and is rejected before the
- * provider sees it.
+ * provider sees it. Length checking is deliberately minimal here: the RFC
+ * 5246 §6.2.1 TLSCiphertext envelope (2^14 + 2048) is the record FRAMING
+ * layer's check — this module enforces only the minimum fragment length and
+ * the uint16 AAD length field.
  */
 function openTls12GcmFragment(
     crypto: CryptoProvider,
@@ -282,7 +285,10 @@ function sealTls12ChaChaFragment(
 /**
  * RFC 7905 §2 ChaCha20-Poly1305 open: nonce re-derived from the sequence
  * number (BoringSSL Open does the same — the XOR construction has no wire
- * nonce), fragment = ciphertext || tag with a 16-byte minimum.
+ * nonce), fragment = ciphertext || tag with a 16-byte minimum. As with the
+ * GCM open path, the RFC 5246 §6.2.1 record-size envelope is the framing
+ * layer's check; this module enforces only the minimum length and the uint16
+ * AAD length field.
  */
 function openTls12ChaChaFragment(
     crypto: CryptoProvider,
@@ -402,6 +408,10 @@ export function createTls12RecordProtection(options: Tls12RecordProtectionOption
         case "CHACHA20-POLY1305":
             return makeChaChaProtection(suite, keys, crypto);
         default:
+            // Unreachable by construction: the three cases above cover the
+            // whole params.algorithm union. Kept per the code-standards
+            // exhaustive-switch rule (default: assertNever) so a future union
+            // member fails compilation here instead of silently mis-dispatching.
             return assertNever(params.algorithm);
     }
 }
