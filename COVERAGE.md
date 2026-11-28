@@ -1,6 +1,6 @@
 # Coverage report
 
-Generated from `coverage/coverage-summary.json` (the vitest json-summary reporter).
+Generated from `coverage-summary.json` by `coverage-md` (@browsercore/dev).
 
 ## Total
 

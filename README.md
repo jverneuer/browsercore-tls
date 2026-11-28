@@ -28,18 +28,27 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 ## Public API
 
 ```ts
-import { EventEmitter } from "node:events";
 import { connect } from "@browsercore/transport";
 import { connectTls, TLS_1_3, type ClientHelloConfig, type CryptoProvider } from "@browsercore/tls";
+import type { DnsResolver, EventProvider, Net } from "@browsercore/contracts";
 
-const transport = await connect({ host: "example.com", port: 443 });
-
-// `crypto` and `events` are REQUIRED injections with no fallback: the
-// composition root supplies the Node-backed CryptoProvider, and `events` is
-// an EventProvider adapter that decouples the connection from node:events
-// (a plain EventEmitter satisfies the interface).
+// Injected by the composition root (browsersmith assembles the Platform):
+// the TCP + DNS adapters and the EventProvider backend. `crypto` and
+// `events` are REQUIRED injections with no fallback — the composition root
+// also supplies the Node-backed CryptoProvider.
+declare const platform: {
+    network: { tcp: Net; dns: DnsResolver };
+    events: EventProvider;
+};
 declare const crypto: CryptoProvider;
-const events = new EventEmitter();
+
+const transport = await connect({
+    host: "example.com",
+    port: 443,
+    net: platform.network.tcp,
+    dns: platform.network.dns,
+    events: platform.events,
+});
 
 // A browser profile translated into a ClientHelloConfig — cipher suites,
 // extension order, key shares, signature algorithms.
@@ -70,7 +79,7 @@ const tls = await connectTls({
     alpnProtocols: ["h2", "http/1.1"],
     handshakeTimeoutMs: 10_000,
     crypto,
-    events,
+    events: platform.events,
 });
 
 await tls.write(new TextEncoder().encode("GET / HTTP/1.1\r\n"));
