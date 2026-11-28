@@ -48,7 +48,7 @@
         "registry": "https://registry.npmjs.org/"
     },
     "dependencies": {
-        "@browsercore/contracts": "^0.2.6",
+        "@browsercore/contracts": "^0.2.8",
         "@browsercore/transport": "^0.2.9",
         "@browsercore/crypto": "^0.2.6"
     },

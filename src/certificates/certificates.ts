@@ -14,7 +14,12 @@
  *                     the BEGIN/END text wrapper; downstream code sees raw DER)
  */
 
-import type { CryptoProvider } from "@browsercore/contracts";
+// ONE definition rule (code-standards §22): the canonical Certificate shape
+// lives in @browsercore/contracts (0.2.8 — it carries the signatureAlgorithm
+// union and selfSigned flag); tls re-exports that single definition instead of
+// maintaining a local mirror, and every import site (barrel, tests, consumers)
+// keeps its import path through this module.
+import type { Certificate, CryptoProvider } from "@browsercore/contracts";
 import { TlsHandshakeError, ensureTlsError } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
 import { validateHostname } from "./hostname.js";
@@ -33,51 +38,7 @@ import {
     parseSubjectAltNames,
 } from "./cert-extensions.js";
 
-/** A parsed X.509 certificate (validation-relevant fields only). */
-export interface Certificate {
-    /** DER-encoded TBSCertificate bytes, needed for signature verification. */
-    readonly tbsBytes: Uint8Array;
-    /** DER-encoded SubjectPublicKeyInfo. */
-    readonly subjectPublicKeyInfo: Uint8Array;
-    /** Subject alternative DNS names (from the SAN extension), if any. */
-    readonly subjectAltNames: readonly string[];
-    /** Common Name from the subject DN, if present (legacy hostname match). */
-    readonly commonName?: string;
-    /** Not-before timestamp (epoch seconds). */
-    readonly notBefore: number;
-    /** Not-after timestamp (epoch seconds). */
-    readonly notAfter: number;
-    /** True if the certificate has the keyUsage bit for digital signature. */
-    readonly keyUsageDigitalSignature: boolean;
-    /** True if the certificate has the keyUsage bit for key encipherment/agreement. */
-    readonly keyUsageKeyEncipherment: boolean;
-    /**
-     * Signature algorithm carried by the certificate (RFC 5280 §4.1.1.2), as
-     * OID + parameters. A discriminated union: `supported` names the TLS
-     * scheme, `rejected` names the policy reason — parsing succeeds for every
-     * structurally valid certificate, and acceptance policy is applied later
-     * (validateCertificateChain), matching Chrome, which parses old SHA-1
-     * roots fine but refuses to trust them. Replaces the pre-0.4.19
-     * `signatureScheme` field, which threw at parse time for any algorithm
-     * outside four hardcoded OIDs.
-     */
-    readonly signatureAlgorithm: CertificateSignatureAlgorithm;
-    /**
-     * True when the certificate is self-signed: subject DN bytes equal issuer
-     * DN bytes (compared on the raw DER spans, not the parsed strings, so
-     * encoding differences cannot produce false positives). Self-signed
-     * certificates are exempt from the signature-algorithm rejection policy —
-     * their signature covers nothing the client relies on, and old trust
-     * anchors are commonly self-signed with SHA-1.
-     */
-    readonly selfSigned: boolean;
-    /** Raw signature value from the issuer. */
-    readonly signatureValue: Uint8Array;
-    /** Readable issuer DN string (debug/diagnostics; see {@link selfSigned} for identity). */
-    readonly issuer: string;
-    /** True for a CA certificate. */
-    readonly isCa: boolean;
-}
+export type { Certificate };
 
 /** An ordered certificate chain: leaf first, intermediates follow, root last. */
 export interface CertificateChain {

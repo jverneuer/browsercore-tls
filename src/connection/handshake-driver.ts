@@ -14,7 +14,7 @@
  */
 
 import type { Transport } from "@browsercore/transport";
-import type { Certificate as ContractCertificate, CryptoProvider, HashId } from "@browsercore/contracts";
+import type { Certificate, CryptoProvider, HashId } from "@browsercore/contracts";
 import { TlsHandshakeError, type AlertLevel, type HandshakePhase as TimeoutPhase } from "../errors.js";
 import { CLIENT_HELLO_RECORD_VERSION, ContentType, cipherSuiteToAead } from "../record/record.js";
 import {
@@ -43,10 +43,6 @@ import type {
     KeyPair,
     TrafficSecrets,
 } from "../types.js";
-// `Certificate` is derived from the chain `validateCertificateChain` returns, so
-// we don't take a direct dependency on certificates.js here (keeps this module's
-// dependency list under the lint budget without sacrificing type precision).
-type ValidatedCertificate = Awaited<ReturnType<typeof validateCertificateChain>>["leaf"];
 // Import from the individual submodules (not the ./index.js barrel) to avoid a
 // dependency cycle: index.ts re-exports this module, so reaching back through
 // it would close the loop. The submodules are the real owners of these helpers.
@@ -114,20 +110,11 @@ export interface HandshakeContext {
     alpnProtocol?: string | undefined;
     /**
      * Set to the validated leaf once the Certificate message is consumed.
-     *
-     * Typed as the union of tls's rich parsed {@link ValidatedCertificate} and
-     * the canonical contract mirror (`@browsercore/contracts` Certificate):
-     * TlsHandshakeEngine consumers (quic's QuicHandshakeContext) declare this
-     * field with the CONTRACT's shape, so the seam must accept it. tls 0.4.19
-     * replaced the contract-mirrored `signatureScheme` field with the
-     * `signatureAlgorithm` union (see README "Certificate signature
-     * algorithms"), and contracts 0.2.6's copy still carries the old field —
-     * neither structural direction holds between the two shapes, so the
-     * context accepts either. The engine only WRITES tls's shape here; the
-     * contracts shape exists in the type so a contract-typed consumer context
-     * stays drivable.
+     * Typed as THE canonical contract `Certificate` (contracts 0.2.8 carries
+     * the signatureAlgorithm/selfSigned fields, so tls re-exports that single
+     * definition instead of maintaining a local mirror — code-standards §22).
      */
-    peerCertificate?: ValidatedCertificate | ContractCertificate | undefined;
+    peerCertificate?: Certificate | undefined;
     /**
      * Mutable: the handshake phase currently in progress. Updated by the driver
      * before each step so {@link withTimeout} can report the true stall location

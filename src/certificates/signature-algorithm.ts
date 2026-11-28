@@ -15,29 +15,14 @@
  * every mode, not only against a trust store).
  */
 
-import type { SignatureScheme } from "../types.js";
 import { TlsHandshakeError } from "../errors.js";
 import { parseOid, readTlv, type Tlv } from "./der.js";
 
-/**
- * The signature algorithm a certificate carries, parsed from its
- * TBSCertificate `signature` AlgorithmIdentifier (RFC 5280 §4.1.1.2).
- *
- * Discriminated union so callers can never ignore a rejected algorithm:
- * - `supported`: the OID (+ parameters) maps to a TLS SignatureScheme usable
- *   with the crypto provider for chain-signature verification.
- * - `rejected`: the algorithm is recognized but not acceptable (`sha1`, `md5`),
- *   or its parameters are missing/non-conforming (`pss-parameters`), or the OID
- *   itself is unknown (`unknown`). `oid` always carries the dotted-arc OID.
- */
-export type CertificateSignatureAlgorithm =
-    | { readonly kind: "supported"; readonly scheme: SignatureScheme }
-    | {
-        readonly kind: "rejected";
-        readonly reason: "sha1" | "md5" | "pss-parameters" | "unknown";
-        /** Dotted-arc OID of the signature algorithm that was rejected. */
-        readonly oid: string;
-    };
+// ONE definition rule (code-standards §22): the canonical union lives in
+// @browsercore/contracts (0.2.8); this module only parses into it and
+// re-exports the type so the barrel's public path is unchanged.
+import type { CertificateSignatureAlgorithm, SignatureScheme } from "@browsercore/contracts";
+export type { CertificateSignatureAlgorithm };
 
 // PKCS#1 v1.5 signature OIDs (RFC 3279 §2.2.1 / RFC 4055 §3).
 const OID_SHA256_WITH_RSA_ENCRYPTION = "1.2.840.113549.1.1.11";
