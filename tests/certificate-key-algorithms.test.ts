@@ -1,0 +1,486 @@
+/**
+ * Tests for src/certificates/key-algorithms.ts — peer key-algorithm parsing
+ * and signature-scheme compatibility.
+ *
+ * Oracles and structure:
+ * 1. SPKI parsing — real keys generated with node:crypto (RSA-2048, RSA-PSS,
+ *    EC P-256/P-384/P-521, Ed25519) exported as SPKI DER and parsed to the
+ *    expected PeerKey; exotic cases are HAND-BUILT DER (local minimal ASN.1
+ *    helpers, same style as certificate-signature-algorithms.test.ts): an EC
+ *    key on secp256k1 → `unsupported` carrying 1.3.132.0.10, Ed25519 with
+ *    parameters / rsaEncryption without NULL / EC without a named curve /
+ *    truncation / trailing bytes → the certificate-phase typed error. The
+ *    parameter forms accepted are exactly the RFC-conforming ones (RFC 5280
+ *    §4.1.2.7 → RFC 3279 §2.3.1 NULL for rsaEncryption; RFC 4055 §3.1
+ *    absent-or-SEQUENCE for id-RSASSA-PSS; RFC 5480 §2.1.1 named curve required;
+ *    RFC 8410 parameters absent for Ed25519).
+ * 2. The compatibility MATRIX — every (key kind × SignatureScheme in the
+ *    package's union × context) cell with its expected boolean written out
+ *    explicitly below as a literal, NOT derived by calling the table, so the
+ *    test is an independent statement of the rule (RFC 8446 §4.2.3 /
+ *    RFC 5246 §7.4.3 + the SHA-1 policy). A wrong table row, a swapped
+ *    context, or a mis-parsed key kind breaks cells here.
+ */
+
+import { describe, expect, it } from "vitest";
+import { generateKeyPairSync } from "node:crypto";
+import type { KeyObject } from "node:crypto";
+import type { NonSharedBuffer } from "node:buffer";
+import { parseSubjectPublicKeyInfo, signatureSchemeAllowedForKey, type PeerKey } from "../src/certificates/key-algorithms.js";
+import { readTlv } from "../src/certificates/der.js";
+import { TlsHandshakeError } from "../src/errors.js";
+import type { SignatureScheme } from "../src/types.js";
+
+// ---------------------------------------------------------------------------
+// Minimal DER encoding helpers (test-only, kept local per the existing test
+// convention so the hand-built vectors are self-contained).
+// ---------------------------------------------------------------------------
+
+function concatBytes(...chunks: Uint8Array[]): Uint8Array {
+    const total = chunks.reduce((sum, c) => sum + c.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+        out.set(c, offset);
+        offset += c.length;
+    }
+    return out;
+}
+
+function wrapTag(tag: number, content: Uint8Array): Uint8Array {
+    const length = content.length;
+    const lengthBytes = length < 0x80
+        ? [length]
+        : length < 0x100
+            ? [0x81, length]
+            : [0x82, (length >> 8) & 0xff, length & 0xff];
+    return concatBytes(new Uint8Array([tag]), new Uint8Array(lengthBytes), content);
+}
+
+function oid(dotted: string): Uint8Array {
+    const arcs = dotted.split(".").map((arc) => Number.parseInt(arc, 10));
+    const first = arcs[0];
+    const second = arcs[1];
+    if (first === undefined || second === undefined) {
+        throw new Error(`test OID must have at least two arcs: ${dotted}`);
+    }
+    // First byte packs the first two arcs (X.690 §8.19.4); the rest are
+    // base-128 with the continuation bit on every byte except the last.
+    const bytes: number[] = [first * 40 + second];
+    for (const arc of arcs.slice(2)) {
+        if (arc < 0x80) {
+            bytes.push(arc);
+            continue;
+        }
+        // Least-significant 7-bit groups first (the last encoded byte), then
+        // the higher groups each carrying the continuation bit.
+        const groups: number[] = [arc & 0x7f];
+        let remaining = arc >> 7;
+        while (remaining > 0) {
+            groups.push(0x80 | (remaining & 0x7f));
+            remaining >>= 7;
+        }
+        bytes.push(...groups.reverse());
+    }
+    return wrapTag(0x06, new Uint8Array(bytes));
+}
+
+const NULL_BYTES = new Uint8Array([0x05, 0x00]);
+const OID_RSA_ENCRYPTION = "1.2.840.113549.1.1.1";
+const OID_RSASSA_PSS = "1.2.840.113549.1.1.10";
+const OID_EC_PUBLIC_KEY = "1.2.840.10045.2.1";
+const OID_ED25519 = "1.3.101.112";
+const OID_SECP256K1 = "1.3.132.0.10";
+
+/** SPKI DER of a node:crypto public key. */
+function spkiDer(publicKey: KeyObject): Uint8Array {
+    // The `der` format overload returns a Buffer; the union-typed signature
+    // needs the explicit narrowing for exactOptionalPropertyTypes-safe TS.
+    return new Uint8Array(publicKey.export({ type: "spki", format: "der" }) as NonSharedBuffer);
+}
+
+/** Extract the raw subjectPublicKey BIT STRING CONTENT (incl. unused-bits byte). */
+function subjectPublicKeyBits(spki: Uint8Array): Uint8Array {
+    const outer = readTlv(spki, 0);
+    const algorithm = readTlv(spki, outer.valueStart);
+    const key = readTlv(spki, algorithm.end);
+    return spki.subarray(key.valueStart, key.end);
+}
+
+/** Assemble an SPKI SEQUENCE from an algorithm OID, parameters and key bits. */
+function buildSpki(algorithmOid: Uint8Array, parameters: Uint8Array | undefined, keyBits: Uint8Array): Uint8Array {
+    // AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }
+    const algorithmIdentifier = parameters === undefined
+        ? wrapTag(0x30, algorithmOid)
+        : wrapTag(0x30, concatBytes(algorithmOid, parameters));
+    return wrapTag(0x30, concatBytes(algorithmIdentifier, wrapTag(0x03, keyBits)));
+}
+
+// ---------------------------------------------------------------------------
+// Real keys (node:crypto) — the SPKI parse's primary subjects.
+// ---------------------------------------------------------------------------
+
+const rsaPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+// saltLength defaults to the digest length with these hash options (32 for
+// SHA-256); RSAPSSKeyPairOptions types saltLength as string, so it is omitted.
+const rsaPssPair = generateKeyPairSync("rsa-pss", { modulusLength: 2048, hashAlgorithm: "sha256", mgf1HashAlgorithm: "sha256" });
+const p256Pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const p384Pair = generateKeyPairSync("ec", { namedCurve: "secp384r1" });
+const p521Pair = generateKeyPairSync("ec", { namedCurve: "secp521r1" });
+const ed25519Pair = generateKeyPairSync("ed25519");
+
+const RSA_SPKI = spkiDer(rsaPair.publicKey);
+const EC_P256_SPKI = spkiDer(p256Pair.publicKey);
+const ED25519_SPKI = spkiDer(ed25519Pair.publicKey);
+// The raw EC point (uncompressed P-256: 0x04 || X || Y, 65 bytes) is the BIT
+// STRING content of the real P-256 SPKI — reused as filler for hand-built
+// EC SPKIs whose algorithm parameters are the point of the test.
+const EC_POINT_BITS = subjectPublicKeyBits(EC_P256_SPKI);
+
+describe("parseSubjectPublicKeyInfo: real keys from node:crypto", () => {
+    it("parses an RSA-2048 SPKI (rsaEncryption + NULL parameters)", () => {
+        expect(parseSubjectPublicKeyInfo(RSA_SPKI)).toEqual({ kind: "rsa" });
+    });
+
+    it("parses an RSA-PSS SPKI (id-RSASSA-PSS with parameters)", () => {
+        // Node exports PSS keys with id-RSASSA-PSS and RSASSA-PSS-params — the
+        // "present" form of RFC 4055 §3.1.
+        expect(parseSubjectPublicKeyInfo(spkiDer(rsaPssPair.publicKey))).toEqual({ kind: "rsa-pss" });
+    });
+
+    it.each([
+        ["P-256", p256Pair, "secp256r1"],
+        ["P-384", p384Pair, "secp384r1"],
+        ["P-521", p521Pair, "secp521r1"],
+    ] as const)("parses an EC %s SPKI to curve %s", (_name, pair, curve) => {
+        expect(parseSubjectPublicKeyInfo(spkiDer(pair.publicKey))).toEqual({ kind: "ec", curve });
+    });
+
+    it("parses an Ed25519 SPKI (id-Ed25519, no parameters)", () => {
+        expect(parseSubjectPublicKeyInfo(ED25519_SPKI)).toEqual({ kind: "ed25519" });
+    });
+});
+
+describe("parseSubjectPublicKeyInfo: hand-built parameter variants (RFC-conforming forms only)", () => {
+    it("accepts id-RSASSA-PSS with ABSENT parameters — RFC 4055 §3.1 allows both forms", () => {
+        const spki = buildSpki(oid(OID_RSASSA_PSS), undefined, subjectPublicKeyBits(spkiDer(rsaPssPair.publicKey)));
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa-pss" });
+    });
+
+    it("rejects id-RSASSA-PSS with NULL parameters (not RSASSA-PSS-params, RFC 4055 §3.1)", () => {
+        const spki = buildSpki(oid(OID_RSASSA_PSS), NULL_BYTES, subjectPublicKeyBits(spkiDer(rsaPssPair.publicKey)));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects rsaEncryption with ABSENT parameters — RFC 5280 §4.1.2.7 adopts RFC 3279 §2.3.1 (MUST be NULL)", () => {
+        const spki = buildSpki(oid(OID_RSA_ENCRYPTION), undefined, subjectPublicKeyBits(RSA_SPKI));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("accepts rsaEncryption with NULL parameters (the RFC-required form)", () => {
+        const spki = buildSpki(oid(OID_RSA_ENCRYPTION), NULL_BYTES, subjectPublicKeyBits(RSA_SPKI));
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa" });
+    });
+
+    it("rejects rsaEncryption with non-NULL, non-empty parameters", () => {
+        const spki = buildSpki(oid(OID_RSA_ENCRYPTION), wrapTag(0x30, NULL_BYTES), subjectPublicKeyBits(RSA_SPKI));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects an EC key WITHOUT ECParameters (RFC 5480 §2.1.1: MUST always be present)", () => {
+        const spki = buildSpki(oid(OID_EC_PUBLIC_KEY), undefined, EC_POINT_BITS);
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects an EC key with NULL ECParameters (implicitCurve — RFC 5480 §2.1.1: MUST NOT be used in PKIX)", () => {
+        const spki = buildSpki(oid(OID_EC_PUBLIC_KEY), NULL_BYTES, EC_POINT_BITS);
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("parses explicit EC parameters (specifiedCurve) as unsupported", () => {
+        // specifiedCurve MUST NOT be used in PKIX (RFC 5480 §2.1.1); the
+        // module groups it with unsupported rather than erroring — either way
+        // no scheme may ever be used with it.
+        const specifiedCurve = wrapTag(0x30, oid("1.2.840.10045.3.1.7"));
+        const spki = buildSpki(oid(OID_EC_PUBLIC_KEY), specifiedCurve, EC_POINT_BITS);
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "unsupported", oid: "1.2.840.10045.2.1" });
+    });
+
+    it("parses an EC key on secp256k1 as unsupported, carrying the curve OID", () => {
+        const spki = buildSpki(oid(OID_EC_PUBLIC_KEY), oid(OID_SECP256K1), EC_POINT_BITS);
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "unsupported", oid: OID_SECP256K1 });
+    });
+
+    it("rejects Ed25519 WITH parameters (RFC 8410: parameters MUST be absent)", () => {
+        const spki = buildSpki(oid(OID_ED25519), NULL_BYTES, subjectPublicKeyBits(ED25519_SPKI));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("parses an unsupported ALGORITHM OID (RSA-KEM 1.2.840.113549.1.9.16.2.53 stand-in) with its OID", () => {
+        const spki = buildSpki(oid("1.2.840.113549.1.9.16.2.53"), NULL_BYTES, subjectPublicKeyBits(RSA_SPKI));
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "unsupported", oid: "1.2.840.113549.1.9.16.2.53" });
+    });
+});
+
+describe("parseSubjectPublicKeyInfo: malformed DER fails with the certificate-phase typed error", () => {
+    it("rejects a truncated SPKI", () => {
+        expect(() => parseSubjectPublicKeyInfo(RSA_SPKI.subarray(0, 30))).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects an empty buffer", () => {
+        expect(() => parseSubjectPublicKeyInfo(new Uint8Array(0))).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects trailing bytes after the SPKI SEQUENCE", () => {
+        const trailing = concatBytes(RSA_SPKI, new Uint8Array([0x00]));
+        expect(() => parseSubjectPublicKeyInfo(trailing)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects a wrong outer tag (INTEGER where the SEQUENCE belongs)", () => {
+        const wrongTag = concatBytes(new Uint8Array([0x02, 0x04, 0x01, 0x02, 0x03, 0x04]));
+        expect(() => parseSubjectPublicKeyInfo(wrongTag)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects an empty AlgorithmIdentifier SEQUENCE", () => {
+        const spki = wrapTag(0x30, concatBytes(wrapTag(0x30, new Uint8Array(0)), wrapTag(0x03, subjectPublicKeyBits(ED25519_SPKI))));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects a wrong subjectPublicKey tag (OCTET STRING where the BIT STRING belongs)", () => {
+        const algorithmIdentifier = wrapTag(0x30, oid(OID_ED25519));
+        const spki = wrapTag(0x30, concatBytes(algorithmIdentifier, wrapTag(0x04, subjectPublicKeyBits(ED25519_SPKI))));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects an AlgorithmIdentifier without an OID", () => {
+        const spki = wrapTag(0x30, concatBytes(wrapTag(0x30, NULL_BYTES), wrapTag(0x03, subjectPublicKeyBits(ED25519_SPKI))));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects a bare OID where the AlgorithmIdentifier SEQUENCE belongs", () => {
+        const spki = wrapTag(0x30, concatBytes(oid(OID_ED25519), wrapTag(0x03, subjectPublicKeyBits(ED25519_SPKI))));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects an empty SPKI SEQUENCE", () => {
+        const empty = new Uint8Array([0x30, 0x00]);
+        expect(() => parseSubjectPublicKeyInfo(empty)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects a zero-length BIT STRING", () => {
+        const spki = wrapTag(0x30, concatBytes(wrapTag(0x30, oid(OID_ED25519)), wrapTag(0x03, new Uint8Array(0))));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects a BIT STRING carrying only the unused-bits byte", () => {
+        const spki = wrapTag(0x30, concatBytes(wrapTag(0x30, oid(OID_ED25519)), wrapTag(0x03, new Uint8Array([0x00]))));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects a BIT STRING with non-zero unused bits", () => {
+        // A public key is whole octets; declared unused bits make it malformed.
+        const bits = concatBytes(new Uint8Array([0x02]), subjectPublicKeyBits(ED25519_SPKI).subarray(1));
+        const spki = wrapTag(0x30, concatBytes(wrapTag(0x30, oid(OID_ED25519)), wrapTag(0x03, bits)));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects an extra element after the BIT STRING inside the SPKI", () => {
+        const spki = wrapTag(
+            0x30,
+            concatBytes(wrapTag(0x30, oid(OID_ED25519)), wrapTag(0x03, subjectPublicKeyBits(ED25519_SPKI)), NULL_BYTES),
+        );
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("rejects a NULL parameters with a value byte (not the DER NULL)", () => {
+        const nonEmptyNull = new Uint8Array([0x05, 0x01, 0x00]);
+        const spki = buildSpki(oid(OID_RSA_ENCRYPTION), nonEmptyNull, subjectPublicKeyBits(RSA_SPKI));
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(TlsHandshakeError);
+    });
+
+    it("ignores trailing junk inside the AlgorithmIdentifier (BoringSSL/OpenSSL leniency)", () => {
+        // Same deliberate leniency as signature-algorithm.ts: only the FIRST
+        // element after the OID is the parameters; trailing elements are
+        // ignored rather than rejected, matching what real verifiers accept.
+        const algIdWithJunk = wrapTag(0x30, concatBytes(oid(OID_RSA_ENCRYPTION), NULL_BYTES, NULL_BYTES));
+        const spki = wrapTag(0x30, concatBytes(algIdWithJunk, wrapTag(0x03, subjectPublicKeyBits(RSA_SPKI))));
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa" });
+    });
+
+    it("hits the assertNever default for an unrecognised PeerKey kind", () => {
+        // Same future-union-member pattern as key-derivation.test.ts: a new
+        // kind must fail compilation at peerKeyDescriptorOf until handled.
+        const bogus = { kind: "TLS_FUTURE_KEY" } as unknown as PeerKey;
+        expect(() => signatureSchemeAllowedForKey(bogus, "ed25519", "certificate-verify")).toThrow();
+    });
+
+    it("errors carry the certificate phase", () => {
+        try {
+            parseSubjectPublicKeyInfo(ED25519_SPKI.subarray(0, 12));
+            expect.unreachable("must throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsHandshakeError);
+            expect((e as TlsHandshakeError).phase).toBe("certificate");
+        }
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The full compatibility matrix.
+//
+// EXPECTED MATRIX — written out explicitly, cell by cell, from RFC 8446 §4.2.3
+// and RFC 5246 §7.4.3 plus the SHA-1 policy; NOT derived from the
+// implementation table. Columns: certificate-verify (TLS 1.3 CertificateVerify),
+// server-key-exchange (TLS 1.2 SKE), certificate.
+//
+// The matrix key objects are the PARSED keys (or the hand-built unsupported
+// key), so a mis-parse (e.g. PSS treated as plain RSA, secp256k1 mapped to a
+// supported curve) shifts rows and breaks cells — parsing and policy are
+// checked together.
+// ---------------------------------------------------------------------------
+
+const SUPPORTED_SCHEME_SECP256K1_KEY = parseSubjectPublicKeyInfo(
+    buildSpki(oid(OID_EC_PUBLIC_KEY), oid(OID_SECP256K1), EC_POINT_BITS),
+);
+
+const MATRIX_KEYS = {
+    rsa: parseSubjectPublicKeyInfo(RSA_SPKI),
+    "rsa-pss": parseSubjectPublicKeyInfo(spkiDer(rsaPssPair.publicKey)),
+    "ec-p256": parseSubjectPublicKeyInfo(EC_P256_SPKI),
+    "ec-p384": parseSubjectPublicKeyInfo(spkiDer(p384Pair.publicKey)),
+    "ec-p521": parseSubjectPublicKeyInfo(spkiDer(p521Pair.publicKey)),
+    ed25519: parseSubjectPublicKeyInfo(ED25519_SPKI),
+    unsupported: SUPPORTED_SCHEME_SECP256K1_KEY,
+} as const satisfies Record<string, PeerKey>;
+
+/** One matrix row: expected booleans per context for one (key kind, scheme). */
+interface MatrixRow {
+    readonly key: keyof typeof MATRIX_KEYS;
+    readonly scheme: SignatureScheme;
+    /** Allowed as a TLS 1.3 CertificateVerify signature scheme? */
+    readonly certificateVerify: boolean;
+    /** Allowed as a TLS 1.2 ServerKeyExchange signature scheme? */
+    readonly serverKeyExchange: boolean;
+    /** Allowed as a certificate-signature scheme for this key? */
+    readonly certificate: boolean;
+}
+
+const MATRIX: readonly MatrixRow[] = [
+    // ---- rsa (rsaEncryption key, RFC 8446 §4.2.3 + RFC 5246 §7.4.3) ----
+    { key: "rsa", scheme: "rsa_pss_rsae_sha256", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "rsa", scheme: "rsa_pss_rsae_sha384", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "rsa", scheme: "rsa_pss_rsae_sha512", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: true, certificate: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: true, certificate: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: true, certificate: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- rsa-pss (id-RSASSA-PSS key: only rsa_pss_pss_* would be legal per
+    // RFC 8446 §4.2.3 and those schemes are not in this package's union) ----
+    { key: "rsa-pss", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- EC P-256 (RFC 8446 §4.2.3: the scheme's curve must be the key's) ----
+    { key: "ec-p256", scheme: "ecdsa_secp256r1_sha256", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "ec-p256", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- EC P-384 ----
+    { key: "ec-p384", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "ecdsa_secp384r1_sha384", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "ec-p384", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- EC P-521 ----
+    { key: "ec-p521", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "ecdsa_secp521r1_sha512", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "ec-p521", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- Ed25519 ----
+    { key: "ed25519", scheme: "ed25519", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "ed25519", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- unsupported (secp256k1 EC key: no scheme may apply) ----
+    { key: "unsupported", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+];
+
+describe("signatureSchemeAllowedForKey: full matrix (key × scheme × context)", () => {
+    const CONTEXTS = [
+        ["certificate-verify", (row: MatrixRow) => row.certificateVerify],
+        ["server-key-exchange", (row: MatrixRow) => row.serverKeyExchange],
+        ["certificate", (row: MatrixRow) => row.certificate],
+    ] as const;
+
+    for (const [context, expectedOf] of CONTEXTS) {
+        describe(`context ${context}`, () => {
+            it.each(MATRIX.map((row) => [row.key, row.scheme, expectedOf(row)] as const))(
+                "%s × %s → %s",
+                (keyName, scheme, expected) => {
+                    expect(signatureSchemeAllowedForKey(MATRIX_KEYS[keyName], scheme, context)).toBe(expected);
+                },
+            );
+        });
+    }
+
+    it("the matrix covers every key kind, every package scheme and all three contexts", () => {
+        const schemes = new Set(MATRIX.map((row) => row.scheme));
+        expect(schemes.size).toBe(12);
+        expect(MATRIX.length).toBe(84);
+    });
+});
