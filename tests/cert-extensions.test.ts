@@ -21,6 +21,7 @@ import {
     parseKeyUsage,
     parseBasicConstraints,
 } from "../src/certificates/cert-extensions.js";
+import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT, parsePathLenConstraint } from "../src/certificates/ca-constraints.js";
 import { TlsHandshakeError } from "../src/errors.js";
 
 // ---------------------------------------------------------------------------
@@ -206,12 +207,16 @@ describe("parseExtensionsBlock", () => {
         expect(extensions[0]!.oid).toBe("2.5.29.19");
     });
 
-    it("stops scanning at an entry that is not a SEQUENCE", () => {
-        // SEQUENCE OF { INTEGER } — the lone entry is not an Extension SEQUENCE,
-        // so the block yields zero extensions rather than throwing.
+    it("throws when an entry is not a SEQUENCE", () => {
+        // SEQUENCE OF { INTEGER } — every entry of an Extensions block must be
+        // an Extension SEQUENCE (RFC 5280 §4.1.2.9); BoringSSL's ParseExtension
+        // fails its ReadSequence and rejects the certificate. The parser used
+        // to stop scanning silently, which accepted certificates Chrome
+        // rejects.
         const block = wrapSequence(wrapTag(0x02, new Uint8Array([0x01])));
-        const extensions = parseExtensionsBlock(block, 0, block.length);
-        expect(extensions).toEqual([]);
+        expect(() => parseExtensionsBlock(block, 0, block.length)).toThrow(
+            /expected Extension SEQUENCE inside extensions block/,
+        );
     });
 
     it("throws when the extnValue is not an OCTET STRING", () => {
@@ -317,5 +322,58 @@ describe("parseBasicConstraints", () => {
     it("returns true for cA = TRUE (any non-zero byte)", () => {
         const inner = wrapSequence(wrapTag(0x01, new Uint8Array([0xff])));
         expect(parseBasicConstraints(inner)).toBe(true);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// ca-constraints: the path-validation delta (keyCertSign bit, pathLenConstraint)
+// ---------------------------------------------------------------------------
+
+/** DER INTEGER with minimal length encoding. */
+function wrapIntegerBytes(content: Uint8Array): Uint8Array {
+    return wrapTag(0x02, content);
+}
+
+describe("hasKeyUsageBit (ca-constraints)", () => {
+    it("returns false when the value is not a BIT STRING", () => {
+        expect(hasKeyUsageBit(wrapIntegerBytes(new Uint8Array([0xff])), KEY_USAGE_KEY_CERT_SIGN_BIT)).toBe(false);
+    });
+
+    it("returns false when the bit index lies beyond the BIT STRING", () => {
+        // One content byte: bit 0 asserted, bits 1..8 unasserted.
+        const bitString = wrapTag(0x03, new Uint8Array([0x00, 0x80]));
+        expect(hasKeyUsageBit(bitString, 0)).toBe(true);
+        expect(hasKeyUsageBit(bitString, KEY_USAGE_KEY_CERT_SIGN_BIT)).toBe(false);
+    });
+
+    it("decodes bit 5 (keyCertSign) from the MSB-first layout", () => {
+        const asserted = wrapTag(0x03, new Uint8Array([0x00, 0b00000100]));
+        expect(hasKeyUsageBit(asserted, KEY_USAGE_KEY_CERT_SIGN_BIT)).toBe(true);
+        // 0b11111011 clears bit 5 only (bit value 4, i.e. 1 << (7 - 5)).
+        const unasserted = wrapTag(0x03, new Uint8Array([0x00, 0b11111011]));
+        expect(hasKeyUsageBit(unasserted, KEY_USAGE_KEY_CERT_SIGN_BIT)).toBe(false);
+    });
+});
+
+describe("parsePathLenConstraint (ca-constraints)", () => {
+    it("returns null when the value is not a SEQUENCE", () => {
+        expect(parsePathLenConstraint(wrapIntegerBytes(new Uint8Array([0x01])))).toBeNull();
+    });
+
+    it("returns null when no INTEGER element is present", () => {
+        expect(parsePathLenConstraint(wrapSequence(new Uint8Array(0)))).toBeNull();
+        // A lone cA BOOLEAN: no pathLenConstraint follows.
+        expect(parsePathLenConstraint(wrapSequence(wrapTag(0x01, new Uint8Array([0xff]))))).toBeNull();
+    });
+
+    it("decodes a present INTEGER (0 and multi-byte values)", () => {
+        expect(parsePathLenConstraint(wrapSequence(wrapIntegerBytes(new Uint8Array([0x00]))))).toBe(0);
+        expect(parsePathLenConstraint(wrapSequence(wrapIntegerBytes(new Uint8Array([0x03]))))).toBe(3);
+        expect(parsePathLenConstraint(wrapSequence(wrapIntegerBytes(new Uint8Array([0x01, 0x00]))))).toBe(256);
+    });
+
+    it("returns null for an over-long INTEGER (5 content bytes)", () => {
+        const big = wrapSequence(wrapIntegerBytes(new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05])));
+        expect(parsePathLenConstraint(big)).toBeNull();
     });
 });

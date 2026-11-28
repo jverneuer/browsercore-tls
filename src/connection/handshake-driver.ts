@@ -14,7 +14,7 @@
  */
 
 import type { Transport } from "@browsercore/transport";
-import type { CryptoProvider, HashId } from "@browsercore/contracts";
+import type { Certificate, CryptoProvider, HashId } from "@browsercore/contracts";
 import { TlsHandshakeError, type AlertLevel, type HandshakePhase as TimeoutPhase } from "../errors.js";
 import { CLIENT_HELLO_RECORD_VERSION, ContentType, cipherSuiteToAead } from "../record/record.js";
 import {
@@ -43,10 +43,6 @@ import type {
     KeyPair,
     TrafficSecrets,
 } from "../types.js";
-// `Certificate` is derived from the chain `validateCertificateChain` returns, so
-// we don't take a direct dependency on certificates.js here (keeps this module's
-// dependency list under the lint budget without sacrificing type precision).
-type ValidatedCertificate = Awaited<ReturnType<typeof validateCertificateChain>>["leaf"];
 // Import from the individual submodules (not the ./index.js barrel) to avoid a
 // dependency cycle: index.ts re-exports this module, so reaching back through
 // it would close the loop. The submodules are the real owners of these helpers.
@@ -112,8 +108,13 @@ export interface HandshakeContext {
     hsTrafficReady: boolean;
     /** Set when the server negotiates ALPN in EncryptedExtensions. */
     alpnProtocol?: string | undefined;
-    /** Set to the validated leaf once the Certificate message is consumed. */
-    peerCertificate?: ValidatedCertificate | undefined;
+    /**
+     * Set to the validated leaf once the Certificate message is consumed.
+     * Typed as THE canonical contract `Certificate` (contracts 0.2.8 carries
+     * the signatureAlgorithm/selfSigned fields, so tls re-exports that single
+     * definition instead of maintaining a local mirror — code-standards §22).
+     */
+    peerCertificate?: Certificate | undefined;
     /**
      * Mutable: the handshake phase currently in progress. Updated by the driver
      * before each step so {@link withTimeout} can report the true stall location

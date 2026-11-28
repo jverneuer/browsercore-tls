@@ -1,8 +1,9 @@
 /**
  * Tests for @browsercore/tls X.509/DER parsing internals.
  *
- * The certificate parser's error branches (readTlv, parseOid,
- * parseAlgorithmIdentifierOid, parseTime, parseName, parseExtensionsBlock,
+ * The certificate parser's error branches (readTlv, parseOid, the
+ * AlgorithmIdentifier structural checks now in signature-algorithm.ts,
+ * parseTime, parseName, parseExtensionsBlock,
  * parseSubjectAltNames, parseKeyUsage, parseBasicConstraints) are private and
  * reachable ONLY through parseCertificate with crafted DER input. This file
  * crafts minimal malformed DER buffers to exercise every one of those branches
@@ -14,14 +15,18 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
 const crypto = createTestCryptoProvider();
 import { generateKeyPairSync, createSign } from "node:crypto";
 import {
     parseCertificate,
+    parseCertificateDetails,
     validateHostname,
     verifyChain,
+    pemToDer,
 } from "../src/certificates/certificates.js";
 import type { Certificate, CertificateChain, TrustAnchor } from "../src/certificates/certificates.js";
 import { TlsHandshakeError } from "../src/errors.js";
@@ -188,10 +193,6 @@ function makeCertWithTail(commonName: string, extraTail: Uint8Array): { der: Uin
     return { der: encodeCertificate(tbsBytes, signature) };
 }
 
-function makeSelfSignedCert(commonName: string): { der: Uint8Array } {
-    return makeCertWithTail(commonName, new Uint8Array(0));
-}
-
 // ---------------------------------------------------------------------------
 // readTlv / outer Certificate structure errors.
 // ---------------------------------------------------------------------------
@@ -286,11 +287,45 @@ describe("TBSCertificate field parser errors", () => {
         expect(() => parseCertificate(cert)).toThrow(/empty OID/);
     });
 
-    it("throws on an unsupported signature algorithm OID", () => {
-        const sig = wrapSequenceOf(wrapOid("1.2.840.113549.1.1.5")); // sha1RSA — unsupported
-        const tbs = wrapSequenceOf(wrapInteger(new Uint8Array([0x01])), sig);
+    // Structurally complete TBSCertificate skeleton with a SUBSTITUTED
+    // signature AlgorithmIdentifier, so algorithm-policy tests exercise the
+    // full parse path (parseCertificate never reaches validity/subject on a
+    // bare serial+algorithm skeleton).
+    function tbsWithSignatureAlgorithm(signatureAlgorithm: Uint8Array): Uint8Array {
+        const subject = wrapSequenceOf(wrapSetOf(wrapSequenceOf(wrapOid("2.5.4.3"), wrapUtf8String(new TextEncoder().encode("x")))));
+        const validity = wrapSequenceOf(wrapGeneralizedTime("20240101000000Z"), wrapGeneralizedTime("20340101000000Z"));
+        return wrapSequenceOf(
+            wrapInteger(new Uint8Array([0x01])),
+            signatureAlgorithm,
+            subject, // issuer == subject (self-signed)
+            validity,
+            subject,
+            wrapSequenceOf(wrapOid("1.2.840.10045.2.1"), wrapOid("1.2.840.10045.1.1"), wrapBitString(new Uint8Array(32).fill(0xaa))),
+        );
+    }
+
+    it("reports sha1WithRSAEncryption as a rejected algorithm instead of throwing (0.4.19)", () => {
+        // parseCertificate NEVER throws for an algorithm we merely do not
+        // accept: a SHA-1-signed certificate must parse so the rejection
+        // policy (and old SHA-1 trust anchors) can be handled by the caller.
+        const sig = wrapSequenceOf(wrapOid("1.2.840.113549.1.1.5"), wrapNull()); // sha1WithRSAEncryption
+        const tbs = tbsWithSignatureAlgorithm(sig);
         const cert = wrapSequence(concatBytes(tbs, sig, wrapBitString(new Uint8Array(0))));
-        expect(() => parseCertificate(cert)).toThrow(/unsupported signature algorithm OID/);
+        const parsed = parseCertificate(cert);
+        expect(parsed.signatureAlgorithm).toEqual({
+            kind: "rejected",
+            reason: "sha1",
+            oid: "1.2.840.113549.1.1.5",
+        });
+        expect(parsed.selfSigned).toBe(true);
+    });
+
+    it("reports an unknown signature algorithm OID as rejected-unknown instead of throwing", () => {
+        const sig = wrapSequenceOf(wrapOid("1.2.3.4.5"), wrapNull()); // no such signature algorithm
+        const tbs = tbsWithSignatureAlgorithm(sig);
+        const cert = wrapSequence(concatBytes(tbs, sig, wrapBitString(new Uint8Array(0))));
+        const parsed = parseCertificate(cert);
+        expect(parsed.signatureAlgorithm).toEqual({ kind: "rejected", reason: "unknown", oid: "1.2.3.4.5" });
     });
 
     it("throws when the validity field is not a SEQUENCE", () => {
@@ -386,15 +421,17 @@ describe("extensions block parser errors", () => {
         expect(() => parseCertificate(der)).toThrow(/expected extensions SEQUENCE/);
     });
 
-    it("skips an extension entry that is not a SEQUENCE", () => {
-        // SEQUENCE OF { INTEGER } — entry is not a SEQUENCE. The parser is lenient
-        // here: it stops scanning extensions rather than throwing, so the cert parses
-        // and falls back to the CN (no valid SANs were extracted).
+    it("throws when an extension entry is not a SEQUENCE", () => {
+        // SEQUENCE OF { INTEGER } — an extension entry that is not itself a
+        // SEQUENCE is a structural fault, not a scan stop: BoringSSL's
+        // ParseExtensions reads each element and ParseExtension's ReadSequence
+        // fails, rejecting the whole certificate (RFC 5280 §4.1.2.9 requires
+        // every entry of Extensions to be an Extension SEQUENCE). The parser
+        // used to stop scanning silently, which accepted certificates Chrome
+        // rejects.
         const tail = tailWith(wrapSequence(wrapInteger(new Uint8Array([0x00]))));
         const { der } = makeCertWithTail("example.com", tail);
-        const cert = parseCertificate(der);
-        expect(cert.subjectAltNames).toEqual([]);
-        expect(cert.commonName).toBe("example.com");
+        expect(() => parseCertificate(der)).toThrow(/expected Extension SEQUENCE inside extensions block/);
     });
 
     it("throws when the extnValue is not an OCTET STRING", () => {
@@ -519,7 +556,9 @@ describe("validateHostname edge cases", () => {
             notAfter: Number.MAX_SAFE_INTEGER,
             keyUsageDigitalSignature: true,
             keyUsageKeyEncipherment: false,
-            signatureScheme: "ecdsa_secp256r1_sha256",
+            // 0.4.19: parsed algorithm is a supported/rejected union, not a scalar.
+            signatureAlgorithm: { kind: "supported", scheme: "ecdsa_secp256r1_sha256" },
+            selfSigned: false,
             signatureValue: new Uint8Array(0),
             issuer: "",
             isCa: false,
@@ -550,41 +589,43 @@ describe("validateHostname edge cases", () => {
 });
 
 // ---------------------------------------------------------------------------
-// verifyChain: intermediate CA + base64Decode non-alphabet branch.
+// verifyChain: intermediate CA enforcement (real chains from the fixtures).
 // ---------------------------------------------------------------------------
 
 describe("verifyChain intermediate-CA enforcement", () => {
+    // Real root → intermediate → leaf chains from tests/fixtures/certs (see its
+    // README); the no-ca-intermediate variant lacks basicConstraints on the
+    // intermediate so the cA decision is the only variable between the pair.
+    const FIXTURES = fileURLToPath(new URL("./fixtures/certs/", import.meta.url));
+    const fixtureDer = (pair: string, file: string): Uint8Array =>
+        pemToDer(readFileSync(`${FIXTURES}${pair}/${file}`, "utf8"));
+    const NOW = Math.floor(Date.UTC(2050, 0, 1) / 1000);
+
     it("rejects a chain whose intermediate is not a CA", async () => {
-        // leaf signed by an intermediate that does NOT set cA=TRUE.
-        const leaf = parseCertificate(makeSelfSignedCert("example.com").der);
-        const intermediate = parseCertificate(makeSelfSignedCert("intermediate.example.com").der);
-        // intermediate.isCa is false (no basicConstraints extension).
-        const chain: CertificateChain = { leaf, intermediates: [intermediate], root: intermediate };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: intermediate.subjectPublicKeyInfo,
-            subject: intermediate.issuer,
+        // Real signatures: the path BUILDS (DN + signature both check out) and
+        // the cA-flag check on the built path is what rejects it.
+        const chain: CertificateChain = {
+            leaf: parseCertificateDetails(fixtureDer("no-ca-intermediate", "leaf.pem")),
+            intermediates: [parseCertificateDetails(fixtureDer("no-ca-intermediate", "intermediate.pem"))],
         };
+        const anchor: TrustAnchor = parseCertificateDetails(fixtureDer("no-ca-intermediate", "ca.pem"));
         await expect(
-            verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
-        ).rejects.toMatchObject({ cause: { message: expect.stringMatching(/missing basicConstraints cA/) } });
+            verifyChain(chain, [anchor], "example.com", NOW, crypto),
+        ).rejects.toMatchObject({
+            reason: "not-a-ca",
+            cause: { message: expect.stringMatching(/missing basicConstraints cA/) },
+        });
     });
 
     it("accepts a chain whose intermediate IS a CA", async () => {
-        // One self-signed CA certificate (cA=TRUE, CN="example.com") used as leaf,
-        // intermediate, and root. Because it is self-signed, its signature verifies
-        // against its own SPKI at every step — so the cA flag is the only variable
-        // between this test and the rejected non-CA case above.
-        const bc = basicConstraintsExt(wrapSequence(wrapTag(0x01, new Uint8Array([0xff]))));
-        const tail = wrapTag(0xa3, wrapSequence(bc));
-        const ca = parseCertificate(makeCertWithTail("example.com", tail).der);
-        expect(ca.isCa).toBe(true);
-        const chain: CertificateChain = { leaf: ca, intermediates: [ca], root: ca };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: ca.subjectPublicKeyInfo,
-            subject: ca.issuer,
+        const chain: CertificateChain = {
+            leaf: parseCertificateDetails(fixtureDer("rsa-pkcs1-sha256", "chain-leaf.pem")),
+            intermediates: [parseCertificateDetails(fixtureDer("rsa-pkcs1-sha256", "intermediate.pem"))],
         };
+        const anchor: TrustAnchor = parseCertificateDetails(fixtureDer("rsa-pkcs1-sha256", "ca.pem"));
+        expect(chain.intermediates[0]!.isCa).toBe(true);
         await expect(
-            verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
+            verifyChain(chain, [anchor], "example.com", NOW, crypto),
         ).resolves.toBeUndefined();
     });
 });

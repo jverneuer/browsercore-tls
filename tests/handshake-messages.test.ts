@@ -170,25 +170,27 @@ describe("parseAlpnFromEncryptedExtensions", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseCertificateMessage", () => {
-    it("parses a single-cert chain into leaf/root with no intermediates", () => {
+    it("parses a single-cert chain into the leaf with no intermediates", () => {
         const der = makeSelfSignedCert("example.com");
         const body = buildCertMessageBody([der]);
         const chain = parseCertificateMessage(body);
         expect(chain.intermediates).toHaveLength(0);
         expect(chain.leaf.commonName).toBe("example.com");
-        expect(chain.root).toBe(chain.leaf);
     });
 
-    it("parses a multi-cert chain preserving leaf/intermediate/root order", () => {
+    it("keeps every non-leaf entry in wire order (no root forcing)", () => {
         const leaf = makeSelfSignedCert("leaf.example.com");
         const inter = makeSelfSignedCert("intermediate.example.com");
         const root = makeSelfSignedCert("root.example.com");
         const body = buildCertMessageBody([leaf, inter, root]);
         const chain = parseCertificateMessage(body);
         expect(chain.leaf.commonName).toBe("leaf.example.com");
-        expect(chain.root.commonName).toBe("root.example.com");
-        expect(chain.intermediates).toHaveLength(1);
+        // The chain carries the SERVER-SENT list verbatim: whether the last
+        // entry is a root is a path-building decision, not a parse decision —
+        // so both trailing entries land in intermediates, in wire order.
+        expect(chain.intermediates).toHaveLength(2);
         expect(chain.intermediates[0]!.commonName).toBe("intermediate.example.com");
+        expect(chain.intermediates[1]!.commonName).toBe("root.example.com");
     });
 
     it("throws when the certificate_list is empty", () => {

@@ -124,20 +124,33 @@ graceful close. Missing: `handshake_failure` (40), `bad_certificate` (42), `decr
 | Hostname validation (SAN/CN) | ✅ | RFC 6125 | `certificates/hostname.ts` | — | — |
 | Wildcard matching | ✅ | RFC 6125 §6.4.3 | `certificates/hostname.ts:34-48` | — | — |
 | IP address SAN matching | ❌ | RFC 6125 §6.4 | `certificates/hostname.ts` | P3 | S |
-| Chain signature verification | ✅ | RFC 5280 | `certificates/certificates.ts:268-351` | — | — |
-| Trust anchor matching | ✅ | RFC 5280 | `certificates/certificates.ts:328-334` | — | — |
-| Validity period check | ✅ | RFC 5280 | `certificates/certificates.ts:278-284` | — | — |
+| Chain signature verification | ✅ | RFC 5280 | `certificates/certificate-path.ts` (building IS the verification) | — | — |
+| Trust anchor matching | ✅ | RFC 5280 | `certificates/certificate-path.ts` (issuer edges verified; a certificate that IS an anchor matched by DN+SPKI identity, never signature-verified; expired anchors exempt) | — | — |
+| Validity period check | ✅ | RFC 5280 | `certificates/certificate-path.ts` (`checkPathValidityWindow`; anchors exempt per §6.1) | — | — |
 | **CertificateVerify signature** | **🔴** | RFC 8446 §4.4.3 | — | **P0** | M |
-| Path building (multi-intermediate) | 🔶 | RFC 5280 §6 | `certificates/certificates.ts:303-310` | P2 | M |
+| Path building (multi-intermediate) | ✅ | RFC 5280 §6 | `certificates/certificate-path.ts` (depth-first search with backtracking over candidates: out-of-order/extra/root-omitted entries, cross-signed variants in any order, cycle-safe, 8-intermediate cap) | — | — |
+| BasicConstraints/keyUsage issuer checks | ✅ | RFC 5280 §6.1.3 | `certificates/certificate-path.ts` (`checkPathCaConstraints`) | — | — |
+| pathLenConstraint enforcement | ✅ | RFC 5280 §4.2.1.9 | `certificates/certificate-path.ts` (`checkPathLengthConstraints`) | — | — |
+| Unrecognized critical extensions rejected | ✅ | RFC 5280 §4.2 | `certificates/extension-policy.ts` + `certificates/certificate-path.ts` (`checkPathCriticalExtensions`; BoringSSL `VerifyNoUnconsumedCriticalExtensions` set at Chromium 140's pinned revision; trust anchor exempt; trust-anchors-supplied mode only) | — | — |
+| extendedKeyUsage enforcement (SERVER_AUTH) | ✅ | RFC 5280 §4.2.1.12 | `certificates/certificate-path.ts` (`checkPathServerAuthEku`) + `certificates/extension-policy.ts` (BoringSSL `VerifyExtendedKeyUsage` `KeyPurpose::SERVER_AUTH`, the policy Chromium 140's cert_verify_proc_builtin runs; present EKU needs serverAuth/anyEKU; absent accepted; anchor exempt) | — | — |
 | OCSP stapling | ❌ | RFC 6066 §8 | — | P3 | M |
 | CRL checking | ❌ | RFC 5280 | — | P4 | M |
 | Certificate Transparency | ❌ | RFC 6962 | — | P4 | M |
-| Name constraints checking | ❌ | RFC 5280 §4.2.1.10 | — | P4 | M |
+| Name constraints checking | ❌ | RFC 5280 §4.2.1.10 | — (a CRITICAL nameConstraints certificate is rejected via `unsupported-critical-extension` until this lands — RFC 5280 §4.2) | P4 | M |
 
-**🔶 Path building:** `verifyChain` assumes the certificates in the server's Certificate
-message are already in the correct order (leaf → intermediate(s) → root). It does not
-attempt to build a path from multiple possible ordering or cross-signed intermediates. This
-works for most real-world chains but fails for unusual configurations.
+**✅ Path building (resolved):** `buildCertificatePath` (certificates/certificate-path.ts)
+builds the RFC 5280 §6.1 path from the leaf with a depth-first search that BACKTRACKS over
+candidates (anchors first, then server certificates in wire order): each candidate needs
+byte-equal issuer/subject DNs AND a verifying signature, and each completed candidate path
+must pass the checks (validity, CA flags, path length) — the result is the first FULLY VALID
+path, so variant order never matters. A certificate that IS an anchor (self-signed, DN+SPKI
+bytes) is matched by identity and never signature-verified; anchors are exempt from the path
+checks (an expired anchor still verifies chains under it). Root-omitted (the normal case),
+root-included, out-of-order, extra-certificate and cross-signed chains all verify; a
+two-certificate cycle terminates (certificates are never reused) and paths over 8
+intermediates fail. When every candidate is exhausted the DEEPEST failure is reported. The
+former positional `root` field on `CertificateChain` is gone — the server-sent list is kept
+verbatim.
 
 **🔴 CertificateVerify signature:** See §1.1 above — the signature in CertificateVerify is
 never checked.
@@ -189,10 +202,10 @@ never checked.
 | x448 key exchange | ❌ | `connection/key-exchange.ts:75-79` | P4 | M |
 | FFDHE groups | ❌ | `connection/key-exchange.ts:76-79` | P4 | M |
 | Post-quantum hybrid (Kyber/MLKEM) | 🔶 | Advertised only (`types.ts:87-88`) | P4 | L |
-| ECDSA signature verification | ✅ | `certificates/der.ts:217-219` | — | — |
-| RSA-PSS verification | ✅ | `test-helpers.ts:305-316` | — | — |
-| RSA-PKCS1 verification | ✅ | `test-helpers.ts:317-319` | — | — |
-| Ed25519 verification | ❌ | — | P2 | M |
+| ECDSA signature verification | ✅ | mapping `certificates/signature-algorithm.ts`; verification via `CryptoProvider.verifySignature` | — | — |
+| RSA-PSS verification | ✅ | `certificates/signature-algorithm.ts` + `test-helpers.ts` `verifySignature` | — | — |
+| RSA-PKCS1 verification | ✅ | `test-helpers.ts` `verifySignature` | — | — |
+| Ed25519 verification | ✅ | `certificates/signature-algorithm.ts` + `test-helpers.ts` (null-digest verify) | — | — |
 
 ### 1.9 Security & Protocol Hardening
 
@@ -801,7 +814,7 @@ These are lower-priority features for completeness:
 - **Post-handshake authentication** (§4.6.2) — not implemented
 - **Record size limit** (RFC 8449) — not negotiated
 - **TLS 1.2 fallback** — clean rejection only; full implementation is a major effort
-- **Ed25519 signature verification** — requires crypto backend support
+- **Ed25519 signature verification** — implemented (0.4.19: parser + test provider)
 - **secp521r1 / x448 / FFDHE key exchange** — requires crypto backend support
 
 ---
@@ -861,7 +874,7 @@ These items were reviewed and found correct:
 | CCS + full handshake | Unit only | Never tested in full handshake flow (sim doesn't send CCS) |
 | AES-128-CCM | Untested live | Only GCM and ChaCha20 tested |
 | secp256r1/secp384r1 | Unit tested | Not tested in full handshake (profile filters them out at `handshake-driver.ts:131`) |
-| RSA-PSS cert chain | Untested | Sim uses self-signed ECDSA only |
+| RSA-PSS cert chain | ✅ Tested | Fixture pairs (`tests/fixtures/certs/`) + sim `leafCertificate` override |
 | Alert handling (sent) | Untested | Client never sends protocol alerts |
 | KeyUpdate | Untested | Not implemented |
 | HRR | Untested | Not implemented |

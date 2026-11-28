@@ -3,11 +3,11 @@
 [![npm version](https://img.shields.io/npm/v/@browsercore/tls)](https://www.npmjs.com/package/@browsercore/tls)
 [![CI](https://img.shields.io/github/actions/workflow/status/jverneuer/browsercore-tls/ci.yml?label=ci)](https://github.com/jverneuer/browsercore-tls/actions/workflows/ci.yml)
 
-A TLS 1.3 client implemented entirely in TypeScript, with optional TLS 1.2
-fallback (RFC 5246). TLS 1.2 support is gated behind server negotiation: if the
-server selects a TLS 1.2 cipher suite, the handshake driver branches to
-runTls12Handshake(). Requesting a TLS 1.2-only handshake (one that cannot
-negotiate TLS 1.3) is rejected up front with a typed error.
+A TLS 1.3-only client implemented entirely in TypeScript (RFC 8446). There is
+no TLS 1.2 fallback: a profile that cannot negotiate TLS 1.3 is rejected up
+front with a typed `TlsHandshakeError`, and a server that answers with a
+TLS 1.2 cipher suite or a downgrade sentinel aborts the handshake with the
+same typed error.
 
 ## Responsibility
 
@@ -68,10 +68,222 @@ await tls.close();
 | `resolveProfile()` | function | Look up a profile by name and fill in serverName |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
+| `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
+| `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long`, `unsupported-critical-extension`, `missing-server-auth-eku` |
 | `TlsDecryptError` | class | Record decryption / auth failure |
 | `TlsAlertError` | class | TLS alert with level + description |
+| `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields; the canonical contract type) |
+| `ParsedCertificate` | interface | tls-internal superset of `Certificate` carrying the subject/issuer DN byte spans, keyUsage presence + keyCertSign bit, `pathLenConstraint`, the ordered extension inventory (`extensions`: `{ oid, critical, value }` per RFC 5280 §4.1.2.9), and the parsed extendedKeyUsage OID list (`extendedKeyUsagePresent` + `extendedKeyUsage`) |
+| `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order (breaking change in 0.4.19: the forced `root` field is gone) |
+| `TrustAnchor` | type alias | A parsed certificate trusted a priori (= `ParsedCertificate`; breaking change in 0.4.19: was `{ subjectPublicKeyInfo, subject }`) |
+| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored` — `reason` is one of `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long`, `unsupported-critical-extension`, `missing-server-auth-eku` (every certificate failure reason except `no-anchors`, which `verifyChain` raises before building), plus the fully rendered `message` and the certificate the failure names |
+| `buildCertificatePath()` / `parseCertificateDetails()` | functions | The pure RFC 5280 §6.1 path builder; the full internal parse behind `parseCertificate` |
+| `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
 | `Clock` | interface (re-export) | Canonical time source from `@browsercore/contracts`, injected via `TlsOptions.clock` |
 | `systemClock` | const | Default `Clock` over the plain JS globals (`Date.now`, `performance.now`, `setTimeout`) |
+
+## Certificate signature algorithms
+
+`parseCertificate` never rejects a structurally valid certificate because of
+its signature algorithm. Instead it reports the parsed SignatureAlgorithm
+Identifier (OID **and** parameters, RFC 5280 §4.1.1.2 / RFC 4055 §3.1) as a
+`Certificate.signatureAlgorithm` discriminated union:
+
+- `{ kind: "supported", scheme }` — maps to a TLS `SignatureScheme` usable for
+  chain-signature verification.
+- `{ kind: "rejected", reason, oid }` — `reason` is one of `"sha1"`, `"md5"`,
+  `"pss-parameters"` (missing/non-conforming RSA-PSS parameters) or `"unknown"`.
+
+Supported mappings: RSA PKCS#1 v1.5 SHA-256/384/512 (`rsa_pkcs1_*`), RSA-PSS
+SHA-256/384/512 with MGF1 using the same hash and salt = digest length
+(`rsa_pss_rsae_*` — the rsae/pss split only exists for TLS CertificateVerify;
+certificate signatures are verified with the issuer's key, so only the hash
+matters), ECDSA with SHA-256/384/512 (`ecdsa_secp256r1_sha256`,
+`ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` — the curve in the name is
+the conventional pairing; verification uses the issuer's actual key), and
+Ed25519 (parameters absent).
+
+This is a breaking rename in 0.4.19: `Certificate.signatureScheme: SignatureScheme`
+(a scalar that threw at parse time for every OID outside four hardcoded
+entries) is replaced by `Certificate.signatureAlgorithm` above.
+
+### Rejection policy
+
+`validateCertificateChain` enforces signature-algorithm policy in EVERY mode —
+with or without trust anchors — the way Chrome does: a chain certificate whose
+signature algorithm is `rejected` fails the handshake with a typed
+`TlsHandshakeError` (phase `"certificate"`) naming the certificate (index +
+issuer), the reason, and the OID. Self-signed certificates are EXEMPT: their
+signature covers nothing the client relies on, and old trust anchors are
+commonly self-signed with SHA-1 — so a SHA-1-self-signed root parses, can sit
+in `trustAnchors`, and is never refused. When trust anchors are supplied,
+`verifyChain` verifies each signature with the certificate's real scheme and
+fails with a typed error for a rejected scheme before touching the crypto
+provider.
+
+Related diagnostics: the "certificate data may be compressed (RFC 8879)" hint
+in a `Certificate`-message parse failure appears only when the offending entry
+does not start with a DER SEQUENCE tag (0x30); a 0x30-prefixed entry surfaces
+the parser's own error unchanged.
+
+## Certificate chain validation
+
+`parseCertificateMessage` keeps the server-sent list VERBATIM (`leaf` +
+`intermediates` in wire order); there is no forced `root` field, because
+servers almost always omit the root and whether the last entry is a root, an
+intermediate, or an unrelated certificate is decided by path building, never by
+wire position. When trust anchors are supplied (`TlsOptions.trustAnchors`, raw
+DER), `verifyChain` builds the certification path per RFC 5280 §6.1 with a
+DEPTH-FIRST SEARCH WITH BACKTRACKING: at each step the candidates for the
+current certificate's issuer are tried anchors-first, then the remaining
+server-sent certificates in wire order. A candidate matches when its subject
+DN equals the current certificate's issuer DN **byte-for-byte** (the same
+comparison the parser uses for `selfSigned`; the DN is only the candidate
+filter — the signature check with the candidate's public key is what actually
+binds issuer to subject) and its key verifies the current certificate's
+signature over its TBSCertificate using the certificate's own
+`signatureAlgorithm` scheme. Every completed candidate path is then checked
+(validity window, basicConstraints/keyCertSign, pathLenConstraint); the
+result is the FIRST FULLY VALID path, and a candidate whose completed path
+fails a check is abandoned for the next candidate — so the outcome never
+depends on the order the server happened to choose (e.g. a cross-signed
+intermediate sent in a pathlen-constrained and an unconstrained variant).
+Only when every candidate is exhausted is the path reported unanchored, with
+the failure observed at the DEEPEST search depth (the attempt that got
+closest to acceptance; a completed-but-invalid path outranks a dead end at
+the same prefix; ties resolve to the first attempt in search order). Every
+signature verification performed while building IS the chain verification —
+no pair is verified twice (the number of verifications is bounded by
+candidates × path length). A certificate is never used twice on one path
+(cycles terminate) and at most 8 intermediates are accepted
+(`MAX_PATH_INTERMEDIATES`).
+
+PINNED ANCHORS — matched by identity, never signature-verified: a certificate
+that is itself an anchor (self-signed, subject DN bytes AND
+subjectPublicKeyInfo bytes equal to the anchor's) ends the path immediately
+WITHOUT any signature verification, because there is no issuer edge left to
+verify — so a pinned leaf verifies regardless of its own signature algorithm
+(a SHA-1 or unknown-OID self-signature is accepted). A pinned leaf is still a
+WIRE certificate, and wire certificates are always validity-checked: an
+EXPIRED pinned leaf fails with reason `expired` (the outcome is identical
+whether the pinned match reuses the same parsed object or a second parse of
+the same DER — there is no object-identity exemption). Only the trust anchor
+ITSELF, in its position as the ISSUER of the top certificate (the parsed
+anchor object, which is never part of the built path), is exempt from the
+validity and CA checks — this matches BoringSSL, which checks the target's
+validity unconditionally even for a directly trusted leaf. A NON-self-signed
+certificate whose issuer is an anchor is a real edge and stays
+signature-verified. A self-signed certificate that merely SHARES the anchor's
+subject DN but not its SPKI is a name collision: it is not the anchor and has
+no (real) issuer, so it fails with `no-issuer`.
+
+Exactly what is checked, and when:
+
+1. **Hostname** — always, first: SAN DNS names, then the legacy CommonName
+   (RFC 6125). A mismatch fails before anything else, in every mode (before
+   even the no-anchors guard in `verifyChain`).
+2. **Signature-algorithm policy** — always: a `rejected` algorithm on a
+   non-self-signed chain certificate fails the handshake (see the previous
+   section). Self-signed certificates are exempt.
+3. **Chain building + signatures** — only when trust anchors are supplied:
+   the path must reach an anchor — by issuer-edge verification or by pinned
+   identity — and be fully valid.
+4. **Validity window** — on EVERY wire certificate of the built path (leaf +
+   intermediates, a pinned leaf included) at the injected `now`; only the
+   trust anchor itself is exempt (RFC 5280 §6.1: an anchor is trusted a
+   priori and, as the issuer of the top certificate, is not part of the
+   built path), so a chain under an EXPIRED anchor still verifies while an
+   expired intermediate — or an expired pinned leaf — fails.
+5. **Issuer authorization** — on the built path: every intermediate must
+   carry basicConstraints cA=TRUE (RFC 5280 §6.1.3 (k)) and, when it carries
+   a keyUsage extension, the keyCertSign bit (§4.2.1.3). Absence of keyUsage
+   is tolerated; absence of the cA flag is not.
+6. **pathLenConstraint** — on the built path: every issuer (each
+   intermediate, and the anchor as issuer of the top intermediate — RFC 5280
+   §6.1.1 (h) seeds the limit from the anchor) may have at most its
+   `pathLenConstraint` non-self-issued intermediates below it.
+7. **extendedKeyUsage (SERVER_AUTH)** — on the built path, exactly as Chrome
+   140 enforces it (BoringSSL `VerifyExtendedKeyUsage` with
+   `KeyPurpose::SERVER_AUTH` — the value cert_verify_proc_builtin.cc passes for
+   every TLS-server verification — "Legacy compatible" branch): every path
+   certificate that CARRIES an EKU extension must include id-kp-serverAuth
+   (1.3.6.1.5.5.7.3.1) or anyExtendedKeyUsage (2.5.29.37.0), or the path fails
+   with `missing-server-auth-eku` (BoringSSL: `if (cert.has_extended_key_usage()
+   && !has_server_auth_eku && !has_any_eku) errors->AddError(kEkuLacksServerAuth)`
+   — raised for the target AND every issuer alike). An ABSENT extension is
+   accepted (on a leaf it is only Chrome's `kEkuNotPresent` warning; on
+   intermediates "we allow the noEKU case to permit everything"); an EMPTY EKU
+   sequence is present-but-permitting-nothing and fails; codeSigning /
+   timeStamping / OCSP-signing EKUs alongside serverAuth are warnings-only in
+   this mode (`add_error_if_strict`). The trust anchor is exempt (BoringSSL's
+   verification loop: "Don't do any other checks for root certificates").
+8. **Unrecognized critical extensions** — on the built path (RFC 5280 §4.2: "A
+   certificate-using system MUST reject the certificate if it encounters a
+   critical extension it does not recognize or a critical extension that
+   contains information that it cannot process"), mirroring BoringSSL's
+   `VerifyNoUnconsumedCriticalExtensions` + `IsHandledCriticalExtension` at the
+   BoringSSL revision Chromium 140 pins (0a0009998fa180695f3e2071805dc03c9a5f3124):
+   a CRITICAL extension fails the path with `unsupported-critical-extension`
+   (naming the OID and the certificate) unless it is in the recognized set —
+   exactly BoringSSL's: basicConstraints (2.5.29.19, processed),
+   keyUsage (2.5.29.15, keyCertSign processed; BoringSSL's own comment: "Key
+   Usage is NOT processed for end-entity certificates … however it is
+   considered 'handled' here in order to allow being marked as critical"),
+   extendedKeyUsage (2.5.29.37, processed — rule 7), subjectAltName
+   (2.5.29.17, processed — the hostname check), policyMappings (2.5.29.33),
+   policyConstraints (2.5.29.36) and inhibitAnyPolicy (2.5.29.54) (accepted
+   like BoringSSL's unconditional `return true`; policy ENFORCEMENT is a
+   documented limitation below), certificatePolicies (2.5.29.32) when the
+   value parses with only CPS (1.3.6.1.5.5.7.2.1) or userNotice
+   (1.3.6.1.5.5.7.2.2) qualifiers — BoringSSL: "if the extension is marked
+   critical need to ensure there weren't any qualifiers other than User Notice
+   / CPS" — and MSApplicationPolicies (1.3.6.1.4.1.311.21.10) when an EKU
+   extension is also present (crbug.com/1439638). Everything else critical —
+   including cRLDistributionPoints (2.5.29.31), authorityInfoAccess
+   (1.3.6.1.5.5.7.1.1), the embedded SCT list (1.3.6.1.4.1.11129.2.4.2), the
+   CT poison extension (1.3.6.1.4.1.11129.2.4.3 — Chrome never accepts
+   pre-certificates here: `SimplePathBuilderDelegate::AcceptPreCertificates()`
+   returns false), and the Netscape certificate-type extension
+   (2.16.840.1.113730.1.1) — is rejected. The trust anchor is exempt in every
+   position (issuer or pinned identity — Chrome's loop skips the root), and
+   the checks run ONLY when trust anchors are supplied: hostname-only mode
+   performs no chain validation at all. The extension STRUCTURE is validated
+   at parse time like BoringSSL's `ParseExtensions`: at least one extension
+   when the block is present, every entry a SEQUENCE { OID, critical?,
+   OCTET STRING } with no trailing data, an explicit critical=FALSE rejected
+   (DER requires DEFAULT values be omitted, X.690 §11.5), duplicate OIDs
+   rejected, and a present-but-malformed EKU value rejected
+   (`kFailedParsingEku`).
+
+Every certificate-phase failure is a `TlsCertificateError` (a
+`TlsHandshakeError` with phase `"certificate"`) carrying a discriminated
+`reason`: `no-anchors` (verifyChain called with an empty anchor list — never a
+vacuous success), `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`,
+`not-a-ca`, `missing-key-cert-sign`, `path-too-long`,
+`unsupported-critical-extension`, `missing-server-auth-eku`. The message names
+the offending certificate (wire index + issuer DN — and, for the extension and
+EKU failures, the offending OID) so an operator can identify it without
+re-running the handshake.
+
+Explicit limitations — current scope, tracked as a separate follow-up subset
+(not permanent design decisions): no revocation checking of any kind (no
+CRL, no OCSP — neither stapled nor fetched); NO NAME CONSTRAINTS (RFC 5280
+§4.2.1.10) — a certificate carrying a CRITICAL nameConstraints extension is
+REJECTED (`unsupported-critical-extension`) until the name-constraints subset
+lands, because this verifier cannot process it and RFC 5280 §4.2 requires
+rejecting unprocessed critical extensions (the same certificate WITHOUT the
+critical flag is accepted; openssl, which processes name constraints, accepts
+both); no AIA fetching; no policy constraints / policy mappings /
+certificate-policies ENFORCEMENT (the critical-acceptance of those OIDs above
+only mirrors BoringSSL's parseability bar — the constraint VALUES are not
+applied, and non-critical policy extensions are not parsed at all: a
+malformed VALUE of an extension this verifier does not process is ignored
+where Chrome rejects the certificate at parse time); no IP-address SAN
+matching. Additionally, DN comparison is byte-exact: a path whose
+issuer/subject encodings differ for the same DN (rare; real CAs copy the DER
+bytes) fails with `no-issuer` rather than being leniently matched, and the
+inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced
+(the TBSCertificate identifier is authoritative).
 
 ## Dependency graph
 
@@ -165,7 +377,7 @@ directly and receives the engine via injection, exactly like crypto/transport
 - NewSessionTicket / session resumption / PSK / 0-RTT
 - Mutual TLS (client certificate)
 - Certificate compression
-- Additional key-share groups beyond X25519
+- Key-share groups beyond X25519, secp256r1, secp384r1, and the X25519MLKEM768 hybrid (secp521r1 / x448 / FFDHE fail with a typed error — the crypto backend does not expose them)
 
 ## Development
 

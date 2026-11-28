@@ -1,7 +1,8 @@
 /**
  * @browsercore/tls — public API surface.
  *
- * A TLS 1.3 (and 1.2 fallback) client implemented entirely in TypeScript.
+ * A TLS 1.3-only client (RFC 8446; a server negotiating TLS 1.2 is rejected
+ * with a typed error) implemented entirely in TypeScript.
  * Depends on @browsercore/transport and @browsercore/crypto — never node:crypto directly.
  * Higher layers (http1, http2, fetch) compose exclusively through these exports.
  */
@@ -19,11 +20,12 @@ export type { Clock, CryptoProvider } from "@browsercore/contracts";
 export {
     TlsError,
     TlsHandshakeError,
+    TlsCertificateError,
     TlsDecryptError,
     TlsAlertError,
     ensureTlsError,
 } from "./errors.js";
-export type { HandshakePhase, AlertLevel } from "./errors.js";
+export type { HandshakePhase, AlertLevel, CertificateFailureReason } from "./errors.js";
 
 export {
     type ApplicationData,
@@ -77,8 +79,26 @@ export type {
 export { ExtensionType, parseExtensions, findExtension, wireToNamedGroup } from "./extensions/extensions.js";
 export type { TlsExtension } from "./extensions/extensions.js";
 
-export { parseCertificate, validateHostname, verifyChain, pemToDer } from "./certificates/certificates.js";
-export type { Certificate, CertificateChain, TrustAnchor } from "./certificates/certificates.js";
+export {
+    parseCertificate,
+    parseCertificateDetails,
+    pemToDer,
+    rejectedAlgorithmMessage,
+    validateHostname,
+    verifyChain,
+} from "./certificates/certificates.js";
+export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificates/certificate-path.js";
+export type {
+    Certificate,
+    CertificateChain,
+    CertificateExtension,
+    CertificatePath,
+    CertificatePathFailureReason,
+    ParsedCertificate,
+    RejectedSignatureAlgorithm,
+    TrustAnchor,
+} from "./certificates/certificates.js";
+export type { CertificateSignatureAlgorithm } from "./certificates/signature-algorithm.js";
 
 export { SessionCache } from "./session/session-cache.js";
 export type { ResumptionTicket } from "./session/session-cache.js";

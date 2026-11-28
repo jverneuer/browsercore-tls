@@ -11,7 +11,6 @@
  * isolation from hostname matching or chain validation.
  */
 
-import type { SignatureScheme } from "../types.js";
 import { TlsHandshakeError } from "../errors.js";
 
 /**
@@ -139,28 +138,6 @@ export function parseOid(buf: Uint8Array, start: number, end: number): string {
     return arcs.join(".");
 }
 
-/** Parse a DER AlgorithmIdentifier (SEQUENCE { OID, parameters? }) into its OID string. */
-export function parseAlgorithmIdentifierOid(buf: Uint8Array, start: number): string {
-    const seq = readTlv(buf, start);
-    if (seq.tag !== 0x30) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(`expected AlgorithmIdentifier SEQUENCE, got tag 0x${seq.tag.toString(16)}`),
-        });
-    }
-    if (seq.valueStart >= seq.end) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error("empty AlgorithmIdentifier"),
-        });
-    }
-    const oidTlv = readTlv(buf, seq.valueStart);
-    if (oidTlv.tag !== 0x06) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(`expected OID in AlgorithmIdentifier, got tag 0x${oidTlv.tag.toString(16)}`),
-        });
-    }
-    return parseOid(buf, oidTlv.valueStart, oidTlv.end);
-}
-
 /**
  * Parse a DER ASN.1 TIME (UTCTime 0x17 or GeneralizedTime 0x18) into epoch
  * seconds. Handles the "...Z" UTC suffix; fractional seconds are ignored.
@@ -203,24 +180,3 @@ export function parseTime(buf: Uint8Array, start: number, end: number, tag: numb
     return Math.floor(ms / 1000);
 }
 
-/**
- * Map an issuer signature-algorithm OID to our {@link SignatureScheme} union.
- * Only the schemes we advertise are recognized; anything else throws.
- */
-export function oidToSignatureScheme(oid: string): SignatureScheme {
-    switch (oid) {
-        case "1.2.840.10045.4.3.2":
-            return "ecdsa_secp256r1_sha256";
-        case "1.2.840.10045.4.3.3":
-            return "ecdsa_secp384r1_sha384";
-        case "1.2.840.113549.1.1.11":
-            return "rsa_pkcs1_sha256";
-        case "1.2.840.113549.1.1.10":
-            // id-RSASSA-PSS: the hash is in the parameters; default to sha256.
-            return "rsa_pss_rsae_sha256";
-        default:
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(`unsupported signature algorithm OID: ${oid}`),
-            });
-    }
-}

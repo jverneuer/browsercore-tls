@@ -16,7 +16,7 @@ import { TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord, readContentType } from "../record/record.js";
-import { parseCertificate, validateHostname, verifyChain, type Certificate, type CertificateChain, type TrustAnchor } from "../certificates/certificates.js";
+import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
 import { transcriptHash } from "./key-exchange.js";
 import { readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, xorNonce } from "./record-layer.js";
 
@@ -147,6 +147,12 @@ export function parseAlpnFromEncryptedExtensions(body: Uint8Array): string | und
  * is: certificate_request_context (length-prefixed, len 1) then a length-prefixed
  * list of CertificateEntry { cert_data, extensions }.
  *
+ * The chain is the SERVER-SENT LIST, verbatim: the leaf first, then every
+ * following entry (in wire order) as intermediates. There is deliberately no
+ * `root` field — servers almost always omit the root, and whether the last
+ * entry is a root, an intermediate or an unrelated certificate is decided by
+ * path building (see certificate-path.ts), never by wire position.
+ *
  * If a certificate entry's bytes cannot be parsed as DER, the error is wrapped
  * with a clear diagnostic suggesting the data may be compressed (RFC 8879).
  */
@@ -171,7 +177,7 @@ export function parseCertificateMessage(body: Uint8Array): CertificateChain {
             cause: new Error("certificate_list length exceeds message body"),
         });
     }
-    const certs: Certificate[] = [];
+    const certs: ParsedCertificate[] = [];
     let entryIndex = 0;
     while (o < listEnd) {
         const certLen = (readByte() << 16) | (readByte() << 8) | readByte();
@@ -180,13 +186,19 @@ export function parseCertificateMessage(body: Uint8Array): CertificateChain {
         const extLen = (readByte() << 8) | readByte();
         o += extLen;
         try {
-            certs.push(parseCertificate(certDer));
+            certs.push(parseCertificateDetails(certDer));
         } catch (cause) {
-            // If parseCertificate fails, the cert_data may be compressed (RFC 8879)
-            // rather than raw DER. A DER Certificate always starts with a SEQUENCE
-            // (0x30); a compressed blob (brotli/zlib/zstd) almost certainly won't.
-            // Provide a clear diagnostic so the operator can tell compression from a
-            // genuine parser bug.
+            // A DER Certificate always starts with a SEQUENCE (0x30). When the
+            // entry starts elsewhere, the bytes may be a compressed blob
+            // (RFC 8879) rather than raw DER — hint at that. When the entry IS
+            // 0x30-prefixed, compression is ruled out: parseCertificate's own
+            // typed error (e.g. a DER structural fault) is the primary
+            // diagnostic and propagates unchanged. The previous unconditional
+            // "may be compressed" wrapper misattributed every real parse
+            // failure, hiding the actual cause message.
+            if (certDer[0] === 0x30) {
+                throw cause;
+            }
             throw new TlsHandshakeError("certificate", {
                 cause: new Error(
                     `failed to parse CertificateEntry ${entryIndex} as DER ` +
@@ -205,21 +217,20 @@ export function parseCertificateMessage(body: Uint8Array): CertificateChain {
             cause: new Error("server sent an empty certificate_list"),
         });
     }
-    // certs.length >= 1 guarantees both indices are in bounds.
+    // certs.length >= 1 guarantees the index is in bounds.
     const leaf = certs[0];
-    const root = certs.at(-1);
-    if (leaf === undefined || root === undefined) {
+    if (leaf === undefined) {
         throw new TlsHandshakeError("certificate", {
-            cause: new Error("certificate list missing leaf or root"),
+            cause: new Error("certificate list missing leaf"),
         });
     }
-    const intermediates = certs.slice(1, certs.length - 1);
-    return { leaf, intermediates, root };
+    return { leaf, intermediates: certs.slice(1) };
 }
 
 /**
- * Validate the Certificate message: hostname check against the leaf, then full
- * chain verification when trust anchors are available. Returns the parsed chain.
+ * Validate the Certificate message: hostname check against the leaf, then the
+ * signature-algorithm policy sweep, then full chain verification when trust
+ * anchors are available. Returns the parsed chain.
  *
  * `now` (epoch seconds) is injected rather than read from the clock, so this
  * helper is pure and testable — the connection supplies the current time, never
@@ -238,16 +249,39 @@ export async function validateCertificateChain(
             cause: new Error(`hostname "${serverName}" does not match the leaf certificate`),
         });
     }
+    // Signature-algorithm policy, enforced in EVERY mode (hostname-only
+    // included) — Chrome rejects weak certificate signatures regardless of the
+    // trust store, because a SHA-1/MD5 chain signature is forgeable no matter
+    // who anchored it. Self-signed certificates are exempt: their signature
+    // covers nothing the client relies on, and old trust anchors are commonly
+    // self-signed with SHA-1.
+    const certs = [chain.leaf, ...chain.intermediates];
+    for (const [index, cert] of certs.entries()) {
+        if (cert.selfSigned) {
+            continue;
+        }
+        if (cert.signatureAlgorithm.kind === "rejected") {
+            throw new TlsHandshakeError("certificate", {
+                cause: new Error(rejectedAlgorithmMessage(index, cert, cert.signatureAlgorithm)),
+            });
+        }
+    }
     // Full chain verification requires trust anchors. Without them we still
-    // performed hostname validation above; chain verification is best-effort.
+    // performed hostname + signature-algorithm validation above; chain
+    // verification is best-effort.
     if (trustAnchors.length > 0) {
-        // Trust anchors arrive as raw DER root certificates; verifyChain wants
-        // parsed TrustAnchor records (SPKI + subject). A trust anchor is a
-        // self-signed root, so its issuer DN is also its subject.
-        const anchors = trustAnchors.map((der): TrustAnchor => {
-            const root = parseCertificate(der);
-            return { subjectPublicKeyInfo: root.subjectPublicKeyInfo, subject: root.issuer };
-        });
+        // Trust anchors arrive as raw DER root certificates and are parsed
+        // into full TrustAnchor records — a parsed certificate IS the anchor:
+        // its SPKI verifies the top of the path, its subject DN bytes select
+        // it as a candidate issuer. Parsing an anchor with a rejected
+        // algorithm (e.g. a SHA-1-self-signed root) succeeds — the rejection
+        // above already exempted self-signed certs, and the anchor's own
+        // status is never checked by path validation (RFC 5280 §6.1: trusted
+        // a priori).
+        const anchors = trustAnchors.map((der): TrustAnchor => parseCertificateDetails(der));
+        // verifyChain re-checks the hostname — required because it is also a
+        // public entry point; here it was already checked above, so this is a
+        // cheap repeated predicate, not a behavioral difference.
         await verifyChain(chain, anchors, serverName, now, provider);
     }
     return chain;

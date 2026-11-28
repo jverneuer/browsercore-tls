@@ -24,6 +24,7 @@ import {
     createECDH,
     createPublicKey,
     createVerify,
+    verify as nodeVerify,
     constants,
 } from "node:crypto";
 import type {
@@ -348,6 +349,14 @@ export function createTestCryptoProvider(
                     return createVerify("sha256").update(data).verify(key, signature);
                 case "ecdsa_secp384r1_sha384":
                     return createVerify("sha384").update(data).verify(key, signature);
+                case "ecdsa_secp521r1_sha512":
+                    return createVerify("sha512").update(data).verify(key, signature);
+                case "ed25519":
+                    // PureEdDSA: node:crypto takes a null digest — the signature
+                    // algorithm hashes internally (RFC 8410). Certificate chain
+                    // verification needs this now that id-Ed25519 parses to a
+                    // supported scheme.
+                    return nodeVerify(null, data, key, signature);
                 case "rsa_pss_rsae_sha256":
                     return createVerify("sha256").update(data).verify(
                         { key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 },
@@ -358,8 +367,23 @@ export function createTestCryptoProvider(
                         { key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 48 },
                         signature,
                     );
+                case "rsa_pss_rsae_sha512":
+                    return createVerify("sha512").update(data).verify(
+                        { key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 },
+                        signature,
+                    );
                 case "rsa_pkcs1_sha256":
                     return createVerify("sha256").update(data).verify(
+                        { key, padding: constants.RSA_PKCS1_PADDING },
+                        signature,
+                    );
+                case "rsa_pkcs1_sha384":
+                    return createVerify("sha384").update(data).verify(
+                        { key, padding: constants.RSA_PKCS1_PADDING },
+                        signature,
+                    );
+                case "rsa_pkcs1_sha512":
+                    return createVerify("sha512").update(data).verify(
                         { key, padding: constants.RSA_PKCS1_PADDING },
                         signature,
                     );
