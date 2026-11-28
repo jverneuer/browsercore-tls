@@ -268,6 +268,59 @@ describe("dNSName excluded subtrees", () => {
     });
 });
 
+describe("rfc822 excluded subtrees", () => {
+    it("rejects an email SAN under an EXCLUDED rfc822 constraint that is structurally invalid (a@b@c — the fault MATCHES)", async () => {
+        // Rfc822NameMatches error_value polarity (name_constraints.cc:232-235):
+        // the excluded base "a@b@c" has THREE @-components, a structural fault
+        // — and for kExcluded the fault value is TRUE, i.e. the fault MATCHES
+        // and the certificate is REJECTED (fail closed). A fault-tolerant
+        // reading ("a malformed constraint cannot be enforced") would accept
+        // this chain; Chrome rejects it. DIVERGENCE (NC-VERDICT: openssl=pass):
+        // openssl cannot enforce the malformed constraint either but fails
+        // OPEN, so it verifies the chain.
+        await expectNameConstraintViolation(
+            "leaf-rfc822-san.pem",
+            ["int-excluded-rfc822-bad.pem"],
+            "ca.pem",
+            "a.example.com",
+            /rfc822Name "user@example\.com" matches an excludedSubtrees entry/,
+        );
+    });
+
+    it("parses the structurally invalid constraint itself (RFC 822 ASCII parses fine at parse time)", async () => {
+        // The "a@b@c" base is ASCII, so it PARSES like any rfc822Name base
+        // (name_constraints.cc:124-132) — the fault lives entirely in the
+        // MATCH. Hostname-only mode (no anchors → no constraint enforcement)
+        // proves the chain is otherwise acceptable.
+        const chain = await validateCertificateChain(
+            buildCertMessageBody([fixtureDer("leaf-rfc822-san.pem"), fixtureDer("int-excluded-rfc822-bad.pem")]),
+            "a.example.com",
+            [],
+            NOW,
+            crypto,
+        );
+        expect(chain.intermediates).toHaveLength(1);
+    });
+});
+
+describe("wildcard under a permitted subtree uses WILDCARD_FULL_MATCH", () => {
+    it("rejects *.example.com under permitted;DNS:foo.example.com (not every expansion is inside)", async () => {
+        // IsPermittedDNSName's permitted loop (name_constraints.cc:661-668):
+        // "*.bar.com should match a constraint of bar.com, but not
+        // foo.bar.com" — "*.example.com" matches NO permitted entry, so the
+        // wildcard SAN is not permitted. (The excluded loop's
+        // WILDCARD_PARTIAL_MATCH would match the same pairing — the polarity
+        // of the wildcard mode is what this pins.)
+        await expectNameConstraintViolation(
+            "leaf-wild-foo-permitted.pem",
+            ["int-permitted-foo.pem"],
+            "ca.pem",
+            "a.example.com",
+            /dNSName "\*\.example\.com" matches no permittedSubtrees entry/,
+        );
+    });
+});
+
 describe("multiple permitted subtrees (int-permitted-multi)", () => {
     it("accepts a.example.com (first subtree)", async () => {
         await verify("leaf-a-multi.pem", ["int-permitted-multi.pem"], "ca.pem", "a.example.com");

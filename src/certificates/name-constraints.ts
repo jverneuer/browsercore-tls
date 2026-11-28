@@ -35,8 +35,11 @@
  *     341-343, 356-358), and IsPermittedCert rejects a certificate whose SAN
  *     carries a name of such an unsupported-but-critically-constrained type
  *     (name_constraints.cc:450-454) — the RFC 5280 "MUST either process the
- *     constraint or reject the certificate" branch. NON-critical constraints
- *     on unsupported forms are dropped entirely.
+ *     constraint or reject the certificate" branch. The mask is a per-FORM
+ *     bitfield (general_names.h gives every GeneralName CHOICE arm its own
+ *     bit), so the check intersects forms independently: a critical URI
+ *     constraint binds URI SANs and leaves otherName SANs untouched. NON-
+ *     critical constraints on unsupported forms are dropped entirely.
  *
  * Enforcement (IsPermittedCert), on every certificate BELOW the constraint
  * holder (never the holder itself — verify_certificate_chain.cc accumulates
@@ -46,9 +49,10 @@
  * path, skip this step for certificate i"; the root is exempt because the
  * loop `continue`s after ProcessRootCertificate — "Don't do any other checks
  * for root certificates" — but its constraints DO apply below it when anchor
- * constraint enforcement is on, which cert_verify_proc_builtin.cc switches on
- * for explicitly-supplied constrained anchors
- * (`.WithEnforceAnchorConstraints()`, lines 1064-1066)):
+ * constraint enforcement is on, which Chromium's net/cert/
+ * cert_verify_proc_builtin.cc switches on for explicitly-supplied constrained
+ * anchors (`WithEnforceAnchorConstraints` over
+ * `additional_trust_anchors_with_constraints`)):
  *   - a DoS guard caps name × constraint combinations at 2^20
  *     (kMaxChecks = 1048576) — exceeding it is a HIGH-severity error, i.e. a
  *     failed verification, exactly like kNotPermittedByNameConstraints;
@@ -60,6 +64,14 @@
  *     permitted subtree of THAT form exists (`present_name_types` gate, e.g.
  *     name_constraints.cc:657 "If permitted subtrees are not constrained, any
  *     name that is not excluded is allowed") — the permitted match;
+ *   - an rfc822Name CONSTRAINT that is itself structurally invalid (more
+ *     than one "@", a local-part or domain with forbidden characters, an
+ *     empty domain) resolves by Rfc822NameMatches' match-type polarity:
+ *     "In case of parsing errors, return a value that will cause the name to
+ *     not be permitted" — error_value is FALSE for a permitted-subtree
+ *     constraint (the fault does not match) and TRUE for an excluded one
+ *     (the fault MATCHES, so the certificate is REJECTED — fail closed,
+ *     name_constraints.cc:232-235);
  *   - a dNSName SAN is matched case-insensitively with suffix semantics
  *     (DNSNameMatches): the empty constraint matches everything, a trailing
  *     dot is stripped from BOTH sides (once), a leading-dot constraint
@@ -119,9 +131,11 @@ const MAX_NAME_CONSTRAINT_CHECKS = 1048576;
 
 /**
  * The parsed subtrees of one nameConstraints side: the four processed forms
- * plus `presentTypes` — which forms OCCURRED (BoringSSL
+ * plus `presentTypes` — which SUPPORTED forms OCCURRED (BoringSSL
  * `present_name_types`), the gate that decides whether the permitted list
- * constrains a form at all.
+ * constrains a form at all — and `unsupportedTags`, the unsupported-form
+ * bases that occurred (the per-form intersection side of the
+ * critical-unsupported-form rule).
  */
 export interface GeneralSubtrees {
     readonly dnsNames: readonly string[];
@@ -130,9 +144,9 @@ export interface GeneralSubtrees {
     readonly directoryNames: readonly Uint8Array[];
     /** {address, netmask} pairs, each half 4 or 16 bytes. */
     readonly ipRanges: readonly { readonly address: Uint8Array; readonly netmask: Uint8Array }[];
-    /** Other-form bases (otherName/x400/ediParty/registeredID/URI): tag byte → count. */
+    /** GeneralName tag bytes of unsupported-form bases (otherName/x400/ediParty/registeredID/URI). */
     readonly unsupportedTags: ReadonlySet<number>;
-    /** Bitmask of the CONSTRAINABLE forms that occurred. */
+    /** Bitmask of the CONSTRAINABLE (supported) forms that occurred. */
     readonly presentTypes: number;
 }
 
@@ -146,15 +160,21 @@ const EMPTY_SUBTREES: GeneralSubtrees = {
 };
 
 /**
- * The processed nameConstraints of one certificate: both subtree sets and the
- * constrained-type mask (BoringSSL `constrained_name_types_`). `isCritical`
- * widens the mask to ALL occurring forms (unsupported included); a
- * non-critical extension constrains only the four supported forms.
+ * The parsed nameConstraints of one certificate: both subtree sets, the
+ * constrained-type mask for the four SUPPORTED forms (BoringSSL
+ * `constrained_name_types_`), and — only when the extension is critical —
+ * the unsupported-form tags it constrains. The unsupported set is per-FORM
+ * tag, never a collapsed marker: the SAN-side check intersects tags
+ * independently, exactly the general_names.h bitfield semantics behind
+ * name_constraints.cc:450-454 (a critical URI constraint must not reject an
+ * otherName SAN).
  */
 export interface NameConstraints {
     readonly permittedSubtrees: GeneralSubtrees;
     readonly excludedSubtrees: GeneralSubtrees;
     readonly constrainedTypes: number;
+    /** Unsupported-form tags constrained critically (empty when non-critical). */
+    readonly constrainedUnsupportedTags: ReadonlySet<number>;
     readonly isCritical: boolean;
 }
 
@@ -218,20 +238,18 @@ export function parseNameConstraints(value: Uint8Array, isCritical: boolean): Na
     }
     const permittedSubtrees = permitted ?? EMPTY_SUBTREES;
     const excludedSubtrees = excluded ?? EMPTY_SUBTREES;
-    // Parse's constrained-type mask: unsupported forms count ONLY when the
-    // extension is critical (name_constraints.cc:341-343, 356-358).
-    const mask = isCritical ? allTypesMask() : SUPPORTED_NAME_TYPES;
-    const constrainedTypes = (permittedSubtrees.presentTypes | excludedSubtrees.presentTypes) & mask;
-    return { permittedSubtrees, excludedSubtrees, constrainedTypes, isCritical };
+    // Parse's constrained-type computation: the four supported forms
+    // constrain through the match functions regardless of criticality;
+    // unsupported forms count ONLY when the extension is critical, and as
+    // their own tags (name_constraints.cc:341-343, 356-358 —
+    // `present_name_types & (is_critical ? GENERAL_NAME_ALL_TYPES :
+    // kSupportedNameTypes)` over the per-form general_names.h bits).
+    const constrainedTypes = (permittedSubtrees.presentTypes | excludedSubtrees.presentTypes) & SUPPORTED_NAME_TYPES;
+    const constrainedUnsupportedTags = isCritical
+        ? new Set([...permittedSubtrees.unsupportedTags, ...excludedSubtrees.unsupportedTags])
+        : new Set<number>();
+    return { permittedSubtrees, excludedSubtrees, constrainedTypes, constrainedUnsupportedTags, isCritical };
 }
-
-/** The mask counting every occurring form (GENERAL_NAME_ALL_TYPES equivalent). */
-function allTypesMask(): number {
-    // All CONSTRAINABLE bits plus the unsupported-form marker bit.
-    return SUPPORTED_NAME_TYPES | (1 << 4);
-}
-
-const UNSUPPORTED_FORM_BIT = 1 << 4;
 
 /**
  * Parse one GeneralSubtrees value — the CONTENT of the [0]/[1] element, which
@@ -285,7 +303,6 @@ function parseGeneralSubtrees(value: Uint8Array): GeneralSubtrees {
             // An unprocessed name form (otherName/x400/ediParty/registeredID);
             // remember the tag for the critical-unsupported-form rule.
             unsupportedTags.add(base.tag);
-            presentTypes |= UNSUPPORTED_FORM_BIT;
         } else {
             switch (parsed.kind) {
                 case "dns":
@@ -310,7 +327,6 @@ function parseGeneralSubtrees(value: Uint8Array): GeneralSubtrees {
                     // uniformResourceIdentifier parses (validated ASCII) but
                     // is not a processed form — kSupportedNameTypes omits it.
                     unsupportedTags.add(GENERAL_NAME_TAGS.uniformResourceIdentifier);
-                    presentTypes |= UNSUPPORTED_FORM_BIT;
                     break;
             }
         }
@@ -451,17 +467,35 @@ export function dnsNameMatches(name: string, dnsConstraint: string, wildcardMatc
 // ---------------------------------------------------------------------------
 
 /**
+ * Which subtree side a constraint sits on — BoringSSL's Rfc822NameMatchType
+ * (name_constraints.cc:227). The polarity decides STRUCTURAL FAULTS of the
+ * CONSTRAINT: "In case of parsing errors, return a value that will cause the
+ * name to not be permitted" — the fault value is FALSE for a permitted
+ * constraint (the fault does not match) and TRUE for an excluded one (the
+ * fault MATCHES, so the certificate is rejected — fail closed,
+ * name_constraints.cc:232-235).
+ */
+export type Rfc822NameMatchType = "permitted" | "excluded";
+
+/**
  * RFC 5280 §4.2.1.10 mailbox matching: constraint "root@example.com" pins one
  * mailbox; ".example.com" matches every address whose domain ends with
  * ".example.com"; "example.com" matches every address at that host
- * (domain equality). Names/constraints with a local-part that uses characters
- * outside the unquoted atext set, more than one "@", or a domain with
- * characters outside alnum/-/. do not match (IsAllowedRfc822LocalPart /
- * IsAllowedRfc822Domain: "we don't implement [RFC 2821 mailbox parsing]
- * either, but do something a bit more fail-safe by rejecting any addresses
- * that contain characters that are not allowed in the non-quoted formats").
+ * (domain equality). Names with a local-part that uses characters outside the
+ * unquoted atext set or more than one "@" never match (IsPermittedRfc822Name's
+ * own structure check); CONSTRAINTS with such faults, more than one "@", or a
+ * domain with characters outside alnum/-/. resolve to the match-type's fault
+ * value (IsAllowedRfc822LocalPart / IsAllowedRfc822Domain: "we don't
+ * implement [RFC 2821 mailbox parsing] either, but do something a bit more
+ * fail-safe by rejecting any addresses that contain characters that are not
+ * allowed in the non-quoted formats").
  */
-export function rfc822NameMatches(name: string, rfc822Constraint: string, caseInsensitiveLocalPart: boolean): boolean {
+export function rfc822NameMatches(
+    name: string,
+    rfc822Constraint: string,
+    matchType: Rfc822NameMatchType,
+    caseInsensitiveLocalPart: boolean,
+): boolean {
     const nameComponents = name.split("@");
     if (nameComponents.length !== 2) {
         // IsPermittedRfc822Name: "just fail if @ appears more than once" (or
@@ -473,6 +507,10 @@ export function rfc822NameMatches(name: string, rfc822Constraint: string, caseIn
     if (!isAllowedRfc822LocalPart(localPart) || !isAllowedRfc822Domain(domain)) {
         return false;
     }
+    // "In case of parsing errors, return a value that will cause the name to
+    // not be permitted" (name_constraints.cc:232-235): an excluded fault
+    // matches — the certificate is rejected; a permitted fault does not.
+    const errorValue = matchType === "excluded";
     const constraintComponents = rfc822Constraint.split("@");
     let constraintLocalPart = "";
     let constraintDomain: string;
@@ -481,14 +519,17 @@ export function rfc822NameMatches(name: string, rfc822Constraint: string, caseIn
     } else if (constraintComponents.length === 2) {
         constraintLocalPart = constraintComponents[0] ?? "";
         if (!isAllowedRfc822LocalPart(constraintLocalPart)) {
-            return false;
+            return errorValue;
         }
         constraintDomain = constraintComponents[1] ?? "";
     } else {
-        return false;
+        // "If we did the full parsing then it is possible for a @ to be in a
+        // quoted local-part of the name, but we don't do that, so just error
+        // if @ appears more than once" (name_constraints.cc:244-248).
+        return errorValue;
     }
     if (!isAllowedRfc822Domain(constraintDomain)) {
-        return false;
+        return errorValue;
     }
     if (constraintLocalPart.length > 0) {
         return (caseInsensitiveLocalPart ? equalsNoCase(localPart, constraintLocalPart) : localPart === constraintLocalPart) &&
@@ -630,20 +671,15 @@ export function nameConstraintViolation(
         // Unsupported-but-critically-constrained forms: any SAN of such a
         // type rejects ("the application MUST either process the constraint
         // or reject the certificate" — name_constraints.cc:450-454). The
-        // unsupportedTags set rides on presentTypes & mask; a non-critical
-        // extension never sets the unsupported bit in constrainedTypes.
-        if ((constraints.constrainedTypes & UNSUPPORTED_FORM_BIT) !== 0 && san.presentTags.size > 0) {
-            const sanUnsupported = [...san.presentTags].filter(
-                (tag) =>
-                    tag !== GENERAL_NAME_TAGS.rfc822Name &&
-                    tag !== GENERAL_NAME_TAGS.dNSName &&
-                    tag !== GENERAL_NAME_TAGS.directoryName &&
-                    tag !== GENERAL_NAME_TAGS.iPAddress,
-            );
-            if (sanUnsupported.length > 0) {
+        // intersection is PER FORM (general_names.h gives every CHOICE arm
+        // its own bit, so `constrained_name_types() & present_name_types &
+        // ~kSupportedNameTypes` binds each form independently): a critical
+        // URI constraint must not reject an otherName SAN.
+        for (const tag of san.presentTags) {
+            if (constraints.constrainedUnsupportedTags.has(tag)) {
                 return {
                     kind: "unsupported-name-form",
-                    form: `${FORM_LABELS.unsupported} (tag 0x${sanUnsupported[0]?.toString(16)})`,
+                    form: `${FORM_LABELS.unsupported} (tag 0x${tag.toString(16)})`,
                 };
             }
         }
@@ -717,7 +753,7 @@ function isPermittedRfc822Name(constraints: NameConstraints, name: string, caseI
         return { kind: "not-permitted", form: FORM_LABELS.rfc822, name };
     }
     for (const excludedName of constraints.excludedSubtrees.rfc822Names) {
-        if (rfc822NameMatches(name, excludedName, caseInsensitiveLocalPart)) {
+        if (rfc822NameMatches(name, excludedName, "excluded", caseInsensitiveLocalPart)) {
             return { kind: "excluded", form: FORM_LABELS.rfc822, name };
         }
     }
@@ -730,7 +766,7 @@ function isPermittedRfc822Name(constraints: NameConstraints, name: string, caseI
         // The PERMITTED call passes /*case_insenitive_local_part=*/false
         // (name_constraints.cc:634-640): the mailbox-pinning comparison is
         // exact, whichever operand supplied the flag.
-        if (rfc822NameMatches(name, permittedName, false)) {
+        if (rfc822NameMatches(name, permittedName, "permitted", false)) {
             return undefined;
         }
     }

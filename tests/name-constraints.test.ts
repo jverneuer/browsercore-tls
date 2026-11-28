@@ -228,15 +228,18 @@ describe("parseNameConstraints — parse faults (kFailedParsingNameConstraints)"
         expect(() => parseNameConstraints(value, true)).toThrow(/unknown GeneralName tag/);
     });
 
-    it("keeps a uniformResourceIdentifier base as the unsupported-form marker, constrained only when critical", () => {
+    it("keeps a uniformResourceIdentifier base as its own unsupported tag, constrained only when critical", () => {
         const uriBase = wrapTag(0x86, new TextEncoder().encode("https://example.com"));
         const criticalValue = nameConstraintsValue([subtree(uriBase)], undefined);
         const critical = parseNameConstraints(criticalValue, true);
-        // Critical: the unsupported form counts (GENERAL_NAME_ALL_TYPES mask).
-        expect((critical.constrainedTypes & (1 << 4)) !== 0).toBe(true);
+        // Critical: the unsupported form counts, as its OWN tag (the per-form
+        // general_names.h bit — GENERAL_NAME_UNIFORM_RESOURCE_IDENTIFIER).
+        expect(critical.constrainedUnsupportedTags.has(0x86)).toBe(true);
+        expect(critical.constrainedTypes).toBe(0);
         const nonCritical = parseNameConstraints(criticalValue, false);
         // Non-critical: `present_name_types & kSupportedNameTypes` drops the
         // unsupported form entirely (name_constraints.cc:341-343).
+        expect(nonCritical.constrainedUnsupportedTags.size).toBe(0);
         expect(nonCritical.constrainedTypes).toBe(0);
     });
 
@@ -318,6 +321,12 @@ describe("dnsNameMatches — the DNSNameMatches rule table", () => {
         expect(dnsNameMatches("*.example.com", "example.com", "full")).toBe(true);
         expect(dnsNameMatches("*.example.com", ".example.com", "full")).toBe(true);
         expect(dnsNameMatches("*.foo.example.com", "foo.example.com", "full")).toBe(true);
+        // The negative half of the same rule: under FULL matching "*.example.com"
+        // does NOT match constraint "foo.example.com" (some expansions
+        // a.example.com lie outside foo.example.com) — so a wildcard SAN under
+        // a permitted foo.example.com subtree is NOT permitted. Swapping "full"
+        // for "partial" here would (wrongly) turn this true.
+        expect(dnsNameMatches("*.example.com", "foo.example.com", "full")).toBe(false);
     });
 
     it("matches wildcard SANs against excluded constraints when ANY expansion matches (partial)", () => {
@@ -344,33 +353,38 @@ describe("dnsNameMatches — the DNSNameMatches rule table", () => {
 describe("rfc822NameMatches — the Rfc822NameMatches rule table", () => {
     it("pins a complete mailbox constraint", () => {
         // "root@example.com indicates the root mailbox on the host
-        // example.com" (RFC 5280 §4.2.1.10).
-        expect(rfc822NameMatches("root@example.com", "root@example.com", false)).toBe(true);
-        expect(rfc822NameMatches("other@example.com", "root@example.com", false)).toBe(false);
-        expect(rfc822NameMatches("ROOT@example.com", "root@example.com", true)).toBe(true);
-        expect(rfc822NameMatches("ROOT@example.com", "root@example.com", false)).toBe(false);
+        // example.com" (RFC 5280 §4.2.1.10) — identical under both match
+        // types when the constraint is structurally VALID.
+        expect(rfc822NameMatches("root@example.com", "root@example.com", "permitted", false)).toBe(true);
+        expect(rfc822NameMatches("other@example.com", "root@example.com", "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("ROOT@example.com", "root@example.com", "permitted", true)).toBe(true);
+        expect(rfc822NameMatches("ROOT@example.com", "root@example.com", "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("root@example.com", "root@example.com", "excluded", false)).toBe(true);
+        expect(rfc822NameMatches("other@example.com", "root@example.com", "excluded", false)).toBe(false);
     });
 
     it("treats a leading-dot domain constraint as every address in the domain's subdomains", () => {
         // ".example.com indicates all the Internet mail addresses in the
         // domain example.com, but not … on the host example.com".
-        expect(rfc822NameMatches("root@a.example.com", ".example.com", false)).toBe(true);
-        expect(rfc822NameMatches("root@example.com", ".example.com", false)).toBe(false);
+        expect(rfc822NameMatches("root@a.example.com", ".example.com", "permitted", false)).toBe(true);
+        expect(rfc822NameMatches("root@example.com", ".example.com", "permitted", false)).toBe(false);
     });
 
     it("matches a bare-host constraint against every mailbox at that host", () => {
         // "the constraint example.com is satisfied by any mail address at the
         // host example.com".
-        expect(rfc822NameMatches("anyone@example.com", "example.com", false)).toBe(true);
-        expect(rfc822NameMatches("anyone@mail.example.com", "example.com", false)).toBe(false);
+        expect(rfc822NameMatches("anyone@example.com", "example.com", "permitted", false)).toBe(true);
+        expect(rfc822NameMatches("anyone@mail.example.com", "example.com", "permitted", false)).toBe(false);
     });
 
-    it("fails names with two @s or forbidden local-part characters", () => {
+    it("fails names with two @s or forbidden local-part characters (either polarity)", () => {
         // IsPermittedRfc822Name: "just fail if @ appears more than once";
-        // IsAllowedRfc822LocalPart/Domain: no quotes, no whitespace.
-        expect(rfc822NameMatches("a@b@example.com", "example.com", false)).toBe(false);
-        expect(rfc822NameMatches('"quoted"@example.com', "example.com", false)).toBe(false);
-        expect(rfc822NameMatches("a b@example.com", "example.com", false)).toBe(false);
+        // IsAllowedRfc822LocalPart/Domain: no quotes, no whitespace. The NAME
+        // structure check sits in the CALLER (name_constraints.cc:574-582) and
+        // has no match-type polarity — it fails under "excluded" too.
+        expect(rfc822NameMatches("a@b@example.com", "example.com", "excluded", false)).toBe(false);
+        expect(rfc822NameMatches('"quoted"@example.com', "example.com", "excluded", false)).toBe(false);
+        expect(rfc822NameMatches("a b@example.com", "example.com", "permitted", false)).toBe(false);
     });
 });
 
@@ -396,6 +410,7 @@ function permittedOnly(subtrees: Partial<GeneralSubtrees>): NameConstraints {
         permittedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 0, ...subtrees },
         excludedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 0 },
         constrainedTypes: (subtrees.presentTypes ?? 0) & 0b1111,
+        constrainedUnsupportedTags: new Set<number>(),
         isCritical: false,
     };
 }
@@ -405,6 +420,7 @@ function excludedOnly(subtrees: Partial<GeneralSubtrees>): NameConstraints {
         permittedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 0 },
         excludedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 0, ...subtrees },
         constrainedTypes: (subtrees.presentTypes ?? 0) & 0b1111,
+        constrainedUnsupportedTags: new Set<number>(),
         isCritical: false,
     };
 }
@@ -417,6 +433,7 @@ describe("nameConstraintViolation — IsPermittedCert decisions", () => {
             permittedSubtrees: { dnsNames: ["a.example.com"], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 1 << 1 },
             excludedSubtrees: { dnsNames: ["a.example.com"], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 1 << 1 },
             constrainedTypes: (1 << 1) | (1 << 1),
+            constrainedUnsupportedTags: new Set<number>(),
             isCritical: false,
         };
         const verdict = nameConstraintViolation(constraints, sanWithDns(["a.example.com"]), EMPTY_SUBJECT, true, false);
@@ -487,9 +504,10 @@ describe("nameConstraintViolation — IsPermittedCert decisions", () => {
         // name_constraints.cc:450-454: constrained & present & ~supported →
         // kNotPermittedByNameConstraints (the RFC's MUST process-or-reject).
         const constraints: NameConstraints = {
-            permittedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set<number>([0x86]), presentTypes: 1 << 4 },
+            permittedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set<number>([0x86]), presentTypes: 0 },
             excludedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 0 },
-            constrainedTypes: 1 << 4,
+            constrainedTypes: 0,
+            constrainedUnsupportedTags: new Set<number>([0x86]),
             isCritical: true,
         };
         const sanWithUri: GeneralNames = {
@@ -504,6 +522,47 @@ describe("nameConstraintViolation — IsPermittedCert decisions", () => {
         expect(verdict).toMatchObject({ kind: "unsupported-name-form" });
         // A SAN without the unsupported form is untouched.
         expect(nameConstraintViolation(constraints, sanWithDns(["a.example.com"]), EMPTY_SUBJECT, true, false)).toBeUndefined();
+    });
+
+    it("intersects unsupported forms PER TAG: a critical URI constraint does not reject an otherName SAN", () => {
+        // general_names.h gives every GeneralName CHOICE arm its own bit
+        // (OTHER_NAME=1<<0 … URI=1<<6), so name_constraints.cc:450-454's
+        // `constrained & present & ~supported` is a per-form intersection: a
+        // critical URI constraint binds URI SANs and leaves otherName SANs
+        // permitted (Chrome permits; the collapsed-marker version rejected).
+        const uriConstrained: NameConstraints = {
+            permittedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set<number>([0x86]), presentTypes: 0 },
+            excludedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 0 },
+            constrainedTypes: 0,
+            constrainedUnsupportedTags: new Set<number>([0x86]),
+            isCritical: true,
+        };
+        const sanWithOtherName: GeneralNames = {
+            dnsNames: Object.freeze([]),
+            rfc822Names: Object.freeze([]),
+            ipAddresses: Object.freeze([]),
+            directoryNames: Object.freeze([]),
+            uris: Object.freeze([]),
+            presentTags: new Set<number>([0xa0, 0x82]),
+        };
+        expect(nameConstraintViolation(uriConstrained, sanWithOtherName, EMPTY_SUBJECT, true, false)).toBeUndefined();
+        // The reverse pairing behaves identically: a critical otherName
+        // constraint does not reject a URI SAN.
+        const otherNameConstrained: NameConstraints = {
+            ...uriConstrained,
+            permittedSubtrees: { ...uriConstrained.permittedSubtrees, unsupportedTags: new Set<number>([0xa0]) },
+            constrainedUnsupportedTags: new Set<number>([0xa0]),
+        };
+        const sanWithUri: GeneralNames = {
+            ...sanWithOtherName,
+            uris: Object.freeze(["https://a.example.com/x"]),
+            presentTags: new Set<number>([0x86]),
+        };
+        expect(nameConstraintViolation(otherNameConstrained, sanWithUri, EMPTY_SUBJECT, true, false)).toBeUndefined();
+        // The SAME-form pairings still reject (both directions).
+        expect(nameConstraintViolation(uriConstrained, sanWithUri, EMPTY_SUBJECT, true, false)).toMatchObject({ kind: "unsupported-name-form" });
+        const sanWithBoth: GeneralNames = { ...sanWithUri, presentTags: new Set<number>([0xa0, 0x86]) };
+        expect(nameConstraintViolation(uriConstrained, sanWithBoth, EMPTY_SUBJECT, true, false)).toMatchObject({ kind: "unsupported-name-form" });
     });
 
     it("rejects a subject emailAddress under an rfc822Name constraint when NO SAN exists", () => {
@@ -558,6 +617,7 @@ describe("nameConstraintViolation — IsPermittedCert decisions", () => {
             permittedSubtrees: { dnsNames: bigDnsList, rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 1 << 1 },
             excludedSubtrees: { dnsNames: [], rfc822Names: [], directoryNames: [], ipRanges: [], unsupportedTags: new Set(), presentTypes: 0 },
             constrainedTypes: 1 << 1,
+            constrainedUnsupportedTags: new Set<number>(),
             isCritical: false,
         };
         const san = sanWithDns(Array.from({ length: 1000 }, (_, i) => `h${i}.example`));
@@ -782,14 +842,13 @@ describe("parseNameConstraints — rfc822 / directoryName / unsupported bases (n
         // is not in kSupportedNameTypes.
         const value = nameConstraintsValue([subtree(wrapTag(0xa0, wrapSequence(wrapOid("1.2.3.4.5.6.7.8"), wrapUtf8("x"))))], undefined);
         const critical = parseNameConstraints(value, true);
-        expect((critical.constrainedTypes & UNSUPPORTED_MARKER) !== 0).toBe(true);
+        expect(critical.constrainedUnsupportedTags.has(0xa0)).toBe(true);
     });
 });
 
 // The CONSTRAINABLE bit values (mirrors of the module's private constants).
 const CONSTRAINABLE_RFC822 = 1;
 const CONSTRAINABLE_DIRECTORY = 4;
-const UNSUPPORTED_MARKER = 1 << 4;
 
 function wrapUtf8(text: string): Uint8Array {
     return wrapTag(0x0c, new TextEncoder().encode(text));
@@ -969,23 +1028,38 @@ describe("general-names helpers", () => {
     });
 });
 
-describe("rfc822NameMatches — constraint shape checks", () => {
-    it("rejects constraints with three @ parts", () => {
-        expect(rfc822NameMatches("a@b.example", "a@b@example.com", false)).toBe(false);
+describe("rfc822NameMatches — constraint shape checks resolve by match-type polarity", () => {
+    it("a constraint with three @ parts: permitted = no match, excluded = MATCH (fail closed)", () => {
+        // Rfc822NameMatches error_value (name_constraints.cc:232-235): "In
+        // case of parsing errors, return a value that will cause the name to
+        // not be permitted" — false for kPermitted, TRUE for kExcluded, so a
+        // structurally invalid EXCLUDED constraint rejects the certificate.
+        expect(rfc822NameMatches("user@example.com", "a@b@c", "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("user@example.com", "a@b@c", "excluded", false)).toBe(true);
     });
 
-    it("rejects constraints whose local-part is empty or has forbidden characters", () => {
-        expect(rfc822NameMatches("a@b.example", "@example.com", false)).toBe(false);
-        expect(rfc822NameMatches("a@b.example", '"q"@example.com', false)).toBe(false);
+    it("a constraint whose local-part is empty or has forbidden characters", () => {
+        expect(rfc822NameMatches("a@b.example", "@example.com", "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("a@b.example", "@example.com", "excluded", false)).toBe(true);
+        expect(rfc822NameMatches("a@b.example", '"q"@example.com', "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("a@b.example", '"q"@example.com', "excluded", false)).toBe(true);
     });
 
-    it("rejects constraints whose domain has characters outside alnum/-/.", () => {
-        expect(rfc822NameMatches("a@b.example", "a@bad_domain.com", false)).toBe(false);
+    it("a constraint whose domain is empty or has characters outside alnum/-/.", () => {
+        expect(rfc822NameMatches("a@b.example", "a@bad_domain.com", "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("a@b.example", "a@bad_domain.com", "excluded", false)).toBe(true);
+        // The empty CONSTRAINT splits into one empty component → the domain
+        // check fails → the fault value.
+        expect(rfc822NameMatches("a@b.example", "", "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("a@b.example", "", "excluded", false)).toBe(true);
     });
 
-    it("rejects names whose local-part is empty or domain has forbidden characters", () => {
-        expect(rfc822NameMatches("@example.com", "example.com", false)).toBe(false);
-        expect(rfc822NameMatches("a@bad_domain.com", "bad_domain.com", false)).toBe(false);
+    it("names whose local-part is empty or domain has forbidden characters fail under BOTH polarities", () => {
+        // The name-side structure check has no polarity (it is
+        // IsPermittedRfc822Name's own gate, not Rfc822NameMatches').
+        expect(rfc822NameMatches("@example.com", "example.com", "permitted", false)).toBe(false);
+        expect(rfc822NameMatches("@example.com", "example.com", "excluded", false)).toBe(false);
+        expect(rfc822NameMatches("a@bad_domain.com", "bad_domain.com", "excluded", false)).toBe(false);
     });
 });
 
@@ -1071,11 +1145,11 @@ describe("final uncovered BoringSSL branches", () => {
         // Same-length domains differing mid-string: equalsNoCase's inner
         // mismatch return (case-insensitive mailbox comparison, constraint
         // "root@example.net").
-        expect(rfc822NameMatches("ROOT@example.com", "root@EXAMPLE.net", true)).toBe(false);
+        expect(rfc822NameMatches("ROOT@example.com", "root@EXAMPLE.net", "permitted", true)).toBe(false);
     });
 
     it("an empty rfc822 domain is rejected (isAllowedRfc822Domain)", () => {
-        expect(rfc822NameMatches("a@", "example.com", false)).toBe(false);
+        expect(rfc822NameMatches("a@", "example.com", "permitted", false)).toBe(false);
     });
 
     it("equal-length unequal DNS names do not match (equalsNoCase inner mismatch)", () => {
