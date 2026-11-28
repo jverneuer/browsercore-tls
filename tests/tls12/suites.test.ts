@@ -58,7 +58,15 @@ describe("unsupported TLS 1.2 suite lookup", () => {
         [0xc013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (out of scope CBC suite)"],
         [0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA (out of scope static-RSA suite)"],
         [0x1301, "TLS_AES_128_GCM_SHA256 (a TLS 1.3 code, not a TLS 1.2 suite)"],
-        [0xc02a, "unassigned code"],
+        // Neighbours of the supported codes: adjacent unassigned codes must
+        // not be accepted by accident, and the two adjacent RFC 7905 §3
+        // suites (DHE_RSA and PSK ChaCha20-Poly1305) are real IANA
+        // assignments that are nevertheless out of scope for this programme.
+        [0xc02a, "unassigned, adjacent to 0xc02b"],
+        [0xc02d, "unassigned, adjacent to 0xc02c/0xc02e"],
+        [0xc02e, "unassigned, adjacent to 0xc02f"],
+        [0xccaa, "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (real suite, out of scope)"],
+        [0xccab, "TLS_PSK_WITH_CHACHA20_POLY1305_SHA256 (real suite, out of scope)"],
     ])("rejects 0x%s (%s) with Tls12UnsupportedSuiteError", (code) => {
         expect(() => lookupTls12CipherSuite(code)).toThrow(Tls12UnsupportedSuiteError);
     });

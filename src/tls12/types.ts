@@ -47,6 +47,11 @@ export type Tls12MasterSecretInput =
  * partition slots. A typed object — never a bare array — so a consumer cannot
  * mis-slice; unused fields (the MAC keys for every AEAD suite) are empty
  * `Uint8Array`s.
+ *
+ * The fields are disjoint views into ONE underlying buffer (the single PRF
+ * output), not per-field copies: safe to hand directly to AEAD
+ * encrypt/decrypt, but zeroizing one field would need an explicit copy, and
+ * each field's `.buffer` exposes the whole key block.
  */
 export interface Tls12KeyBlock {
     readonly clientWriteMacKey: Uint8Array;
@@ -77,7 +82,18 @@ export type Tls12CertificateKeyType = "EC" | "RSA";
 export interface Tls12CipherSuiteInfo {
     /** Canonical IANA suite name (a member of the package's CipherSuite union). */
     readonly name: CipherSuite;
-    /** IANA 16-bit suite code (RFC 5289 §5 / RFC 7905 §3). */
+    /**
+     * IANA 16-bit suite code (RFC 5289 §5 / RFC 7905 §3).
+     *
+     * Deliberately a plain `number`, not a branded type: the package has no
+     * suite-code brand (types.ts brands only TlsSessionId), and the code is
+     * the raw wire value a ServerHello carries — it arrives as 2 opaque bytes
+     * from the peer and its IANA number IS its identity, so a brand would add
+     * construction ceremony at exactly the one place where the unvalidated
+     * wire value is what must be looked up (the lookup then fails closed via
+     * Tls12UnsupportedSuiteError). Wire codes are cross-checked against
+     * src/iana/cipher-suites.ts in tests/tls12/suites.test.ts.
+     */
     readonly code: number;
     /** Hash of the suite's PRF (RFC 5246 §5; RFC 5288 §5 for the SHA-384 suites). */
     readonly prfHash: HashId;

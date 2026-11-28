@@ -18,11 +18,14 @@ import { hashLengthFor } from "../crypto/keySchedule.js";
 /**
  * Upper bound for a single PRF request.
  *
- * WHY 0xffff: RFC 5246 §5 itself sets no output cap; the bound mirrors the
- * TLS presentation language, where every vector is limited to
- * `opaque <0..2^16-1>` (RFC 5246 §4.3) — derived material beyond that could
- * never be represented in a handshake structure. The six TLS 1.2 AEAD suites
- * in scope need at most 88 bytes.
+ * WHY 0xffff: RFC 5246 §5 itself sets no cap on PRF output. This guard is an
+ * API bound of this module, justified by what the output feeds: the TLS
+ * presentation language carries derived fields in uint16 length fields
+ * (RFC 5246 §4.3 defines the vector mechanism with arbitrary ceilings; the
+ * 2^16-1 ceilings come from the specific uint16 `<0..2^16-1>` length fields
+ * scattered through the protocol), so material beyond that could never be
+ * represented in a handshake structure. The six TLS 1.2 AEAD suites in scope
+ * need at most 88 bytes.
  */
 const MAX_PRF_OUTPUT_BYTES = 0xffff;
 

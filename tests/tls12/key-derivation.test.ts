@@ -26,7 +26,7 @@
 
 import { describe, expect, it } from "vitest";
 import { createTestCryptoProvider } from "../test-helpers.js";
-import { deriveTls12KeyBlock, deriveTls12MasterSecret, tls12FinishedVerifyData, TLS12_MASTER_SECRET_LENGTH, TLS12_VERIFY_DATA_LENGTH } from "../../src/tls12/key-derivation.js";
+import { deriveTls12KeyBlock, deriveTls12MasterSecret, tls12FinishedVerifyData, TLS12_MASTER_SECRET_LENGTH } from "../../src/tls12/key-derivation.js";
 import { lookupTls12CipherSuite, TLS12_SUPPORTED_CIPHER_SUITES } from "../../src/tls12/suites.js";
 import { tls12Prf } from "../../src/tls12/prf.js";
 import { Tls12KeyDerivationError } from "../../src/errors.js";
@@ -304,8 +304,12 @@ describe("Finished verify_data (RFC 5246 §7.4.9)", () => {
         const client = tls12FinishedVerifyData(masterSecret, "client finished", handshakeHash, hash, provider);
         const server = tls12FinishedVerifyData(masterSecret, "server finished", handshakeHash, hash, provider);
 
-        expect(client.length).toBe(TLS12_VERIFY_DATA_LENGTH);
-        expect(server.length).toBe(TLS12_VERIFY_DATA_LENGTH);
+        // The literal 12, NOT the implementation constant: RFC 5246 §7.4.9
+        // fixes verify_data_length at 12 independently of
+        // TLS12_VERIFY_DATA_LENGTH, so mutating the constant cannot make this
+        // assertion pass vacuously.
+        expect(client.length).toBe(12);
+        expect(server.length).toBe(12);
         expect(hex(client)).toBe(hex(referencePrf(masterSecret, "client finished", handshakeHash, 12, hashName)));
         expect(hex(server)).toBe(hex(referencePrf(masterSecret, "server finished", handshakeHash, 12, hashName)));
         // The 12-byte output must be the truncation of the full expansion.

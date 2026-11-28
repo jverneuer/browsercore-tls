@@ -31,11 +31,11 @@ import type { Tls12CipherSuiteInfo, Tls12FinishedLabel, Tls12KeyBlock, Tls12Mast
  * both explicitly slice to bytes 0..47, i.e. exactly 48 bytes, for EVERY TLS
  * 1.2 suite, including the SHA-384 ones where the single P_hash block is
  * itself 48 bytes; for SHA-256 the P_hash output is truncated from 64 to 48
- * bytes. BoringSSL agrees: both branches of
- * `tls1_generate_master_secret` (ssl/t1_enc.cc) require
- * `out.size() == SSL3_MASTER_SECRET_SIZE`, and `SSL3_MASTER_SECRET_SIZE` is
- * `48` (include/openssl/ssl3.h, line 46) with no SHA-384 exception. The two
- * RFCs and BoringSSL therefore agree and 48 is used unconditionally.
+ * bytes. BoringSSL agrees: `tls1_generate_master_secret` (ssl/t1_enc.cc)
+ * checks `BSSL_CHECK(out.size() == SSL3_MASTER_SECRET_SIZE)` once, before the
+ * EMS/legacy branches, and `SSL3_MASTER_SECRET_SIZE` is `48`
+ * (include/openssl/ssl3.h, line 46) — no SHA-384 exception. The two RFCs and
+ * BoringSSL therefore agree and 48 is used unconditionally.
  */
 export const TLS12_MASTER_SECRET_LENGTH = 48;
 
@@ -131,6 +131,12 @@ export function deriveTls12MasterSecret(
  * used", RFC 5246 §6.2.3.3). The IV lengths are the implicit-nonce
  * ("fixed IV") lengths: 4 bytes for AES-GCM (RFC 5288 §3) and 12 bytes for
  * ChaCha20-Poly1305 (RFC 7905 §3).
+ *
+ * The six returned fields are DISJOINT subarrays of one underlying key-block
+ * buffer (the single PRF output), not copies: safe to hand directly to AEAD
+ * encrypt/decrypt, but zeroizing one field would need an explicit copy, and
+ * each field's `.buffer` exposes the whole key block — keep that in mind
+ * before serializing or wiping.
  *
  * @throws Tls12KeyDerivationError if the master secret is not 48 bytes
  *         (RFC 5246 §8.1 fixes the master secret at bytes [0..47]).
