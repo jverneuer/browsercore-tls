@@ -22,8 +22,11 @@
  * (`parse_server_hello_tls13`, ssl/tls13_client.cc:379). This module mirrors
  * that shape: `{ kind: "tls13-candidate" }` hands the raw body back to the
  * existing TLS 1.3 parser (src/handshake/server-hello.ts, which owns the
- * supported_versions requirement, the TLS 1.3 cipher table and the TLS 1.3
- * downgrade-sentinel check) rather than duplicating any of that policy here.
+ * RFC 8446 §4.1.3 legacy_version 0x0303 rule of parse_server_hello_tls13
+ * (ssl/tls13_client.cc:121-131 — a violation is decode_error THERE, before any
+ * of that parser's other gates), the supported_versions requirement, the TLS
+ * 1.3 cipher table and the TLS 1.3 downgrade-sentinel check) rather than
+ * duplicating any of that policy here.
  *
  * Pure and synchronous: bytes in, typed result or typed error out. No wall
  * clock, no network, no node:* imports.
@@ -84,6 +87,17 @@ const TLS12_SERVERHELLO_EXTENSION_TYPES = {
     RENEGOTIATION_INFO: 65281,
     SERVER_NAME: 0,
 } as const;
+
+/**
+ * compress_certificate (RFC 8879) — this client SENDS the extension, so a
+ * non-conformant server CAN echo it, but a server must never do so: BoringSSL's
+ * handler (cert_compression_parse_serverhello, ssl/extensions.cc:3002-3011)
+ * rejects every echo by returning false WITHOUT setting *out_alert, which makes
+ * the scanner's per-handler default alert apply (ssl_scan_serverhello_tlsext:
+ * `uint8_t alert = SSL_AD_DECODE_ERROR;`) — decode_error, NOT
+ * unsupported_extension like the whitelist default arm.
+ */
+const COMPRESS_CERTIFICATE_EXTENSION_TYPE = 27;
 
 // ---------------------------------------------------------------------------
 // Result and input types.
@@ -540,8 +554,14 @@ interface Tls12ExtensionState {
  *
  * STRUCTURE — duplicates anywhere in the block are decode_error via
  * tls1_check_duplicate_extensions (ssl/extensions.cc:52-99, answered at
- * ssl_scan_serverhello_tlsext:4121-4125); a malformed header/body is
- * decode_error (4133-4137).
+ * ssl_scan_serverhello_tlsext:4121-4125). That check is a PRE-PASS over the
+ * whole block BEFORE any per-type handler runs (BoringSSL sorts every
+ * extension type and rejects a repeat), so even a duplicate pair whose members
+ * would individually answer unsupported_extension is decode_error here. A
+ * malformed header/body is decode_error (4133-4137). Duplicate
+ * supported_versions never reaches this scan: the version-selection pass
+ * (parse_server_version → ssl_parse_extensions) already answered it with
+ * SSL_R_DUPLICATE_EXTENSION + illegal_parameter above.
  *
  * TYPE POLICY — every type outside {@link TLS12_SERVERHELLO_EXTENSION_TYPES} is
  * rejected with unsupported_extension. BoringSSL reaches the same alert from
@@ -550,18 +570,39 @@ interface Tls12ExtensionState {
  * (4153-4159), and its forbid_parse_serverhello handlers for TLS 1.3-only
  * extensions (supported_versions, key_share, psk_key_exchange_modes,
  * signature_algorithms, cookie, certificate_authorities, delegated_credential,
- * pake — ssl/extensions.cc:480-490) plus the TLS 1.2-rejecting handlers
- * (early_data for a non-resumed session 2154-2158, application_settings
- * "ALPS requires TLS 1.3" 3377-3384, encrypted_client_hello 602-615,
- * compress_certificate 3003-3011; pre_shared_key is not in the extension
- * table at all). One whitelist encodes the union faithfully.
+ * pake — ssl/extensions.cc:480-490) plus the TLS 1.2-rejecting handlers that
+ * fail with the scanner's unsupported_extension default or set the alert
+ * themselves (early_data for a non-resumed session 2154-2158,
+ * application_settings "ALPS requires TLS 1.3" 3377-3384,
+ * encrypted_client_hello 602-615; pre_shared_key is not in the extension table
+ * at all). The one exception is compress_certificate: its handler
+ * (cert_compression_parse_serverhello, 3002-3011) returns false WITHOUT
+ * setting *out_alert, so the scanner's DECODE_ERROR default applies — it gets
+ * a dedicated case below. One whitelist plus that exception encodes the union
+ * faithfully.
  */
 function applyExtensionPolicy(
     block: Uint8Array,
     offered: Tls12ServerHelloOffered,
 ): Tls12ExtensionState {
     const extensions = parseExtensionHeaders(block);
+
+    // PRE-PASS (tls1_check_duplicate_extensions, ssl/extensions.cc:52-99,
+    // answered at ssl_scan_serverhello_tlsext:4121-4125): ANY duplicate type in
+    // the block is decode_error, decided before a single per-type handler runs
+    // — including pairs of types that would individually answer
+    // unsupported_extension (BoringSSL sorts the whole block's types first, so
+    // the duplicate outcome wins over the per-type outcome).
     const seen = new Set<number>();
+    for (const extension of extensions) {
+        if (seen.has(extension.type)) {
+            throw new Tls12ServerHelloDecodeError(
+                `ServerHello carries a duplicate extension type 0x${extension.type.toString(16).padStart(4, "0")} (BoringSSL tls1_check_duplicate_extensions)`,
+            );
+        }
+        seen.add(extension.type);
+    }
+
     let extendedMasterSecret = false;
     let secureRenegotiation = false;
     let sessionTicket = false;
@@ -570,15 +611,6 @@ function applyExtensionPolicy(
     let alpn: string | undefined;
 
     for (const extension of extensions) {
-        // Duplicate extension → decode_error (RFC 5246 §7.4.1.4 via
-        // tls1_check_duplicate_extensions).
-        if (seen.has(extension.type)) {
-            throw new Tls12ServerHelloDecodeError(
-                `ServerHello carries a duplicate extension type 0x${extension.type.toString(16).padStart(4, "0")} (BoringSSL tls1_check_duplicate_extensions)`,
-            );
-        }
-        seen.add(extension.type);
-
         switch (extension.type) {
             case TLS12_SERVERHELLO_EXTENSION_TYPES.EXTENDED_MASTER_SECRET:
                 // ext_ems_parse_serverhello (ssl/extensions.cc:855-866): the
@@ -642,6 +674,19 @@ function applyExtensionPolicy(
                 // handshake_failure (756-774).
                 secureRenegotiation = applyRenegotiationInfoPolicy(extension);
                 break;
+            case COMPRESS_CERTIFICATE_EXTENSION_TYPE:
+                // cert_compression_parse_serverhello (ssl/extensions.cc:
+                // 3002-3011): "The server may not echo this extension. Any
+                // server to client negotiation is advertised in the
+                // CertificateRequest message." The handler returns false
+                // WITHOUT setting *out_alert, so the scanner's per-handler
+                // default alert applies — decode_error (50), NOT the
+                // unsupported_extension of the whitelist default arm. This
+                // client's ClientHello offers the extension
+                // (src/handshake/client-hello.ts), so the echo is reachable.
+                throw new Tls12ServerHelloDecodeError(
+                    `ServerHello echoed compress_certificate, which a server must never send (RFC 8879; BoringSSL cert_compression_parse_serverhello answers the scanner's decode_error default)`,
+                );
             default:
                 // Unknown, unsolicited or TLS 1.3-only extension →
                 // unsupported_extension (see the function doc).
@@ -721,24 +766,27 @@ function applyAlpnPolicy(extension: ServerHelloExtension, offeredProtocols: read
 /**
  * renegotiation_info rule on the initial handshake (ext_ri_parse_serverhello:
  * 707-778). Returns whether secure renegotiation is signalled (empty payload
- * → true). Encoding violations are illegal_parameter; a non-empty payload is
+ * → true). The body must be EXACTLY the u8-prefixed vector: BoringSSL reads it
+ * with one conjunct — `!CBS_get_u8_length_prefixed(contents,
+ * &renegotiated_connection) || CBS_len(contents) != 0` — so a missing length
+ * byte, a declared length OVERRUNING the body, and trailing bytes are all the
+ * SAME branch: SSL_R_RENEGOTIATION_ENCODING_ERR + SSL_AD_ILLEGAL_PARAMETER
+ * (743-748), not the scanner's decode_error default. A non-empty payload is
  * renegotiation mismatch → handshake_failure, thrown as the bare
  * TlsHandshakeError so the default phase routing keeps that alert.
  */
 function applyRenegotiationInfoPolicy(extension: ServerHelloExtension): boolean {
-    const reader = decodeReader(extension.data);
-    const payloadLength = reader.readByte();
-    const payload = reader.take(payloadLength, "renegotiation_info renegotiated_connection");
-    if (reader.remaining() > 0) {
-        // Trailing bytes after the u8-prefixed vector are an ENCODING error,
-        // answered with SSL_R_RENEGOTIATION_ENCODING_ERR +
-        // SSL_AD_ILLEGAL_PARAMETER (ext_ri_parse_serverhello:743-748) — not
-        // the scanner's decode_error default.
+    const data = extension.data;
+    const payloadLength = data[0];
+    if (payloadLength === undefined || 1 + payloadLength !== data.length) {
+        // Covers the empty body (nothing to read), the declared length
+        // overrunning the body (CBS_get_u8_length_prefixed fails) and trailing
+        // bytes (CBS_len(contents) != 0) — all SSL_R_RENEGOTIATION_ENCODING_ERR.
         throw new Tls12IllegalParameterError(
-            "renegotiation_info body carries trailing bytes after the renegotiated_connection vector (BoringSSL SSL_R_RENEGOTIATION_ENCODING_ERR)",
+            "renegotiation_info body is not exactly a u8-length-prefixed renegotiated_connection vector (BoringSSL SSL_R_RENEGOTIATION_ENCODING_ERR)",
         );
     }
-    if (payload.length > 0) {
+    if (payloadLength > 0) {
         // On the initial handshake both Finished values are empty, so any
         // payload exceeds the client_verify + server_verify concatenation.
         throw new TlsHandshakeError("server_hello", {
@@ -755,11 +803,19 @@ function applyRenegotiationInfoPolicy(extension: ServerHelloExtension): boolean 
 /**
  * Shallow SignedCertificateTimestampList validation (ssl_is_sct_list_valid,
  * ssl/extensions.cc:4744-4763): the body is an u16-prefixed list of
- * u16-prefixed non-empty SCTs; the raw bytes are kept.
+ * u16-prefixed non-empty SCTs; the raw bytes are kept. The validator rejects
+ * `CBS_len(&sct_list) == 0` in the SAME conjunction as the grammar reads
+ * ("neither the list nor any of the SCTs may be empty", RFC 6962 §3.3), so a
+ * zero-length list is decode_error too — not a tolerated empty echo.
  */
 function parseSctList(extension: ServerHelloExtension): Uint8Array {
     const reader = decodeReader(extension.data);
     const listLength = reader.readU16();
+    if (listLength === 0) {
+        throw new Tls12ServerHelloDecodeError(
+            "SignedCertificateTimestampList is empty — neither the list nor any SCT may be empty (RFC 6962 §3.3; BoringSSL ssl_is_sct_list_valid)",
+        );
+    }
     const list = reader.take(listLength, "SignedCertificateTimestampList");
     reader.expectEnd("trailing bytes after the SignedCertificateTimestampList");
     const listReader = decodeReader(list);

@@ -34,6 +34,7 @@ import {
     Tls12UnsupportedExtensionError,
     Tls12UnsupportedGroupError,
     Tls12WrongSignatureSchemeError,
+    Tls13ServerHelloLegacyVersionError,
     TlsError,
     TlsHandshakeError,
     TlsDecryptError,
@@ -234,6 +235,18 @@ describe("errorToAlertDescription — TLS 1.2 classes route before legacy substr
         );
         expect(handshakeError.message).not.toContain("illegal");
         expect(handshakeError.message).not.toContain("downgrade");
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.DECODE_ERROR);
+    });
+
+    it("maps Tls13ServerHelloLegacyVersionError to DECODE_ERROR (50) — parse_server_hello_tls13's fixed-legacy-values gate", () => {
+        const handshakeError = new Tls13ServerHelloLegacyVersionError(
+            0x0304,
+            "TLS 1.3 ServerHello legacy_version must be 0x0303 (RFC 8446 §4.1.3), got 0x0304 (BoringSSL parse_server_hello_tls13, SSL_R_DECODE_ERROR)",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("server_hello");
+        expect(handshakeError.legacyVersionWire).toBe(0x0304);
         expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.DECODE_ERROR);
     });
 

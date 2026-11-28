@@ -39,7 +39,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -598,8 +598,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *   TLS 1.2 ServerHello carried an extension that must not be there
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decode_error` (50): Tls12ServerHelloDecodeError (malformed TLS 1.2
-     *   ServerHello/extension structure) and malformed TLS 1.2
-     *   CertificateRequest
+     *   ServerHello/extension structure), Tls13ServerHelloLegacyVersionError
+     *   (a TLS 1.3 ServerHello whose legacy_version is not 0x0303) and
+     *   malformed TLS 1.2 CertificateRequest
      * - `handshake_failure` (40): bad cipher suite / version negotiation and
      *   the remaining handshake failures
      * - `internal_error` (80): anything not covered above
@@ -631,11 +632,13 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // forbid_parse_serverhello:480-490).
                 return AlertDescription.UNSUPPORTED_EXTENSION;
             }
-            if (cause instanceof Tls12ServerHelloDecodeError) {
+            if (cause instanceof Tls12ServerHelloDecodeError || cause instanceof Tls13ServerHelloLegacyVersionError) {
                 // SSL_R_DECODE_ERROR → SSL_AD_DECODE_ERROR (the ServerHello
                 // grammar reader ssl_parse_server_hello:547-566 and the
                 // extension scanner's duplicate/structure checks,
-                // ssl/extensions.cc:4121-4137).
+                // ssl/extensions.cc:4121-4137; the TLS 1.3 re-parse's
+                // legacy_version gate, parse_server_hello_tls13
+                // ssl/tls13_client.cc:121-131).
                 return AlertDescription.DECODE_ERROR;
             }
             if (

@@ -527,6 +527,47 @@ export class Tls12IllegalParameterError extends TlsHandshakeError {
     }
 }
 
+/**
+ * A ServerHello validated by the TLS 1.3 parser carried a legacy_version other
+ * than 0x0303. RFC 8446 §4.1.3: "TLS 1.3 ServerHellos MUST set legacy_version
+ * to 0x0303." BoringSSL's TLS 1.3 re-parse enforces exactly that in its
+ * "RFC 8446 fixes some legacy values" gate
+ *
+ * ```
+ * if (out->legacy_version != expected_version ||  // expected: TLS1_2_VERSION
+ *     out->compression_method != 0 || ...) {
+ *   OPENSSL_PUT_ERROR(SSL, SSL_R_DECODE_ERROR);
+ *   *out_alert = SSL_AD_DECODE_ERROR;
+ *   return false;
+ * }
+ * ```
+ * (parse_server_hello_tls13, ssl/tls13_client.cc:106-131) — decode_error (50),
+ * NOT the TLS 1.2 path's protocol_version/illegal_parameter outcomes. The case
+ * is reachable through {@link parseServerHello} (and hence connectTls): a
+ * ServerHello with legacy_version 0x0304 and supported_versions 0x0304 routes
+ * through the TLS 1.2 module's tls13-candidate seam into the TLS 1.3 parser.
+ *
+ * WHY a dedicated class (not Tls12ServerHelloDecodeError): this is the TLS 1.3
+ * re-parse's rule and its own reader answers it — the class name documents
+ * which machine rejected, while routing to the same decode_error alert by
+ * class identity, BEFORE the legacy message-substring fallback. A subclass of
+ * {@link TlsHandshakeError} with phase fixed to "server_hello".
+ */
+export class Tls13ServerHelloLegacyVersionError extends TlsHandshakeError {
+    /** The rejected 16-bit legacy_version wire value. */
+    public readonly legacyVersionWire: number;
+
+    constructor(legacyVersionWire: number, message?: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(
+            message
+            ?? `TLS 1.3 ServerHello legacy_version must be 0x0303 (RFC 8446 §4.1.3), got 0x${legacyVersionWire.toString(16).padStart(4, "0")} (BoringSSL parse_server_hello_tls13, SSL_R_DECODE_ERROR)`,
+        );
+        super("server_hello", { cause });
+        this.name = "Tls13ServerHelloLegacyVersionError";
+        this.legacyVersionWire = legacyVersionWire;
+    }
+}
+
 export function ensureTlsError(e: unknown): TlsError {
     if (e instanceof TlsError) {
         return e;

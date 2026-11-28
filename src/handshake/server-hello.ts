@@ -1,18 +1,29 @@
 /**
- * ServerHello parsing and version negotiation (RFC 8446 §4.2.1).
+ * ServerHello parsing and version negotiation (RFC 8446 §4.1.2, §4.1.3, §4.2.1).
  *
  * Decodes the server's ServerHello and validates it against what the client
  * offered — the selected cipher suite must be one we advertised, and the
  * negotiated version (from the supported_versions extension) must be one we
- * support. Failing fast here makes an unacceptable negotiation unrepresentable.
+ * support. The grammar's RFC-fixed values are enforced too: a TLS 1.3
+ * ServerHello's legacy_version MUST be 0x0303 (RFC 8446 §4.1.3; BoringSSL
+ * parse_server_hello_tls13, ssl/tls13_client.cc:121-131, answers a violation
+ * with decode_error). Failing fast here makes an unacceptable negotiation
+ * unrepresentable.
  */
 
 import type { CipherSuite, ProtocolVersion } from "../types.js";
-import { TlsHandshakeError } from "../errors.js";
+import { Tls13ServerHelloLegacyVersionError, TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { assertCipherSuiteOffered, assertVersionSupported } from "../crypto/keySchedule.js";
 import { constantTimeEqual } from "../utils.js";
 import type { ServerHello } from "./handshake-types.js";
+
+/**
+ * The legacy_version every TLS 1.3 ServerHello MUST carry (RFC 8446 §4.1.3 —
+ * TLS 1.3 keeps the field at TLS 1.2's wire value 0x0303 for middlebox
+ * compatibility; the real version lives in supported_versions).
+ */
+const TLS12_LEGACY_VERSION = 0x0303;
 
 /**
  * What the client offered in its ClientHello, needed so the ServerHello can be
@@ -153,6 +164,19 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
 
     expect(2 + 32 + 1);
     const protocolVersion = (readByte() << 8) | readByte();
+    // RFC 8446 §4.1.3: "TLS 1.3 ServerHellos MUST set legacy_version to
+    // 0x0303." BoringSSL's TLS 1.3 re-parse enforces the same value in its
+    // "RFC 8446 fixes some legacy values" gate (parse_server_hello_tls13,
+    // ssl/tls13_client.cc:121-131), answering a violation — together with the
+    // grammar's other fixed values — with SSL_R_DECODE_ERROR +
+    // SSL_AD_DECODE_ERROR. Reachable in practice: a ServerHello with
+    // legacy_version 0x0304 and supported_versions 0x0304 routes through the
+    // TLS 1.2 module's tls13-candidate seam into this parser (a
+    // hand-rolled/malicious server shape, not a negotiation the TLS 1.2 policy
+    // would accept).
+    if (protocolVersion !== TLS12_LEGACY_VERSION) {
+        throw new Tls13ServerHelloLegacyVersionError(protocolVersion);
+    }
     const random = buf.subarray(o, o + 32);
     o += 32;
 
@@ -190,7 +214,6 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
 
     const selectedVersion = negotiateVersion(extensions, offered.supportedVersions);
 
-    void protocolVersion;
     return { protocolVersion, random, sessionId, cipherSuite, compressionMethod, selectedVersion, extensions };
 }
 

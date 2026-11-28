@@ -432,6 +432,27 @@ describe("parseTls12ServerHello — extension flags (accepted)", () => {
         expect(thrown).toBeInstanceOf(Tls12IllegalParameterError);
     });
 
+    it("renegotiation_info: a declared payload length OVERRUNING the body is illegal_parameter (same CBS_get_u8 branch as trailing bytes)", () => {
+        // Declares 2 payload bytes, 1 present: BoringSSL's single conjunct
+        // `!CBS_get_u8_length_prefixed(...) || CBS_len(contents) != 0`
+        // (ext_ri_parse_serverhello:743-748) answers
+        // SSL_R_RENEGOTIATION_ENCODING_ERR + illegal_parameter — the take()
+        // decode-error must not fire first.
+        const thrown = parseThrows(buildServerHello({
+            extensions: [extension(ExtensionType.RENEGOTIATION_INFO, new Uint8Array([0x02, 0xaa]))],
+        }));
+        expect(thrown).toBeInstanceOf(Tls12IllegalParameterError);
+        expect(thrown).not.toBeInstanceOf(Tls12ServerHelloDecodeError);
+        expect((thrown as Tls12IllegalParameterError).message).toContain("RENEGOTIATION_ENCODING_ERR");
+    });
+
+    it("renegotiation_info: a body too short for the length byte is illegal_parameter (CBS_get_u8 failure)", () => {
+        const thrown = parseThrows(buildServerHello({
+            extensions: [extension(ExtensionType.RENEGOTIATION_INFO, EMPTY)],
+        }));
+        expect(thrown).toBeInstanceOf(Tls12IllegalParameterError);
+    });
+
     it("session_ticket: empty echo sets the flag (RFC 5077)", () => {
         const accepted = parseAccepted(buildServerHello({
             extensions: [extension(ExtensionType.SESSION_TICKET, EMPTY)],
@@ -557,6 +578,20 @@ describe("parseTls12ServerHello — extension flags (accepted)", () => {
         }));
         expect(thrown).toBeInstanceOf(Tls12ServerHelloDecodeError);
     });
+
+    it("SCT: an empty list (`00 00`) is decode_error (ssl_is_sct_list_valid rejects CBS_len == 0)", () => {
+        // "neither the list nor any of the SCTs may be empty" — the list-length
+        // check is in the SAME conjunction as the grammar reads
+        // (ssl/extensions.cc:4749-4754), so a zero-length list is not a
+        // tolerated empty echo but a decode_error.
+        const thrown = parseThrows(buildServerHello({
+            extensions: [extension(ExtensionType.SIGNED_CERTIFICATE_TIMESTAMP, new Uint8Array([
+                0x00, 0x00, // list {}
+            ]))],
+        }));
+        expect(thrown).toBeInstanceOf(Tls12ServerHelloDecodeError);
+        expect((thrown as Tls12ServerHelloDecodeError).message).toContain("empty");
+    });
 });
 
 describe("parseTls12ServerHello — rejected extension types (unsupported_extension)", () => {
@@ -570,7 +605,6 @@ describe("parseTls12ServerHello — rejected extension types (unsupported_extens
         ["application_settings (ALPS requires TLS 1.3)", ExtensionType.APPLICATION_SETTINGS, EMPTY],
         ["application_settings old codepoint", ExtensionType.APPLICATION_SETTINGS_OLD, EMPTY],
         ["encrypted_client_hello (TLS 1.3 EncryptedExtensions only)", ExtensionType.ENCRYPTED_CLIENT_HELLO, EMPTY],
-        ["compress_certificate (servers must not echo it)", ExtensionType.COMPRESS_CERTIFICATE, EMPTY],
         ["padding (never echoed)", ExtensionType.PADDING, EMPTY],
         ["GREASE value 0x0a0a", 0x0a0a, EMPTY],
         ["completely unknown type 0x1234", 0x1234, EMPTY],
@@ -580,11 +614,38 @@ describe("parseTls12ServerHello — rejected extension types (unsupported_extens
         expect((thrown as Tls12UnsupportedExtensionError).extensionTypeWire).toBe(type);
     });
 
+    it("compress_certificate: a server echo is decode_error, NOT unsupported_extension (cert_compression_parse_serverhello)", () => {
+        // This client's ClientHello SENDS compress_certificate (ext 27), so the
+        // echo is reachable; BoringSSL's handler (ssl/extensions.cc:3002-3011)
+        // rejects every echo WITHOUT setting *out_alert, so the scanner's
+        // decode_error default applies — a different alert than the
+        // whitelist's unsupported_extension default arm.
+        const thrown = parseThrows(buildServerHello({
+            extensions: [extension(ExtensionType.COMPRESS_CERTIFICATE, EMPTY)],
+        }));
+        expect(thrown).toBeInstanceOf(Tls12ServerHelloDecodeError);
+        expect(thrown).not.toBeInstanceOf(Tls12UnsupportedExtensionError);
+        expect((thrown as Tls12ServerHelloDecodeError).message).toContain("compress_certificate");
+    });
+
     it("duplicate session_ticket extensions are decode_error (tls1_check_duplicate_extensions)", () => {
         const thrown = parseThrows(buildServerHello({
             extensions: [extension(ExtensionType.SESSION_TICKET, EMPTY), extension(ExtensionType.SESSION_TICKET, EMPTY)],
         }));
         expect(thrown).toBeInstanceOf(Tls12ServerHelloDecodeError);
+        expect((thrown as Tls12ServerHelloDecodeError).message).toContain("duplicate");
+    });
+
+    it("duplicate UNKNOWN extensions are decode_error from the pre-pass, before the type scan answers unsupported_extension", () => {
+        // BoringSSL runs tls1_check_duplicate_extensions over the WHOLE block
+        // BEFORE any per-type handler (ssl_scan_serverhello_tlsext:4121-4125),
+        // so the duplicate outcome wins over the type outcome even for types
+        // that would individually answer unsupported_extension.
+        const thrown = parseThrows(buildServerHello({
+            extensions: [extension(0x1234, EMPTY), extension(0x1234, EMPTY)],
+        }));
+        expect(thrown).toBeInstanceOf(Tls12ServerHelloDecodeError);
+        expect(thrown).not.toBeInstanceOf(Tls12UnsupportedExtensionError);
         expect((thrown as Tls12ServerHelloDecodeError).message).toContain("duplicate");
     });
 
