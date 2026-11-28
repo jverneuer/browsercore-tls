@@ -39,17 +39,6 @@ import { TLS12_ECDHE_GROUP_CODES, type Tls12EcdheGroup } from "./key-agreement.j
 // Wire constants (RFC 5246 §7.4, RFC 4492 §5.4).
 // ---------------------------------------------------------------------------
 
-/**
- * EC point encodings. Chrome sends ONLY the uncompressed form: BoringSSL's
- * client advertises a single point format,
- *     !CBB_add_u8(&formats, TLSEXT_ECPOINTFORMAT_uncompressed)
- * (ssl/extensions.cc `ext_ec_point_add_extension`), and its EC key share
- * serializes points with `EC_POINT_point2cbb(..., POINT_CONVERSION_UNCOMPRESSED,
- * ...)` (ssl/ssl_key_share.cc `ECKeyShare::Generate`), so the server's point
- * must start with 0x04.
- */
-const POINT_CONVERSION_UNCOMPRESSED = 0x04;
-
 /** RFC 4492 §5.4 `CurveType` value for a named curve. */
 const CURVE_TYPE_NAMED_CURVE = 3;
 
@@ -158,6 +147,24 @@ function bodyReader(phase: HandshakePhase, body: Uint8Array): MessageBodyReader 
  * `wireToNamedGroup` in extensions.ts.
  */
 function wireToSignatureScheme(phase: HandshakePhase, wire: number): SignatureScheme {
+    const scheme = wireToSignatureSchemeOrUndefined(wire);
+    if (scheme === undefined) {
+        throw malformed(
+            phase,
+            `unsupported signature scheme wire value 0x${wire.toString(16).padStart(4, "0")} (not in the IANA TLS SignatureScheme registry)`,
+        );
+    }
+    return scheme;
+}
+
+/**
+ * Map a SignatureAndHashAlgorithm wire pair to the canonical scheme name, or
+ * `undefined` when the pair is outside the IANA registry — used by
+ * parseCertificateRequest, which must CARRY unknown pairs (BoringSSL keeps
+ * the raw list, see Tls12ParsedCertificateRequest.signatureSchemeCodes), while
+ * parseServerKeyExchange must reject them typed.
+ */
+function wireToSignatureSchemeOrUndefined(wire: number): SignatureScheme | undefined {
     switch (wire) {
         case 0x0403: return "ecdsa_secp256r1_sha256";
         case 0x0503: return "ecdsa_secp384r1_sha384";
@@ -172,10 +179,7 @@ function wireToSignatureScheme(phase: HandshakePhase, wire: number): SignatureSc
         case 0x0201: return "rsa_pkcs1_sha1";
         case 0x0807: return "ed25519";
         default:
-            throw malformed(
-                phase,
-                `unsupported signature scheme wire value 0x${wire.toString(16).padStart(4, "0")} (not in the IANA TLS SignatureScheme registry)`,
-            );
+            return undefined;
     }
 }
 
@@ -288,35 +292,6 @@ export interface Tls12ParsedServerKeyExchange {
 }
 
 /**
- * Point-shape rules per supported group, derived from BoringSSL's key-share
- * decoder (ssl/ssl_key_share.cc), the SAME code TLS 1.2 ECDHE runs through
- * (ssl/handshake_client.cc `do_send_client_key_exchange` calls
- * `SSLKeyShare::Create(...)` + `kem->Encap(...)`):
- * - x25519: `X25519KeyShare::Decap` requires `ciphertext.size() != 32 →
- *   SSL_R_BAD_ECPOINT` — exactly 32 opaque bytes, NO leading-byte rule (an
- *   X25519 public key is not an encoded EC point, so 0x02/0x03 "compression"
- *   does not apply to it).
- * - secp256r1 / secp384r1: `ECKeyShare::Decap` requires
- *   `ciphertext[0] == POINT_CONVERSION_UNCOMPRESSED` (0x04) and then
- *   `EC_POINT_oct2point`, which enforces the exact uncompressed encoding of
- *   `1 + 2*coordSize` bytes — 65 for P-256 (32-byte coordinates) and 97 for
- *   P-384 (48-byte coordinates). Compressed points (0x02/0x03) fail the same
- *   first-byte check: Chrome advertises only the uncompressed point format
- *   (ssl/extensions.cc `ext_ec_point_add_extension` sends the single byte
- *   TLSEXT_ECPOINTFORMAT_uncompressed), so the server has no basis to send one.
- *
- * On-curve membership is NOT checked here: BoringSSL checks it in the same
- * `EC_POINT_oct2point` call at key-agreement time, and this package's
- * equivalent check happens in the provider when the pre-master secret is
- * computed (see tls12PreMasterSecret) — the parser stays pure-bytes.
- */
-const POINT_LENGTH_BY_GROUP: Readonly<Record<Tls12EcdheGroup, number>> = {
-    x25519: 32,
-    secp256r1: 65,
-    secp384r1: 97,
-};
-
-/**
  * Resolve a ServerECDHParams `CurveType` byte (RFC 4492 §5.4:
  * `explicit_char(1) | explicit_prime(2) | named_curve(3) | reserved(248..255)`).
  *
@@ -408,31 +383,18 @@ export function parseServerKeyExchange(body: Uint8Array): Tls12ParsedServerKeyEx
     const paramsStart = reader.offset();
     resolveCurveType(phase, reader.readByte());
     const group = resolveNamedGroup(reader.readU16());
+    // The public_key bytes are taken AS THEY ARE: BoringSSL checks nothing
+    // about their content here — its SKE handler reads the vector with
+    // CBS_get_u8_length_prefixed (ssl/handshake_client.cc) and validates
+    // length/encoding/on-curve at KEY AGREEMENT (ssl/ssl_key_share.cc
+    // ECKeyShare::Decap / X25519KeyShare::Decap → SSL_R_BAD_ECPOINT +
+    // illegal_parameter). This parser therefore checks only the u8-vector
+    // structure; the encoding gate lives in tls12PreMasterSecret
+    // (key-agreement.ts), including for an empty vector (BoringSSL's CBS read
+    // accepts a zero-length vector at parse and fails it at Decap).
     const pointLength = reader.readByte();
-    if (pointLength === 0) {
-        // RFC 4492 §5.4 bounds public_key at <1..2^8-1> — an empty point
-        // carries no key.
-        throw malformed(phase, "ServerECDHParams public_key is empty (public_key is <1..2^8-1>)");
-    }
     const serverPublicKey = reader.take(pointLength, "ServerECDHParams public_key");
     const params = body.subarray(paramsStart, reader.offset());
-
-    // Point encoding per group (see POINT_LENGTH_BY_GROUP for the BoringSSL
-    // derivation of each rule).
-    const expectedPointLength = POINT_LENGTH_BY_GROUP[group];
-    if (serverPublicKey.length !== expectedPointLength) {
-        throw malformed(
-            phase,
-            `ServerECDHParams public_key for ${group} must be exactly ${expectedPointLength} bytes, got ${serverPublicKey.length}`,
-        );
-    }
-    const firstByte = serverPublicKey[0];
-    if (group !== "x25519" && firstByte !== POINT_CONVERSION_UNCOMPRESSED) {
-        throw malformed(
-            phase,
-            `ServerECDHParams public_key for ${group} must be an uncompressed point starting with 0x${POINT_CONVERSION_UNCOMPRESSED.toString(16)}, got 0x${(firstByte ?? 0).toString(16).padStart(2, "0")} (Chrome advertises only the uncompressed point format, RFC 4492 §5.1.2)`,
-        );
-    }
 
     const scheme = wireToSignatureScheme(phase, reader.readU16());
     const signatureLength = reader.readU16();
@@ -488,7 +450,27 @@ export interface Tls12ParsedCertificateRequest {
      * (which has no client certificate) never selects one.
      */
     readonly certificateTypes: readonly number[];
-    /** The server's acceptable signature schemes, as canonical names. */
+    /**
+     * The `supported_signature_algorithms` vector as RAW 2-byte wire pairs
+     * (hash<<8 | signature), stored verbatim in wire order.
+     *
+     * WHY raw, not the typed union: BoringSSL never aborts on a pair outside
+     * its scheme vocabulary — `tls1_parse_peer_sigalgs` (ssl/extensions.cc) is
+     * exactly `return CBS_len(in_sigalgs) != 0 &&
+     * parse_u16_array(in_sigalgs, &hs->peer_sigalgs);` (raw u16 storage; only
+     * the non-empty and whole-16-bit checks abort) — and this client never
+     * consults the list anyway (no client certificate → empty Certificate, no
+     * CertificateVerify). Behaving like Chrome means carrying the pairs
+     * through untouched; the recognised subset is exposed as
+     * {@link signatureSchemes} for diagnostics only.
+     */
+    readonly signatureSchemeCodes: readonly number[];
+    /**
+     * The subset of {@link signatureSchemeCodes} the package's IANA
+     * SignatureScheme registry recognises, as canonical names (order
+     * preserved). Diagnostic convenience ONLY — never a validation gate; a
+     * server requesting an unknown scheme is carried, not rejected.
+     */
     readonly signatureSchemes: readonly SignatureScheme[];
     /**
      * The acceptable certificate authorities as opaque DistinguishedName
@@ -535,6 +517,12 @@ export function parseCertificateRequest(body: Uint8Array): Tls12ParsedCertificat
         throw malformed(phase, `supported_signature_algorithms length ${schemesLength} is not a whole number of 2-byte SignatureAndHashAlgorithm values`);
     }
     const schemesBytes = reader.take(schemesLength, "supported_signature_algorithms");
+    // Raw pairs, exactly as BoringSSL stores them (see
+    // Tls12ParsedCertificateRequest.signatureSchemeCodes): no mapping, no
+    // rejection of unknown schemes. schemesBytes.length is even and >= 2
+    // (checked above), so every pair's bytes exist — reading through locals
+    // for noUncheckedIndexedAccess.
+    const signatureSchemeCodes: number[] = [];
     const signatureSchemes: SignatureScheme[] = [];
     for (let o = 0; o < schemesBytes.length; o += 2) {
         const hi = schemesBytes[o];
@@ -543,7 +531,12 @@ export function parseCertificateRequest(body: Uint8Array): Tls12ParsedCertificat
         if (hi === undefined || lo === undefined) {
             throw malformed(phase, `supported_signature_algorithms truncated at pair offset ${o}`);
         }
-        signatureSchemes.push(wireToSignatureScheme(phase, (hi << 8) | lo));
+        const wire = (hi << 8) | lo;
+        signatureSchemeCodes.push(wire);
+        const scheme = wireToSignatureSchemeOrUndefined(wire);
+        if (scheme !== undefined) {
+            signatureSchemes.push(scheme);
+        }
     }
 
     const authoritiesLength = reader.readU16();
@@ -572,7 +565,7 @@ export function parseCertificateRequest(body: Uint8Array): Tls12ParsedCertificat
     }
 
     reader.expectEnd("trailing bytes after the certificate_authorities");
-    return { certificateTypes, signatureSchemes, authorities };
+    return { certificateTypes, signatureSchemeCodes, signatureSchemes, authorities };
 }
 
 // ---------------------------------------------------------------------------

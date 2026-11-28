@@ -333,10 +333,12 @@ describe("verifyServerKeyExchange rejects forged or mismatched input", () => {
         // exactly BoringSSL's split between the suite/certificate selection
         // and ssl_pkey_supports_algorithm. Hand-built SPKI: SEQUENCE {
         // AlgorithmIdentifier { OID 1.2.840.113549.1.1.10 } , BIT STRING }.
+        // BIT STRING content = DER RSAPublicKey SEQUENCE { modulus INTEGER
+        // 0x80 (1 byte, no leading zero — top bit set), exponent INTEGER 3 }.
         const pssSpki = new Uint8Array([
-            0x30, 0x15,
+            0x30, 0x18,
             0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, // AlgorithmIdentifier: id-RSASSA-PSS, params absent
-            0x03, 0x06, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, // BIT STRING, 0 unused bits, 5 key bytes
+            0x03, 0x09, 0x00, 0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x03, // BIT STRING: RSAPublicKey { modulus INTEGER 0x80, exponent INTEGER 3 }
         ]);
         const pssCert = { ...RSA_CERT, subjectPublicKeyInfo: pssSpki };
         const message = buildServerKeyExchangeMessage("secp256r1", fakePoint("secp256r1"), 0x0401, pattern(8, 0x77));

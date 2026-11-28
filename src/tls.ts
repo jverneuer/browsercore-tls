@@ -39,7 +39,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12UnsupportedGroupError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -602,6 +602,22 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             }
             if (cause.phase === "certificate_verify" || cause.phase === "finished") {
                 return AlertDescription.DECRYPT_ERROR;
+            }
+            if (cause.phase === "server_key_exchange") {
+                // TLS 1.2 ServerKeyExchange failures, mapped by TYPE to
+                // BoringSSL's alerts (ssl/handshake_client.cc
+                // do_read_server_key_exchange): a bad signature →
+                // SSL_R_BAD_SIGNATURE + SSL_AD_DECRYPT_ERROR; an unsupported
+                // group (SSL_R_WRONG_CURVE) or a bad peer point
+                // (SSL_R_BAD_ECPOINT) → SSL_AD_ILLEGAL_PARAMETER; anything
+                // else in the phase → handshake_failure.
+                if (cause instanceof Tls12BadSignatureError) {
+                    return AlertDescription.DECRYPT_ERROR;
+                }
+                if (cause instanceof Tls12UnsupportedGroupError || cause instanceof Tls12BadEcdhePointError) {
+                    return AlertDescription.ILLEGAL_PARAMETER;
+                }
+                return AlertDescription.HANDSHAKE_FAILURE;
             }
             return AlertDescription.HANDSHAKE_FAILURE;
         }

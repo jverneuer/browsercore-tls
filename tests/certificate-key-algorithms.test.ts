@@ -144,13 +144,13 @@ const EC_POINT_BITS = subjectPublicKeyBits(EC_P256_SPKI);
 
 describe("parseSubjectPublicKeyInfo: real keys from node:crypto", () => {
     it("parses an RSA-2048 SPKI (rsaEncryption + NULL parameters)", () => {
-        expect(parseSubjectPublicKeyInfo(RSA_SPKI)).toEqual({ kind: "rsa" });
+        expect(parseSubjectPublicKeyInfo(RSA_SPKI)).toEqual({ kind: "rsa", modulusBytes: 256 });
     });
 
     it("parses an RSA-PSS SPKI (id-RSASSA-PSS with parameters)", () => {
         // Node exports PSS keys with id-RSASSA-PSS and RSASSA-PSS-params — the
         // "present" form of RFC 4055 §3.1.
-        expect(parseSubjectPublicKeyInfo(spkiDer(rsaPssPair.publicKey))).toEqual({ kind: "rsa-pss" });
+        expect(parseSubjectPublicKeyInfo(spkiDer(rsaPssPair.publicKey))).toEqual({ kind: "rsa-pss", modulusBytes: 256 });
     });
 
     it.each([
@@ -169,7 +169,7 @@ describe("parseSubjectPublicKeyInfo: real keys from node:crypto", () => {
 describe("parseSubjectPublicKeyInfo: hand-built parameter variants (RFC-conforming forms only)", () => {
     it("accepts id-RSASSA-PSS with ABSENT parameters — RFC 4055 §3.1 allows both forms", () => {
         const spki = buildSpki(oid(OID_RSASSA_PSS), undefined, subjectPublicKeyBits(spkiDer(rsaPssPair.publicKey)));
-        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa-pss" });
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa-pss", modulusBytes: 256 });
     });
 
     it("rejects id-RSASSA-PSS with NULL parameters (not RSASSA-PSS-params, RFC 4055 §3.1)", () => {
@@ -184,7 +184,7 @@ describe("parseSubjectPublicKeyInfo: hand-built parameter variants (RFC-conformi
 
     it("accepts rsaEncryption with NULL parameters (the RFC-required form)", () => {
         const spki = buildSpki(oid(OID_RSA_ENCRYPTION), NULL_BYTES, subjectPublicKeyBits(RSA_SPKI));
-        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa" });
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa", modulusBytes: 256 });
     });
 
     it("rejects rsaEncryption with non-NULL, non-empty parameters", () => {
@@ -309,7 +309,7 @@ describe("parseSubjectPublicKeyInfo: malformed DER fails with the certificate-ph
         // ignored rather than rejected, matching what real verifiers accept.
         const algIdWithJunk = wrapTag(0x30, concatBytes(oid(OID_RSA_ENCRYPTION), NULL_BYTES, NULL_BYTES));
         const spki = wrapTag(0x30, concatBytes(algIdWithJunk, wrapTag(0x03, subjectPublicKeyBits(RSA_SPKI))));
-        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa" });
+        expect(parseSubjectPublicKeyInfo(spki)).toEqual({ kind: "rsa", modulusBytes: 256 });
     });
 
     it("hits the assertNever default for an unrecognised PeerKey kind", () => {
@@ -492,6 +492,88 @@ describe("signatureSchemeAllowedForKey: full matrix (key × scheme × context)",
         const schemes = new Set(MATRIX.map((row) => row.scheme));
         expect(schemes.size).toBe(12);
         expect(MATRIX.length).toBe(84);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The RSA-PSS minimum-key-size rule (BoringSSL ssl/ssl_privkey.cc
+// ssl_pkey_supports_algorithm): "if (alg->is_rsa_pss && (size_t)EVP_PKEY_size(pkey)
+// < 2 * EVP_MD_size(alg->digest_func()) + 2) return false;" — emLen ≥
+// hLen + sLen + 2 with salt = digest length → 66 / 98 / 130 bytes for
+// SHA-256/384/512. 1024-bit RSA (128 bytes) passes SHA-256 and SHA-384 but is
+// "slightly too small for SHA-512" (the BoringSSL comment verbatim).
+// ---------------------------------------------------------------------------
+
+const rsa1024Pair = generateKeyPairSync("rsa", { modulusLength: 1024 });
+const rsa4096Pair = generateKeyPairSync("rsa", { modulusLength: 4096 });
+const PSS_SIZE_KEYS = {
+    rsa1024: parseSubjectPublicKeyInfo(spkiDer(rsa1024Pair.publicKey)),
+    rsa2048: MATRIX_KEYS.rsa,
+    rsa4096: parseSubjectPublicKeyInfo(spkiDer(rsa4096Pair.publicKey)),
+};
+
+describe("rsa_pss_rsae_* minimum-key-size rule (modulus ≥ 2*digestLen + 2)", () => {
+    it("parses the generated keys to the exact modulus byte sizes (leading-zero stripping included)", () => {
+        expect(PSS_SIZE_KEYS.rsa1024).toEqual({ kind: "rsa", modulusBytes: 128 });
+        expect(PSS_SIZE_KEYS.rsa2048).toEqual({ kind: "rsa", modulusBytes: 256 });
+        expect(PSS_SIZE_KEYS.rsa4096).toEqual({ kind: "rsa", modulusBytes: 512 });
+    });
+
+    it.each([
+        ["rsa1024", "rsa_pss_rsae_sha256", true], // 66 ≤ 128
+        ["rsa1024", "rsa_pss_rsae_sha384", true], // 98 ≤ 128
+        ["rsa1024", "rsa_pss_rsae_sha512", false], // 130 > 128 — "slightly too small for SHA-512"
+        ["rsa1024", "rsa_pkcs1_sha512", true], // PKCS#1 has NO size rule (is_rsa_pss=false)
+        ["rsa2048", "rsa_pss_rsae_sha256", true],
+        ["rsa2048", "rsa_pss_rsae_sha384", true],
+        ["rsa2048", "rsa_pss_rsae_sha512", true],
+        ["rsa4096", "rsa_pss_rsae_sha256", true],
+        ["rsa4096", "rsa_pss_rsae_sha384", true],
+        ["rsa4096", "rsa_pss_rsae_sha512", true],
+    ] as const)("TLS 1.2 ServerKeyExchange: %s × %s → %s", (keyName, scheme, expected) => {
+        expect(signatureSchemeAllowedForKey(PSS_SIZE_KEYS[keyName], scheme, "server-key-exchange")).toBe(expected);
+    });
+
+    it("the rule holds in every context (BoringSSL checks it before the version branches)", () => {
+        // 1024-bit + SHA-512 PSS is rejected for certificate-verify and
+        // certificate signatures too — ssl_pkey_supports_algorithm runs the
+        // size gate unconditionally.
+        for (const context of ["certificate-verify", "server-key-exchange", "certificate"] as const) {
+            expect(signatureSchemeAllowedForKey(PSS_SIZE_KEYS.rsa1024, "rsa_pss_rsae_sha512", context)).toBe(false);
+            expect(signatureSchemeAllowedForKey(PSS_SIZE_KEYS.rsa2048, "rsa_pss_rsae_sha512", context)).toBe(true);
+        }
+    });
+
+    it("rejects trailing bytes after the RSAPublicKey SEQUENCE inside subjectPublicKey", () => {
+        const bits = concatBytes(
+            new Uint8Array([0x00]), // BIT STRING unused-bits byte
+            wrapTag(0x30, concatBytes(wrapTag(0x02, new Uint8Array([0x80])), wrapTag(0x02, new Uint8Array([0x03])))),
+            new Uint8Array([0xff]), // junk after the RSAPublicKey SEQUENCE
+        );
+        const spki = buildSpki(oid(OID_RSA_ENCRYPTION), NULL_BYTES, bits);
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(/trailing bytes after RSAPublicKey/);
+    });
+
+    it("rejects a non-INTEGER first element in RSAPublicKey", () => {
+        const bits = concatBytes(new Uint8Array([0x00]), wrapTag(0x30, NULL_BYTES));
+        const spki = buildSpki(oid(OID_RSA_ENCRYPTION), NULL_BYTES, bits);
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(/expected modulus INTEGER/);
+    });
+
+    it("rejects an empty modulus INTEGER in RSAPublicKey", () => {
+        const bits = concatBytes(new Uint8Array([0x00]), wrapTag(0x30, concatBytes(wrapTag(0x02, new Uint8Array()), wrapTag(0x02, new Uint8Array([0x03])))));
+        const spki = buildSpki(oid(OID_RSA_ENCRYPTION), NULL_BYTES, bits);
+        expect(() => parseSubjectPublicKeyInfo(spki)).toThrow(/empty modulus INTEGER/);
+    });
+
+    it("the rule also gates a PSS-restricted key (kind rsa-pss)", () => {
+        const pss1024 = generateKeyPairSync("rsa-pss", { modulusLength: 1024, hashAlgorithm: "sha512", mgf1HashAlgorithm: "sha512" });
+        const key = parseSubjectPublicKeyInfo(spkiDer(pss1024.publicKey));
+        expect(key).toEqual({ kind: "rsa-pss", modulusBytes: 128 });
+        // The rsa-pss compatibility row is EMPTY for this package's union, so
+        // every cell stays false — the size rule cannot loosen that; assert
+        // the parse itself (the modulus read) is what this check adds.
+        expect(signatureSchemeAllowedForKey(key, "rsa_pss_rsae_sha512", "server-key-exchange")).toBe(false);
     });
 });
 

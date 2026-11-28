@@ -261,15 +261,29 @@ describe("parseServerKeyExchange", () => {
         ["secp384r1", 96],
         ["x25519", 31],
         ["x25519", 33],
-    ] as const)("rejects a %s point of %i bytes", (group, length) => {
+    ] as const)("takes a %s point of %i bytes AS-IS at parse (BoringSSL validates at key agreement)", (group, length) => {
+        // BoringSSL's SKE handler reads the vector with
+        // CBS_get_u8_length_prefixed and checks NOTHING about its content;
+        // the length/encoding gate lives in the key share's Decap
+        // (ssl/ssl_key_share.cc) — mirrored by tls12PreMasterSecret, which
+        // the key-agreement tests exercise.
         const body = concat(new Uint8Array([3]), u16(groupWire(group)), u8(length), pattern(length, 0x77), u16(0x0804), u16(4), pattern(4, 0x99));
-        expectTypedPhase("server_key_exchange", () => parseServerKeyExchange(body));
+        const ske = parseServerKeyExchange(body);
+        expect(ske.group).toBe(group);
+        expect(ske.serverPublicKey).toEqual(pattern(length, 0x77));
     });
 
-    it.each([0x02, 0x03])("rejects a compressed (0x%s) P-256 point", (firstByte) => {
+    it.each([0x02, 0x03] as const)("takes a compressed (0x%s) P-256 point AS-IS at parse", (firstByte) => {
         const point = concat(new Uint8Array([firstByte]), pattern(64, 0xc0));
         const body = concat(new Uint8Array([3]), u16(groupWire("secp256r1")), u8(point.length), point, u16(0x0403), u16(4), pattern(4, 0x99));
-        expectTypedPhase("server_key_exchange", () => parseServerKeyExchange(body));
+        const ske = parseServerKeyExchange(body);
+        expect(ske.serverPublicKey).toEqual(point);
+    });
+
+    it("takes an empty public_key vector AS-IS at parse (BoringSSL's CBS read does too)", () => {
+        const body = concat(new Uint8Array([3]), u16(groupWire("x25519")), u8(0), u16(0x0804), u16(4), pattern(4, 0x99));
+        const ske = parseServerKeyExchange(body);
+        expect(ske.serverPublicKey).toHaveLength(0);
     });
 
     it("accepts an x25519 public key with any first byte (X25519 keys are not EC points)", () => {
@@ -283,15 +297,19 @@ describe("parseServerKeyExchange", () => {
         expect(ske.serverPublicKey).toEqual(point);
     });
 
-    it("rejects an empty public_key vector (RFC 4492 bounds it at <1..2^8-1>)", () => {
-        const body = concat(new Uint8Array([3]), u16(groupWire("x25519")), u8(0), u16(0x0804), u16(4), pattern(4, 0x99));
-        expectTypedPhase("server_key_exchange", () => parseServerKeyExchange(body));
-    });
-
     it("accepts an empty signature at parse time (RFC 4492 bounds signature at <0..2^16-1>)", () => {
         const message = buildServerKeyExchangeMessage("x25519", fakePoint("x25519"), SIGNATURE_SCHEME_CODES["rsa_pkcs1_sha256"] ?? 0, new Uint8Array(0));
         const ske = parseServerKeyExchange(message.subarray(4));
         expect(ske.signature).toHaveLength(0);
+    });
+
+    it("rejects an SKE SignatureAndHashAlgorithm pair outside the registry (tls12_check_peer_sigalg)", () => {
+        // BoringSSL: get_signature_algorithm(0x0909) == nullptr →
+        // ssl_pkey_supports_algorithm false → SSL_R_WRONG_SIGNATURE_TYPE.
+        const point = fakePoint("x25519");
+        const body = concat(new Uint8Array([3]), u16(groupWire("x25519")), u8(point.length), point, u16(0x0909), u16(4), pattern(4, 0x99));
+        const error = expectTypedPhase("server_key_exchange", () => parseServerKeyExchange(body));
+        expect(error.message).toContain("unsupported signature scheme wire value 0x0909");
     });
 
     it("rejects trailing garbage after the signature", () => {
@@ -404,9 +422,22 @@ describe("parseCertificateRequest", () => {
         expectTypedPhase("certificate_request", () => parseCertificateRequest(body));
     });
 
-    it("rejects an unknown SignatureAndHashAlgorithm pair", () => {
-        const body = buildCertificateRequestBody([1], [0x0909], []);
-        expectTypedPhase("certificate_request", () => parseCertificateRequest(body));
+    it("carries unknown SignatureAndHashAlgorithm pairs as raw numbers (BoringSSL never aborts)", () => {
+        // ssl/extensions.cc tls1_parse_peer_sigalgs stores the raw u16 list
+        // and checks only non-empty/even; this client never consults the
+        // list (empty Certificate, no CertificateVerify), so unknown pairs
+        // are carried, not rejected.
+        const body = buildCertificateRequestBody([1], [0x0708, 0x0909, 0x0905, 0x0810], []);
+        const parsed = parseCertificateRequest(body);
+        expect(parsed.signatureSchemeCodes).toEqual([0x0708, 0x0909, 0x0905, 0x0810]);
+        expect(parsed.signatureSchemes).toEqual([]);
+    });
+
+    it("carries a MIXED list: recognised pairs map to names, unknown pairs stay raw", () => {
+        const body = buildCertificateRequestBody([64], [0x0403, 0x0909, 0x0804], []);
+        const parsed = parseCertificateRequest(body);
+        expect(parsed.signatureSchemeCodes).toEqual([0x0403, 0x0909, 0x0804]);
+        expect(parsed.signatureSchemes).toEqual(["ecdsa_secp256r1_sha256", "rsa_pss_rsae_sha256"]);
     });
 
     it("maps every registry scheme name in the request list (no drift from the IANA table)", () => {
@@ -414,6 +445,7 @@ describe("parseCertificateRequest", () => {
         const names = SCHEME_ENTRIES.map(([name]) => name);
         const body = buildCertificateRequestBody([1], wires, []);
         const parsed = parseCertificateRequest(body);
+        expect(parsed.signatureSchemeCodes).toEqual(wires);
         expect(parsed.signatureSchemes).toEqual(names);
     });
 

@@ -34,7 +34,7 @@ import {
 } from "../certificates/key-algorithms.js";
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
 import { serverKeyExchangeSignedData, type Tls12ParsedServerKeyExchange } from "./messages.js";
-import { TlsHandshakeError } from "../errors.js";
+import { Tls12BadSignatureError, TlsHandshakeError } from "../errors.js";
 import { assertNever } from "../utils.js";
 
 /** Inputs for {@link verifyServerKeyExchange}. */
@@ -135,14 +135,15 @@ export function verifyServerKeyExchange(input: VerifyServerKeyExchangeInput): vo
     const signedData = serverKeyExchangeSignedData(ske, clientRandom, serverRandom);
     const signatureValid = provider.verifySignature(ske.scheme, serverCertificate.subjectPublicKeyInfo, ske.signature, signedData);
     if (!signatureValid) {
-        throw new TlsHandshakeError("server_key_exchange", {
-            // The "decrypt_error" marker is load-bearing: BoringSSL answers a
-            // bad ServerKeyExchange signature with SSL_AD_DECRYPT_ERROR, and
-            // this package's error-to-alert mapping keys off message markers.
-            cause: new Error(
-                "ServerKeyExchange signature does not verify with the certificate public key over client_random || server_random || ServerECDHParams — decrypt_error (BoringSSL SSL_R_BAD_SIGNATURE, SSL_AD_DECRYPT_ERROR)",
-            ),
-        });
+        // Dedicated class (not a bare TlsHandshakeError): BoringSSL answers a
+        // bad ServerKeyExchange signature with SSL_R_BAD_SIGNATURE +
+        // SSL_AD_DECRYPT_ERROR (ssl/handshake_client.cc), and the error-to-
+        // alert mapping sends decrypt_error for THIS class by type. The
+        // message keeps the "decrypt_error" marker for the substring-based
+        // diagnostics.
+        throw new Tls12BadSignatureError(
+            "decrypt_error: ServerKeyExchange signature does not verify with the certificate public key over client_random || server_random || ServerECDHParams (BoringSSL SSL_R_BAD_SIGNATURE, SSL_AD_DECRYPT_ERROR)",
+        );
     }
 }
 

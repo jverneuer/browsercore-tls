@@ -16,7 +16,8 @@ import { describe, expect, it } from "vitest";
 import { createECDH, createPublicKey, diffieHellman, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { generateTls12KeyShare, TLS12_ECDHE_GROUP_CODES, tls12PreMasterSecret } from "../../src/tls12/key-agreement.js";
-import { TlsHandshakeError } from "../../src/errors.js";
+import { Tls12BadEcdhePointError, TlsHandshakeError } from "../../src/errors.js";
+import { concat } from "./tls12-vectors.js";
 import type { CryptoProvider } from "@browsercore/contracts";
 import { createTestCryptoProvider } from "../test-helpers.js";
 import { pattern } from "./tls12-vectors.js";
@@ -166,18 +167,60 @@ describe("tls12PreMasterSecret failure paths", () => {
         expect((thrown as TlsHandshakeError).message).toContain("key share is for group x25519");
     });
 
-    it("rejects an off-curve P-256 point with the typed client_key_exchange error", () => {
+    it("rejects an off-curve P-256 point at key agreement (BoringSSL EC_POINT_oct2point, illegal_parameter)", () => {
         // Correct SHAPE (65 bytes, 0x04 prefix) but garbage coordinates — not
         // a point on P-256. BoringSSL rejects this at the same step
-        // (EC_POINT_oct2point in ECKeyShare::Decap → SSL_R_BAD_ECPOINT);
-        // the provider backend raises and tls12PreMasterSecret wraps it typed.
+        // (EC_POINT_oct2point in ECKeyShare::Decap → SSL_R_BAD_ECPOINT +
+        // illegal_parameter); the provider backend raises and
+        // tls12PreMasterSecret wraps it as the typed illegal-mapping error.
         const share = generateTls12KeyShare("secp256r1", provider);
         const bogusPoint = pattern(65, 0xc0);
         bogusPoint[0] = 0x04;
         const thrown = preMasterOrThrow("secp256r1", share, bogusPoint);
-        expect(thrown).toBeInstanceOf(TlsHandshakeError);
-        expect((thrown as TlsHandshakeError).phase).toBe("client_key_exchange");
-        expect((thrown as TlsHandshakeError).message).toContain("shared-secret computation failed");
+        expectThrownToBeBadEcdhePoint(thrown);
+    });
+
+    it.each([0x02, 0x03, 0x05] as const)(
+        "rejects a P-256 point with leading byte 0x%s at key agreement (accepted at parse, rejected at Decap)",
+        (firstByte) => {
+            const share = generateTls12KeyShare("secp256r1", provider);
+            const point = concat(new Uint8Array([firstByte]), pattern(64, 0xc0));
+            const thrown = preMasterOrThrow("secp256r1", share, point);
+            // The message names the 0x04 rule OUR check enforces (BoringSSL's
+            // explicit ciphertext[0] != POINT_CONVERSION_UNCOMPRESSED check,
+            // which precedes EC_POINT_oct2point) — a mutation dropping the
+            // shape gate fails here even though the provider rejects the same
+            // bytes with a different diagnostic.
+            expectThrownToBeBadEcdhePoint(thrown);
+            expect((thrown as Tls12BadEcdhePointError).message).toContain("uncompressed point starting with 0x04");
+        },
+    );
+
+    it.each([
+        ["secp256r1", 64],
+        ["secp384r1", 96],
+        ["secp256r1", 0],
+        ["x25519", 31],
+        ["x25519", 33],
+        ["x25519", 0],
+    ] as const)("rejects a %s peer public key of %i bytes at key agreement (ECKeyShare::Decap length rule)", (group, length) => {
+        const share = generateTls12KeyShare(group, provider);
+        const thrown = preMasterOrThrow(group, share, pattern(Math.max(length, 0), 0x77));
+        expectThrownToBeBadEcdhePoint(thrown);
+        // The message carries OUR exact-length rule (X25519KeyShare::Decap /
+        // ECKeyShare::Decap), not the backend's incidental diagnostic.
+        const expectedMessage = group === "x25519" ? "must be exactly 32 bytes" : group === "secp256r1" ? "must be exactly 65 bytes" : "must be exactly 97 bytes";
+        expect((thrown as Tls12BadEcdhePointError).message).toContain(expectedMessage);
+    });
+
+    it("rejects the all-zero x25519 peer public key (small-order point, all-zero secret)", () => {
+        const share = generateTls12KeyShare("x25519", provider);
+        expectThrownToBeBadEcdhePoint(preMasterOrThrow("x25519", share, new Uint8Array(32)));
+    });
+
+    it("rejects the P-256 point at infinity (0x04 || 64 zero bytes)", () => {
+        const share = generateTls12KeyShare("secp256r1", provider);
+        expectThrownToBeBadEcdhePoint(preMasterOrThrow("secp256r1", share, new Uint8Array(65)));
     });
 
     it("wraps a non-Error provider exception typed (never leaks a raw throw value)", () => {
@@ -193,8 +236,7 @@ describe("tls12PreMasterSecret failure paths", () => {
         const share = generateTls12KeyShare("x25519", provider);
         const thrown = preMasterWithProviderOrThrow("x25519", share, pattern(32, 0xa5), hostileProvider);
         expect(thrown).toBeInstanceOf(TlsHandshakeError);
-        expect((thrown as TlsHandshakeError).phase).toBe("client_key_exchange");
-        expect((thrown as TlsHandshakeError).message).toContain("shared-secret computation failed");
+        expect(thrown).toBeInstanceOf(Tls12BadEcdhePointError);
     });
 
     it("rejects a pre-master secret whose length violates the RFC 4492 §5.10 constant-length rule", () => {
@@ -217,6 +259,18 @@ describe("tls12PreMasterSecret failure paths", () => {
 // ---------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------
+
+/**
+ * Assert a thunk's thrown value is the key-agreement illegal-mapping error:
+ * Tls12BadEcdhePointError — phase server_key_exchange, message carrying the
+ * "illegal" marker (BoringSSL BAD_ECPOINT/WRONG_CURVE → illegal_parameter).
+ */
+function expectThrownToBeBadEcdhePoint(thrown: unknown): void {
+    expect(thrown).toBeInstanceOf(Tls12BadEcdhePointError);
+    const error = thrown as Tls12BadEcdhePointError;
+    expect(error.phase).toBe("server_key_exchange");
+    expect(error.message).toContain("illegal");
+}
 
 /** Run tls12PreMasterSecret and return the thrown value (or undefined). */
 function preMasterOrThrow(group: "secp256r1" | "secp384r1" | "x25519", share: ReturnType<typeof generateTls12KeyShare>, peerPublic: Uint8Array): unknown {

@@ -326,6 +326,48 @@ export class Tls12UnsupportedGroupError extends TlsHandshakeError {
     }
 }
 
+/**
+ * The TLS 1.2 peer ECDHE public key (the ServerKeyExchange point or the
+ * x25519 key bytes) failed key-agreement-time validation: a length or point
+ * encoding outside what the group defines, a point that is not on the curve,
+ * or an x25519 key producing the forbidden all-zero shared secret.
+ *
+ * WHY a dedicated class: BoringSSL rejects all of these at key agreement with
+ * SSL_R_BAD_ECPOINT / SSL_AD_ILLEGAL_PARAMETER (ssl/ssl_key_share.cc
+ * `ECKeyShare::Decap` — "ciphertext[0] != POINT_CONVERSION_UNCOMPRESSED" and
+ * `EC_POINT_oct2point` — and `X25519KeyShare::Decap`), so the class identity
+ * lets the error-to-alert mapping send illegal_parameter by TYPE (the message
+ * also carries the "illegal" marker, the substring the mapping historically
+ * keys on, for belt and braces). A subclass of {@link TlsHandshakeError} with
+ * phase fixed to "server_key_exchange" — the message whose parameters were
+ * rejected.
+ */
+export class Tls12BadEcdhePointError extends TlsHandshakeError {
+    constructor(message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("server_key_exchange", { cause });
+        this.name = "Tls12BadEcdhePointError";
+    }
+}
+
+/**
+ * A TLS 1.2 ServerKeyExchange signature failed verification against the
+ * server certificate's public key. BoringSSL answers with
+ * `OPENSSL_PUT_ERROR(SSL, SSL_R_BAD_SIGNATURE)` +
+ * `ssl_send_alert(ssl, SSL3_AL_FATAL, SSL_AD_DECRYPT_ERROR)`
+ * (ssl/handshake_client.cc `do_read_server_key_exchange`), so the class
+ * identity lets the error-to-alert mapping send decrypt_error by TYPE. A
+ * subclass of {@link TlsHandshakeError} with phase fixed to
+ * "server_key_exchange".
+ */
+export class Tls12BadSignatureError extends TlsHandshakeError {
+    constructor(message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("server_key_exchange", { cause });
+        this.name = "Tls12BadSignatureError";
+    }
+}
+
 export function ensureTlsError(e: unknown): TlsError {
     if (e instanceof TlsError) {
         return e;

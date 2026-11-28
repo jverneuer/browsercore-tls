@@ -63,8 +63,10 @@ const EC_CURVE_OIDS: Readonly<Record<string, PeerEcCurve>> = {
     "1.3.132.0.35": "secp521r1",
 };
 
-// DER tags used by the SPKI grammar (X.690): SEQUENCE, OID, BIT STRING, NULL.
+// DER tags used by the SPKI grammar (X.690): SEQUENCE, OID, BIT STRING, NULL,
+// INTEGER.
 const TAG_SEQUENCE = 0x30;
+const TAG_INTEGER = 0x02;
 const TAG_OID = 0x06;
 const TAG_BIT_STRING = 0x03;
 const TAG_NULL = 0x05;
@@ -79,6 +81,12 @@ export type PeerEcCurve = "secp256r1" | "secp384r1" | "secp521r1";
 /**
  * A parsed peer public key, as a discriminated union on `kind`.
  *
+ * The `rsa` / `rsa-pss` variants carry `modulusBytes` — the RSA modulus length
+ * in octets, decoded from the RSAPublicKey SEQUENCE (see
+ * {@link rsaModulusBytes}) — because BoringSSL's handshake-scheme gate has one
+ * key-size rule (the RSASSA-PSS emLen bound, enforced in
+ * {@link signatureSchemeAllowedForKey}) that needs it.
+ *
  * `unsupported` is a PARSED outcome, not an error: the SPKI was structurally
  * valid DER, its algorithm (or curve) is simply one this client has no scheme
  * for — `oid` carries the algorithm OID (or, for an EC key on an unknown named
@@ -86,8 +94,8 @@ export type PeerEcCurve = "secp256r1" | "secp384r1" | "secp521r1";
  * DER never produces this union — it throws (see {@link parseSubjectPublicKeyInfo}).
  */
 export type PeerKey =
-    | { readonly kind: "rsa" }
-    | { readonly kind: "rsa-pss" }
+    | { readonly kind: "rsa"; readonly modulusBytes: number }
+    | { readonly kind: "rsa-pss"; readonly modulusBytes: number }
     | { readonly kind: "ec"; readonly curve: PeerEcCurve }
     | { readonly kind: "ed25519" }
     | { readonly kind: "unsupported"; readonly oid: string };
@@ -266,7 +274,7 @@ export function parseSubjectPublicKeyInfo(spki: Uint8Array): PeerKey {
             if (parameters === undefined || parameters.tag !== TAG_NULL || parameters.end !== parameters.valueStart) {
                 throw spkiError(`rsaEncryption SPKI parameters must be NULL (RFC 3279 §2.3.1), got ${describeParameters(parameters)}`);
             }
-            return { kind: "rsa" };
+            return { kind: "rsa", modulusBytes: rsaModulusBytes(spki, key) };
         }
         case OID_RSASSA_PSS: {
             // RFC 4055 §3.1: absent OR present (then it must be the
@@ -275,7 +283,7 @@ export function parseSubjectPublicKeyInfo(spki: Uint8Array): PeerKey {
             if (parameters !== undefined && parameters.tag !== TAG_SEQUENCE) {
                 throw spkiError(`id-RSASSA-PSS SPKI parameters must be RSASSA-PSS-params or absent (RFC 4055 §3.1), got ${describeParameters(parameters)}`);
             }
-            return { kind: "rsa-pss" };
+            return { kind: "rsa-pss", modulusBytes: rsaModulusBytes(spki, key) };
         }
         case OID_EC_PUBLIC_KEY: {
             // RFC 5480 §2.1.1: ECParameters MUST always be present.
@@ -323,6 +331,51 @@ function describeParameters(parameters: Tlv | undefined): string {
         return "NULL parameters";
     }
     return `tag 0x${parameters.tag.toString(16)} parameters`;
+}
+
+/**
+ * Read the RSA modulus length in bytes from the subjectPublicKey BIT STRING,
+ * whose content is the DER `RSAPublicKey ::= SEQUENCE { modulus INTEGER,
+ * publicExponent INTEGER }` (RFC 3279 §2.3.1 — the encoding RFC 4055 §3.1
+ * adopts for PSS keys too).
+ *
+ * The modulus size is what BoringSSL's PSS minimum-key-size rule consumes
+ * (`EVP_PKEY_size(pkey)`, ssl/ssl_privkey.cc — see the size gate in
+ * {@link signatureSchemeAllowedForKey}), so it is captured AT PARSE TIME: a
+ * malformed BIT STRING is a malformed SPKI and throws the certificate-phase
+ * typed error (a peer whose key cannot be DER-decoded fails the handshake
+ * exactly as BoringSSL's key import would).
+ *
+ * The count is the modulus's OCTET length with the DER INTEGER's leading
+ * 0x00 (present when the top bit of a positive value is set) stripped —
+ * matching `EVP_PKEY_size`, which reports the key size in bytes without the
+ * ASN.1 padding byte.
+ */
+function rsaModulusBytes(spki: Uint8Array, key: Tlv): number {
+    const content = spki.subarray(key.valueStart + 1, key.end);
+    const sequence = readTlv(content, 0);
+    if (sequence.tag !== TAG_SEQUENCE) {
+        throw spkiError(`expected RSAPublicKey SEQUENCE in subjectPublicKey, got tag 0x${sequence.tag.toString(16)}`);
+    }
+    if (sequence.end !== content.length) {
+        throw spkiError("trailing bytes after RSAPublicKey in subjectPublicKey");
+    }
+    const modulus = readTlv(content, sequence.valueStart);
+    if (modulus.tag !== TAG_INTEGER) {
+        throw spkiError(`expected modulus INTEGER in RSAPublicKey, got tag 0x${modulus.tag.toString(16)}`);
+    }
+    const contentBytes = modulus.end - modulus.valueStart;
+    if (contentBytes === 0) {
+        throw spkiError("empty modulus INTEGER in RSAPublicKey");
+    }
+    const firstByte = content[modulus.valueStart];
+    /* v8 ignore next 3 -- unreachable: contentBytes >= 1 above guarantees the first content byte exists; noUncheckedIndexedAccess cannot prove it */
+    if (firstByte === undefined) {
+        throw spkiError("empty modulus INTEGER in RSAPublicKey");
+    }
+    // One leading 0x00 encodes a positive INTEGER whose top bit is set
+    // (X.690 §8.3.3); it is padding, not key material.
+    return firstByte === 0 && contentBytes > 1 ? contentBytes - 1 : contentBytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -516,18 +569,70 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
     },
 };
 
+/** The RSASSA-PSS schemes in the package's union (the rsa_pss_rsae_* family —
+ * rsa_pss_pss_* is not a member; see the rsa-pss table row). BoringSSL's size
+ * gate below applies to every `is_rsa_pss` algorithm. */
+type RsaPssScheme = "rsa_pss_rsae_sha256" | "rsa_pss_rsae_sha384" | "rsa_pss_rsae_sha512";
+
+function isRsaPssScheme(scheme: SignatureScheme): scheme is RsaPssScheme {
+    return scheme === "rsa_pss_rsae_sha256" || scheme === "rsa_pss_rsae_sha384" || scheme === "rsa_pss_rsae_sha512";
+}
+
+/**
+ * PSS digest length per scheme (TLS PSS salt length = digest length, so the
+ * RFC 8017 emLen bound `hLen + sLen + 2` becomes 2 * digest + 2).
+ */
+function rsaPssDigestLength(scheme: RsaPssScheme): number {
+    switch (scheme) {
+        case "rsa_pss_rsae_sha256": return 32;
+        case "rsa_pss_rsae_sha384": return 48;
+        case "rsa_pss_rsae_sha512": return 64;
+        /* v8 ignore next 2 -- unreachable: exhaustive over the 3-member RsaPssScheme union */
+        default: return assertNever(scheme);
+    }
+}
+
 /**
  * Is `scheme` allowed for a signature made with `peerKey`'s key in `context`?
  *
- * Pure lookup into {@link SIGNATURE_SCHEME_COMPATIBILITY} — every rule and its
- * justification lives in that table, so this function adds no policy of its
- * own. Callers translate a "false" into the context-appropriate abort (an
+ * Two gates, in BoringSSL's order:
+ * 1. the context/key-type table ({@link SIGNATURE_SCHEME_COMPATIBILITY}) —
+ *    every static rule and its justification lives there;
+ * 2. the RSA-PSS minimum-key-size rule: "Ensure the RSA key is large enough
+ *    for the hash. RSASSA-PSS requires that emLen be at least hLen + sLen +
+ *    2. Both hLen and sLen are the size of the hash in TLS." —
+ *
+ * ```
+ *    if (alg->is_rsa_pss &&
+ *        (size_t)EVP_PKEY_size(pkey) < 2 * EVP_MD_size(alg->digest_func()) + 2) {
+ *      return false;
+ *    }
+ * ```
+ * (ssl/ssl_privkey.cc `ssl_pkey_supports_algorithm`, which runs BEFORE the
+ * version branches, so the rule holds in every context and version; the
+ * comment adds: "Reasonable RSA key sizes are large enough for the largest
+ * defined RSASSA-PSS algorithm, but 1024-bit RSA is slightly too small for
+ * SHA-512. 1024-bit RSA is sometimes used for test credentials, so check the
+ * size so that we can fall back to another algorithm in that case."). With
+ * salt = digest length, the bound is 66/98/130 bytes for SHA-256/384/512.
+ * This is BoringSSL's ONLY key-size rule for handshake signatures: the same
+ * function contains no minimum for the PKCS#1 schemes (`is_rsa_pss` is false
+ * for them) and no EC-key-vs-hash rule (the only EC constraint is the TLS
+ * 1.3 curve match, already encoded in the table's TLS 1.3-only context).
+ *
+ * Callers translate a "false" into the context-appropriate abort (an
  * illegal_parameter / bad_certificate alert or a handshake failure), mirroring
  * BoringSSL's SSL_R_WRONG_SIGNATURE_TYPE path.
  */
 export function signatureSchemeAllowedForKey(peerKey: PeerKey, scheme: SignatureScheme, context: SignatureSchemeContext): boolean {
     const row = SIGNATURE_SCHEME_COMPATIBILITY[peerKeyDescriptorOf(peerKey)];
-    return row[context].includes(scheme);
+    if (!row[context].includes(scheme)) {
+        return false;
+    }
+    if (isRsaPssScheme(scheme) && (peerKey.kind === "rsa" || peerKey.kind === "rsa-pss")) {
+        return peerKey.modulusBytes >= 2 * rsaPssDigestLength(scheme) + 2;
+    }
+    return true;
 }
 
 /** Inputs for {@link peerHandshakeSignatureSchemeAcceptable}. */

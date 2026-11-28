@@ -38,7 +38,7 @@
  */
 
 import type { CryptoProvider } from "@browsercore/contracts";
-import { TlsHandshakeError } from "../errors.js";
+import { Tls12BadEcdhePointError, TlsHandshakeError } from "../errors.js";
 import { assertNever } from "../utils.js";
 
 /**
@@ -68,6 +68,37 @@ const PRE_MASTER_SECRET_LENGTH: Readonly<Record<Tls12EcdheGroup, number>> = {
     x25519: 32,
     secp256r1: 32,
     secp384r1: 48,
+};
+
+/**
+ * The uncompressed EC point encoding's leading byte. Chrome sends ONLY the
+ * uncompressed form: BoringSSL's client advertises a single point format,
+ *     !CBB_add_u8(&formats, TLSEXT_ECPOINTFORMAT_uncompressed)
+ * (ssl/extensions.cc `ext_ec_point_add_extension`), and its EC key share
+ * serializes points with `EC_POINT_point2cbb(..., POINT_CONVERSION_UNCOMPRESSED,
+ * ...)` (ssl/ssl_key_share.cc `ECKeyShare::Generate`), so the server's point
+ * must start with 0x04.
+ */
+const POINT_CONVERSION_UNCOMPRESSED = 0x04;
+
+/**
+ * Peer public-key encoding rules per group, checked AT KEY AGREEMENT —
+ * BoringSSL validates nothing at SKE parse and everything in the key share's
+ * Decap (see tls12PreMasterSecret): `X25519KeyShare::Decap` requires
+ * `ciphertext.size() != 32 → SSL_R_BAD_ECPOINT` — exactly 32 opaque bytes, NO
+ * leading-byte rule (an X25519 public key is not an encoded EC point, so
+ * 0x02/0x03 "compression" does not apply to it); `ECKeyShare::Decap` requires
+ * `ciphertext[0] == POINT_CONVERSION_UNCOMPRESSED` (0x04) and then
+ * `EC_POINT_oct2point`, which enforces the exact uncompressed encoding of
+ * `1 + 2*coordSize` bytes — 65 for P-256 (32-byte coordinates) and 97 for
+ * P-384 (48-byte coordinates). Compressed points fail the first-byte check:
+ * Chrome advertises only the uncompressed point format, so the server has no
+ * basis to send one.
+ */
+const POINT_LENGTH_BY_GROUP: Readonly<Record<Tls12EcdheGroup, number>> = {
+    x25519: 32,
+    secp256r1: 65,
+    secp384r1: 97,
 };
 
 /** A TLS 1.2 ephemeral ECDHE key share for one of the three supported groups. */
@@ -153,6 +184,36 @@ export function tls12PreMasterSecret(
             cause: new Error(`key share is for group ${keyPair.group} but the negotiated group is ${group}`),
         });
     }
+    // Key-agreement-time validation of the PEER public key — exactly where
+    // BoringSSL does it (ssl/ssl_key_share.cc, the code TLS 1.2 ECDHE runs
+    // through via SSLKeyShare::Create + Encap in handshake_client.cc).
+    if (group === "x25519") {
+        // X25519KeyShare::Decap: `if (ciphertext.size() != 32 || !X25519(...))
+        // → SSL_R_BAD_ECPOINT` — exactly 32 bytes, no leading-byte rule (an
+        // X25519 public key is not an encoded EC point).
+        if (serverPublicKey.length !== POINT_LENGTH_BY_GROUP.x25519) {
+            throw new Tls12BadEcdhePointError(
+                `illegal TLS 1.2 ${group} public key: must be exactly ${POINT_LENGTH_BY_GROUP.x25519} bytes, got ${serverPublicKey.length} (BoringSSL X25519KeyShare::Decap, SSL_R_BAD_ECPOINT)`,
+            );
+        }
+    } else {
+        // ECKeyShare::Decap: `ciphertext.empty() || ciphertext[0] !=
+        // POINT_CONVERSION_UNCOMPRESSED || !EC_POINT_oct2point(...)` →
+        // SSL_R_BAD_ECPOINT — exact uncompressed length, 0x04 leading byte;
+        // EC_POINT_oct2point additionally verifies the point is ON the curve,
+        // which the provider computation below enforces for us.
+        const expectedPointLength = POINT_LENGTH_BY_GROUP[group];
+        if (serverPublicKey.length !== expectedPointLength) {
+            throw new Tls12BadEcdhePointError(
+                `illegal TLS 1.2 ${group} public key: must be exactly ${expectedPointLength} bytes (uncompressed point 0x04 || X || Y), got ${serverPublicKey.length} (BoringSSL ECKeyShare::Decap, SSL_R_BAD_ECPOINT)`,
+            );
+        }
+        if (serverPublicKey[0] !== POINT_CONVERSION_UNCOMPRESSED) {
+            throw new Tls12BadEcdhePointError(
+                `illegal TLS 1.2 ${group} public key: must be an uncompressed point starting with 0x04 (Chrome advertises only the uncompressed point format, RFC 4492 §5.1.2; BoringSSL ECKeyShare::Decap, SSL_R_BAD_ECPOINT)`,
+            );
+        }
+    }
     // The provider dispatch, outside the wrapping below so its own (typed)
     // exhaustiveness failure is never double-wrapped.
     const sharedSecretFor = (g: Tls12EcdheGroup): Uint8Array => {
@@ -171,16 +232,27 @@ export function tls12PreMasterSecret(
     try {
         preMasterSecret = sharedSecretFor(group);
     } catch (cause) {
-        // Provider backends reject a public key that is not a point on the
-        // negotiated curve (the EC_POINT_oct2point analogue). Wrap so the
-        // failure is this package's typed error, never a leaked backend
+        // The provider backend rejects a public key that is not a point on
+        // the negotiated curve — the EC_POINT_oct2point failure. BoringSSL
+        // fails the same input with SSL_R_BAD_ECPOINT → illegal_parameter,
+        // so the wrap carries that classification, never a leaked backend
         // exception (provider errors are wrapped at the boundary — code
         // standard §21).
-        throw new TlsHandshakeError("client_key_exchange", {
-            cause: cause instanceof Error
-                ? new Error(`TLS 1.2 ECDHE shared-secret computation failed for ${group}: ${cause.message}`)
-                : new Error(`TLS 1.2 ECDHE shared-secret computation failed for ${group}`),
-        });
+        const detail = new Error(
+            `illegal TLS 1.2 ${group} peer public key: shared-secret computation failed (not a point on the curve) — BoringSSL EC_POINT_oct2point, SSL_R_BAD_ECPOINT${cause instanceof Error ? `; backend: ${cause.message}` : ""}`,
+        );
+        throw new Tls12BadEcdhePointError(detail.message, { cause: detail });
+    }
+    if (group === "x25519" && preMasterSecret.every((byte) => byte === 0)) {
+        // The all-zero x25519 peer key (a small-order point) computes an
+        // all-zero shared secret. BoringSSL's X25519 fails such an output
+        // (crypto/curve25519 checks the result against zero and returns 0)
+        // and X25519KeyShare::Decap maps it to SSL_R_BAD_ECPOINT →
+        // illegal_parameter; the matching check here keeps the forbidden
+        // degenerate secret out of the master-secret PRF.
+        throw new Tls12BadEcdhePointError(
+            "illegal TLS 1.2 x25519 peer public key: computed an all-zero shared secret (small-order peer point) — BoringSSL X25519, SSL_R_BAD_ECPOINT",
+        );
     }
     // RFC 4492 §5.10: the pre-master is the x-coordinate at the field's
     // CONSTANT length — 32/32/48 bytes (see PRE_MASTER_SECRET_LENGTH). A

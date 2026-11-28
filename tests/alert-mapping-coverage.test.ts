@@ -17,6 +17,9 @@
 import { describe, it, expect } from "vitest";
 import { TlsConnectionImpl } from "../src/tls.js";
 import {
+    Tls12BadEcdhePointError,
+    Tls12BadSignatureError,
+    Tls12UnsupportedGroupError,
     TlsError,
     TlsHandshakeError,
     TlsDecryptError,
@@ -104,5 +107,51 @@ describe("handleKeyUpdate — empty body guard", () => {
             const err = e as TlsHandshakeError;
             expect(err.cause?.message).toMatch(/too short for request_update/);
         }
+    });
+});
+
+// ---------------------------------------------------------------------------
+// TLS 1.2 ServerKeyExchange phase (src/tls12): typed mapping per BoringSSL
+// ssl/handshake_client.cc do_read_server_key_exchange — bad signature →
+// SSL_R_BAD_SIGNATURE + SSL_AD_DECRYPT_ERROR; unsupported group
+// (SSL_R_WRONG_CURVE) and bad peer point (SSL_R_BAD_ECPOINT) →
+// SSL_AD_ILLEGAL_PARAMETER; anything else → handshake_failure.
+// ---------------------------------------------------------------------------
+
+describe("errorToAlertDescription — server_key_exchange phase (TLS 1.2)", () => {
+    /** Wrap a TlsHandshakeError subclass in the TlsError envelope the mapper receives. */
+    const envelope = (handshakeError: TlsHandshakeError): TlsErrorType =>
+        new TlsError("TLS 1.2 handshake failed", {}, { cause: handshakeError });
+
+    it("maps Tls12BadSignatureError to DECRYPT_ERROR (51) — SSL_R_BAD_SIGNATURE", () => {
+        const error = envelope(new Tls12BadSignatureError(
+            "decrypt_error: ServerKeyExchange signature does not verify with the certificate public key (BoringSSL SSL_R_BAD_SIGNATURE, SSL_AD_DECRYPT_ERROR)",
+        ));
+        expect(errorToAlertDescription(error)).toBe(AlertDescription.DECRYPT_ERROR);
+        expect(AlertDescription.DECRYPT_ERROR).toBe(51);
+    });
+
+    it("maps Tls12UnsupportedGroupError to ILLEGAL_PARAMETER (47) — SSL_R_WRONG_CURVE", () => {
+        const error = envelope(new Tls12UnsupportedGroupError(
+            0x001e,
+            "illegal TLS 1.2 ECDHE named group 0x001e (x448) — Chrome's TLS 1.2 ECDHE supports only x25519, secp256r1 and secp384r1",
+        ));
+        expect(errorToAlertDescription(error)).toBe(AlertDescription.ILLEGAL_PARAMETER);
+        expect(AlertDescription.ILLEGAL_PARAMETER).toBe(47);
+    });
+
+    it("maps Tls12BadEcdhePointError to ILLEGAL_PARAMETER (47) — SSL_R_BAD_ECPOINT", () => {
+        const error = envelope(new Tls12BadEcdhePointError(
+            "illegal TLS 1.2 secp256r1 public key: must be an uncompressed point starting with 0x04 (BoringSSL ECKeyShare::Decap, SSL_R_BAD_ECPOINT)",
+        ));
+        expect(errorToAlertDescription(error)).toBe(AlertDescription.ILLEGAL_PARAMETER);
+    });
+
+    it("maps any other server_key_exchange failure to HANDSHAKE_FAILURE (40)", () => {
+        const error = envelope(new TlsHandshakeError("server_key_exchange", {
+            cause: new Error("suite TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 requires a EC certificate but the server certificate key is an RSA key"),
+        }));
+        expect(errorToAlertDescription(error)).toBe(AlertDescription.HANDSHAKE_FAILURE);
+        expect(AlertDescription.HANDSHAKE_FAILURE).toBe(40);
     });
 });
