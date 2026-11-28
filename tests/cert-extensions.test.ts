@@ -228,52 +228,99 @@ describe("parseExtensionsBlock", () => {
 });
 
 // ---------------------------------------------------------------------------
-// parseSubjectAltNames
+// parseSubjectAltNames — the STRICT GeneralNames::Create twin: a malformed
+// SAN VALUE rejects the certificate at parse time (kFailedParsingSubject
+// AltName), critical or not.
 // ---------------------------------------------------------------------------
 
 describe("parseSubjectAltNames", () => {
-    it("returns an empty array when the value is not a SEQUENCE", () => {
-        // An INTEGER instead of a SEQUENCE OF GeneralName.
+    it("throws when the value is not a SEQUENCE", () => {
+        // An INTEGER instead of a SEQUENCE OF GeneralName — BoringSSL
+        // GeneralNames::Create's ReadTag(CBS_ASN1_SEQUENCE) fails and
+        // ParsedCertificate::Create rejects the certificate
+        // (kFailedParsingSubjectAltName); the old lenient empty-list result
+        // accepted certificates Chrome rejects.
         const bad = wrapTag(0x02, new Uint8Array([0x00]));
-        expect(parseSubjectAltNames(bad)).toEqual([]);
+        expect(() => parseSubjectAltNames(bad)).toThrow(/expected GeneralNames SEQUENCE/);
+    });
+
+    it("throws for an empty SEQUENCE (kGeneralNamesEmpty)", () => {
+        // "GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName" — zero
+        // elements is the kGeneralNamesEmpty fault.
+        const empty = wrapSequence(new Uint8Array(0));
+        expect(() => parseSubjectAltNames(empty)).toThrow(/sequence of 0 elements/);
     });
 
     it("extracts a single dNSName (context tag [2])", () => {
         const dns = wrapTag(0x82, new TextEncoder().encode("example.com"));
         const san = wrapSequence(dns);
-        expect(parseSubjectAltNames(san)).toEqual(["example.com"]);
+        const names = parseSubjectAltNames(san);
+        expect(names.dnsNames).toEqual(["example.com"]);
     });
 
     it("extracts multiple dNSNames in order", () => {
         const a = wrapTag(0x82, new TextEncoder().encode("a.example.com"));
         const b = wrapTag(0x82, new TextEncoder().encode("b.example.com"));
         const san = wrapSequence(concatBytes(a, b));
-        expect(parseSubjectAltNames(san)).toEqual(["a.example.com", "b.example.com"]);
+        expect(parseSubjectAltNames(san).dnsNames).toEqual(["a.example.com", "b.example.com"]);
     });
 
-    it("skips non-DNS GeneralNames (e.g. iPAddress tag [7])", () => {
+    it("retains iPAddress and rfc822Name entries alongside the DNS names", () => {
         const ip = wrapTag(0x87, new Uint8Array([127, 0, 0, 1]));
         const dns = wrapTag(0x82, new TextEncoder().encode("example.com"));
-        const san = wrapSequence(concatBytes(ip, dns));
-        expect(parseSubjectAltNames(san)).toEqual(["example.com"]);
+        const email = wrapTag(0x81, new TextEncoder().encode("root@example.com"));
+        const san = wrapSequence(concatBytes(ip, dns, email));
+        const names = parseSubjectAltNames(san);
+        expect(names.dnsNames).toEqual(["example.com"]);
+        expect(Array.from(names.ipAddresses[0] ?? new Uint8Array())).toEqual([127, 0, 0, 1]);
+        expect(names.rfc822Names).toEqual(["root@example.com"]);
+    });
+
+    it("throws for a dNSName that is not ASCII (kDnsNameNotAscii)", () => {
+        const dns = wrapTag(0x82, new Uint8Array([0x65, 0x78, 0x80, 0x6d])); // 0x80 > 0x7f
+        const san = wrapSequence(dns);
+        expect(() => parseSubjectAltNames(san)).toThrow(/dNSName is not ASCII/);
+    });
+
+    it("throws for an iPAddress whose length is not 4 or 16 (kFailedParsingIp)", () => {
+        const ip = wrapTag(0x87, new Uint8Array([1, 2, 3, 4, 5]));
+        const san = wrapSequence(ip);
+        expect(() => parseSubjectAltNames(san)).toThrow(/iPAddress GeneralName must be 4 or 16 octets/);
+    });
+
+    it("throws for an unknown GeneralName tag (kUnknownGeneralNameType)", () => {
+        // Context tag [9] is in no CHOICE arm.
+        const bad = wrapTag(0x89, new Uint8Array([0x00]));
+        const san = wrapSequence(bad);
+        expect(() => parseSubjectAltNames(san)).toThrow(/unknown GeneralName tag 0x89/);
     });
 });
 
 // ---------------------------------------------------------------------------
-// parseKeyUsage
+// parseKeyUsage — the STRICT ParseKeyUsage twin (kFailedParsingKeyUsage).
 // ---------------------------------------------------------------------------
 
 describe("parseKeyUsage", () => {
-    it("returns both flags false when the value is not a BIT STRING", () => {
-        // An INTEGER instead of a BIT STRING (0x03).
+    it("throws when the value is not a BIT STRING", () => {
+        // An INTEGER instead of a BIT STRING (0x03) — BoringSSL
+        // parser.ReadBitString fails and rejects the certificate; the old
+        // lenient all-false result accepted certificates Chrome rejects.
         const bad = wrapTag(0x02, new Uint8Array([0x00]));
-        expect(parseKeyUsage(bad)).toEqual({ digitalSignature: false, keyEncipherment: false });
+        expect(() => parseKeyUsage(bad)).toThrow(/keyUsage: expected a single BIT STRING/);
     });
 
-    it("returns both flags false when the BIT STRING content is too short", () => {
-        // BIT STRING with only the unused-bits byte (content.length < 2).
+    it("throws for a BIT STRING that is all zero (RFC 5280 §4.2.1.3)", () => {
+        // "at least one of the bits MUST be set to 1" — the too-short
+        // single-unused-byte case is the empty, all-zero BIT STRING.
         const inner = wrapTag(0x03, new Uint8Array([0x00]));
-        expect(parseKeyUsage(inner)).toEqual({ digitalSignature: false, keyEncipherment: false });
+        expect(() => parseKeyUsage(inner)).toThrow(/all zero/);
+        const zeroBits = wrapTag(0x03, new Uint8Array([0x00, 0x00]));
+        expect(() => parseKeyUsage(zeroBits)).toThrow(/all zero/);
+    });
+
+    it("throws for an unused-bits byte above 7", () => {
+        const inner = wrapTag(0x03, new Uint8Array([0x08, 0xff]));
+        expect(() => parseKeyUsage(inner)).toThrow(/unused-bits byte must be 0..7/);
     });
 
     it("decodes digitalSignature (bit 0) and keyEncipherment (bit 2)", () => {
@@ -294,34 +341,57 @@ describe("parseKeyUsage", () => {
 });
 
 // ---------------------------------------------------------------------------
-// parseBasicConstraints
+// parseBasicConstraints — the STRICT ParseBasicConstraints twin
+// (kFailedParsingBasicConstraints). An explicitly-encoded cA FALSE is
+// TOLERATED (BoringSSL's own TODO notes real certificates use the broken
+// encoding), but structural faults reject the certificate.
 // ---------------------------------------------------------------------------
 
 describe("parseBasicConstraints", () => {
-    it("returns false when the value is not a SEQUENCE", () => {
+    it("throws when the value is not a SEQUENCE", () => {
         const bad = wrapTag(0x02, new Uint8Array([0x00]));
-        expect(parseBasicConstraints(bad)).toBe(false);
+        expect(() => parseBasicConstraints(bad)).toThrow(/basicConstraints: expected a single SEQUENCE/);
     });
 
-    it("returns false for an empty SEQUENCE", () => {
+    it("parses an empty SEQUENCE as cA=false with no pathLenConstraint", () => {
+        // DEFAULT FALSE applies; BoringSSL's ReadOptionalTag accepts the
+        // absence of both fields.
         const empty = wrapSequence(new Uint8Array(0));
-        expect(parseBasicConstraints(empty)).toBe(false);
+        expect(parseBasicConstraints(empty)).toEqual({ isCa: false, pathLenConstraint: null });
     });
 
-    it("returns false when the SEQUENCE does not start with a BOOLEAN", () => {
-        // SEQUENCE { INTEGER } — no BOOLEAN at value start.
+    it("parses SEQUENCE { INTEGER } as cA=false with that pathLenConstraint", () => {
+        // No BOOLEAN at value start — the cA DEFAULT applies and the INTEGER
+        // is read as pathLenConstraint (der::ParseUint8).
         const noBool = wrapSequence(wrapTag(0x02, new Uint8Array([0x00])));
-        expect(parseBasicConstraints(noBool)).toBe(false);
+        expect(parseBasicConstraints(noBool)).toEqual({ isCa: false, pathLenConstraint: 0 });
     });
 
-    it("returns false for cA = FALSE (0x00)", () => {
+    it("returns isCa=false for cA = FALSE (0x00)", () => {
         const inner = wrapSequence(wrapTag(0x01, new Uint8Array([0x00])));
-        expect(parseBasicConstraints(inner)).toBe(false);
+        expect(parseBasicConstraints(inner).isCa).toBe(false);
     });
 
-    it("returns true for cA = TRUE (any non-zero byte)", () => {
+    it("returns isCa=true for cA = TRUE (0xFF)", () => {
         const inner = wrapSequence(wrapTag(0x01, new Uint8Array([0xff])));
-        expect(parseBasicConstraints(inner)).toBe(true);
+        expect(parseBasicConstraints(inner).isCa).toBe(true);
+    });
+
+    it("throws for a non-canonical BOOLEAN byte (der::ParseBool)", () => {
+        // 0x01 is neither DER FALSE (0x00) nor DER TRUE (0xFF).
+        const inner = wrapSequence(wrapTag(0x01, new Uint8Array([0x01])));
+        expect(() => parseBasicConstraints(inner)).toThrow(/cA BOOLEAN must be exactly one byte/);
+    });
+
+    it("throws for trailing data inside the SEQUENCE", () => {
+        // cA + pathLenConstraint + a THIRD element: "There shouldn't be any
+        // unconsumed data in the extension" (sequence_parser.HasMore()).
+        const inner = wrapSequence(concatBytes(
+            wrapTag(0x01, new Uint8Array([0xff])),
+            wrapTag(0x02, new Uint8Array([0x03])),
+            wrapTag(0x02, new Uint8Array([0x04])),
+        ));
+        expect(() => parseBasicConstraints(inner)).toThrow(/unexpected element after cA\/pathLenConstraint/);
     });
 });
 
@@ -356,24 +426,53 @@ describe("hasKeyUsageBit (ca-constraints)", () => {
 });
 
 describe("parsePathLenConstraint (ca-constraints)", () => {
-    it("returns null when the value is not a SEQUENCE", () => {
-        expect(parsePathLenConstraint(wrapIntegerBytes(new Uint8Array([0x01])))).toBeNull();
+    /** Locate the INTEGER TLV (`02 <len> <content>`) inside its wrapping SEQUENCE. */
+    function readIntElement(content: Uint8Array): { buf: Uint8Array; tlv: { tag: number; valueStart: number; end: number } } {
+        const integerTlv = wrapIntegerBytes(content);
+        const seq = wrapSequence(integerTlv);
+        const tagOffset = seq.length - integerTlv.length;
+        const lenByte = seq[tagOffset + 1] ?? 0;
+        const valueStart = lenByte < 0x80 ? tagOffset + 2 : tagOffset + 2 + (lenByte & 0x7f);
+        return { buf: seq, tlv: { tag: 0x02, valueStart, end: valueStart + content.length } };
+    }
+
+    it("decodes one-byte INTEGERs (0 and small values)", () => {
+        const zero = readIntElement(new Uint8Array([0x00]));
+        expect(parsePathLenConstraint(zero.buf, zero.tlv, "2.5.29.19")).toBe(0);
+        const three = readIntElement(new Uint8Array([0x03]));
+        expect(parsePathLenConstraint(three.buf, three.tlv, "2.5.29.19")).toBe(3);
     });
 
-    it("returns null when no INTEGER element is present", () => {
-        expect(parsePathLenConstraint(wrapSequence(new Uint8Array(0)))).toBeNull();
-        // A lone cA BOOLEAN: no pathLenConstraint follows.
-        expect(parsePathLenConstraint(wrapSequence(wrapTag(0x01, new Uint8Array([0xff]))))).toBeNull();
+    it("decodes the two-byte padded form of values above 127 (der::ParseUint8)", () => {
+        // INTEGER 128 = 02 02 00 80 — the leading 0x00 is mandatory (0x80
+        // alone would be negative); der::ParseUint8 accepts it (value ≤ 255).
+        const v128 = readIntElement(new Uint8Array([0x00, 0x80]));
+        expect(parsePathLenConstraint(v128.buf, v128.tlv, "2.5.29.19")).toBe(128);
+        const v255 = readIntElement(new Uint8Array([0x00, 0xff]));
+        expect(parsePathLenConstraint(v255.buf, v255.tlv, "2.5.29.19")).toBe(255);
     });
 
-    it("decodes a present INTEGER (0 and multi-byte values)", () => {
-        expect(parsePathLenConstraint(wrapSequence(wrapIntegerBytes(new Uint8Array([0x00]))))).toBe(0);
-        expect(parsePathLenConstraint(wrapSequence(wrapIntegerBytes(new Uint8Array([0x03]))))).toBe(3);
-        expect(parsePathLenConstraint(wrapSequence(wrapIntegerBytes(new Uint8Array([0x01, 0x00]))))).toBe(256);
+    it("throws for a negative INTEGER (high bit of the leading byte set)", () => {
+        const neg = readIntElement(new Uint8Array([0xff]));
+        expect(() => parsePathLenConstraint(neg.buf, neg.tlv, "2.5.29.19")).toThrow(/negative/);
     });
 
-    it("returns null for an over-long INTEGER (5 content bytes)", () => {
-        const big = wrapSequence(wrapIntegerBytes(new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05])));
-        expect(parsePathLenConstraint(big)).toBeNull();
+    it("throws for a non-minimal INTEGER (0x00 0x03)", () => {
+        // 02 02 00 03 is not a valid DER encoding of 3 (the padding octet is
+        // redundant — CBS_is_valid_asn1_integer rejects it).
+        const nonMinimal = readIntElement(new Uint8Array([0x00, 0x03]));
+        expect(() => parsePathLenConstraint(nonMinimal.buf, nonMinimal.tlv, "2.5.29.19")).toThrow(/not minimally encoded/);
+    });
+
+    it("throws for values above 255 (der::ParseUint8 rejects the overflow)", () => {
+        const big = readIntElement(new Uint8Array([0x01, 0x00]));
+        expect(() => parsePathLenConstraint(big.buf, big.tlv, "2.5.29.19")).toThrow(/fit one unsigned byte/);
+        const bigger = readIntElement(new Uint8Array([0x01, 0x02, 0x03, 0x04]));
+        expect(() => parsePathLenConstraint(bigger.buf, bigger.tlv, "2.5.29.19")).toThrow(/fit one unsigned byte/);
+    });
+
+    it("throws for an empty INTEGER (no content bytes)", () => {
+        const empty = readIntElement(new Uint8Array([]));
+        expect(() => parsePathLenConstraint(empty.buf, empty.tlv, "2.5.29.19")).toThrow(/no content bytes/);
     });
 });

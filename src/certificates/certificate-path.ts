@@ -54,12 +54,18 @@
 
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
 import { TlsCertificateError, type CertificateFailureReason } from "../errors.js";
-import { constantTimeEqual } from "../utils.js";
+import { assertNever, constantTimeEqual } from "../utils.js";
+import type { GeneralNames } from "./general-names.js";
+import { nameMatchesExact } from "./name-match.js";
+import {
+    nameConstraintViolation,
+    type NameConstraintViolation,
+    type NameConstraints,
+} from "./name-constraints.js";
 import {
     isCriticalExtensionHandled,
     serverAuthEkuAcceptable,
     CERTIFICATE_POLICIES_OID,
-    NAME_CONSTRAINTS_OID,
 } from "./extension-policy.js";
 
 // ONE definition rule (code-standards §22): `Certificate` is the canonical
@@ -127,6 +133,31 @@ export interface ParsedCertificate extends Certificate {
     readonly extendedKeyUsagePresent: boolean;
     /** The parsed EKU OID list (dotted, in order); empty when the extension is absent or empty. */
     readonly extendedKeyUsage: readonly string[];
+    /**
+     * The parsed subjectAltName (RFC 5280 §4.2.1.6 GeneralNames) — null when
+     * the extension is absent. The name-constraint engine checks these names
+     * (BoringSSL IsPermittedCert's subject_alt_names operand); the presence
+     * of the EXTENSION (not the count of names) also decides whether the
+     * subject's emailAddress attributes fall under rfc822Name constraints.
+     */
+    readonly sanNames: GeneralNames | null;
+    /**
+     * The parsed nameConstraints extension (RFC 5280 §4.2.1.10) — null when
+     * absent. Its value is parsed for EVERY certificate carrying the
+     * extension (a malformed value is a rejected certificate, critical or
+     * not — kFailedParsingNameConstraints); its CONSTRAINTS apply to the
+     * certificates BELOW it on the path, never to itself.
+     */
+    readonly nameConstraints: NameConstraints | null;
+    /**
+     * The subject Name's RDNSequence VALUE bytes (outer SEQUENCE tag
+     * stripped) — the DN-matching operand for directoryName constraints and
+     * the self-issued test (BoringSSL's normalized_subject() operand, with
+     * the per-attribute normalization done inside the matcher).
+     */
+    readonly subjectNameValue: Uint8Array;
+    /** The issuer Name's RDNSequence VALUE bytes (tag stripped) — the self-issued test operand. */
+    readonly issuerNameValue: Uint8Array;
 }
 
 /**
@@ -285,6 +316,7 @@ function validateBuiltPath(
         pathValidityWindowError(path, now) ??
         pathCaConstraintsError(path) ??
         pathLengthConstraintsError(path, anchor) ??
+        pathNameConstraintsError(path, anchor) ??
         pathServerAuthEkuError(path, anchor) ??
         pathCriticalExtensionsError(path, anchor)
     );
@@ -602,6 +634,137 @@ export function checkPathLengthConstraints(path: readonly ParsedCertificate[], a
 }
 
 /**
+ * Render a BoringSSL name-constraint outcome into the diagnostic that names
+ * the constrained certificate, the constraint holder and the offending name,
+ * with the excluded / not-permitted distinction carried verbatim (BoringSSL
+ * reports both through kNotPermittedByNameConstraints / kTooManyName
+ * ConstraintChecks; the sub-kind is this verifier's added detail).
+ */
+function nameConstraintViolationMessage(
+    subjectIndex: number,
+    subject: ParsedCertificate,
+    holderDescription: string,
+    violation: NameConstraintViolation,
+): string {
+    const subjectName = `certificate at index ${subjectIndex} (issuer DN "${subject.issuer}")`;
+    switch (violation.kind) {
+        case "excluded":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                `${violation.form} "${violation.name}" matches an excludedSubtrees entry`
+            );
+        case "not-permitted":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                `${violation.form} "${violation.name}" matches no permittedSubtrees entry`
+            );
+        case "unsupported-name-form":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                `its subjectAltName carries a ${violation.form} constrained by a CRITICAL nameConstraints extension — ` +
+                "RFC 5280 §4.2.1.10 requires processing the constraint or rejecting the certificate"
+            );
+        case "subject-email-unreadable":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                "its subject (no subjectAltName present) carries an emailAddress attribute that cannot be parsed under an rfc822Name constraint"
+            );
+        case "too-many-checks":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                "the name × constraint combinations exceed the 2^20 DoS limit (kTooManyNameConstraintChecks)"
+            );
+        default:
+            // The union is exhausted; assertNever keeps it that way at
+            // compile time (code-standards §15).
+            return assertNever(violation);
+    }
+}
+
+/**
+ * nameConstraints enforcement along the built path (RFC 5280 §4.2.1.10,
+ * BoringSSL `NameConstraints::IsPermittedCert` driven from
+ * verify_certificate_chain.cc): the constraints of every certificate ABOVE a
+ * path certificate apply to it — the trust anchor's included, because this
+ * verifier's anchors are caller-supplied, exactly Chrome's
+ * `additional_trust_anchors_with_constraints` which
+ * cert_verify_proc_builtin.cc arms with `.WithEnforceAnchorConstraints()` —
+ * and NEVER the constraints of the certificate itself (BoringSSL accumulates
+ * `name_constraints_list_` in PrepareForNextCertificate and checks the NEXT
+ * certificates against it; the root's own name is never checked — "Don't do
+ * any other checks for root certificates"). A SELF-ISSUED non-target
+ * certificate skips the check ("If certificate i is self-issued and it is
+ * not the final certificate in the path, skip this step for certificate i" —
+ * verify_certificate_chain.cc:1176-1178; self-issued = normalized subject
+ * equals normalized issuer, IsSelfIssued at :132-134).
+ *
+ * Checking order mirrors BoringSSL's list: the anchor's constraints first
+ * (ApplyTrustAnchorConstraints pushes them at the root step), then the
+ * intermediates top-down. Runs ONLY from the anchor-supplied path builder —
+ * hostname-only mode never sees it.
+ */
+export function pathNameConstraintsError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+): PathCheckFailure | undefined {
+    for (const [subjectIndex, subject] of path.entries()) {
+        // The anchor certificate is exempt from being CHECKED (trusted a
+        // priori; BoringSSL's verification loop `continue`s past the root) —
+        // including when it sits ON the path as a pinned identity match.
+        if (isAnchorOnPath(subject, anchor)) {
+            continue;
+        }
+        const subjectIsTarget = subjectIndex === 0;
+        // IsSelfIssued (verify_certificate_chain.cc:132-134): normalized
+        // subject == normalized issuer. The exact-match name comparator is
+        // that test (see name-match.ts for the equivalence argument).
+        const selfIssued = nameMatchesExact(subject.subjectNameValue, subject.issuerNameValue);
+        // Constraint holders ABOVE the subject, in BoringSSL's list order:
+        // the anchor (when it is not itself the pinned top-of-path entry —
+        // that entry is covered by the path sweep below), then the path
+        // certificates from the top down to the one just above the subject.
+        const anchorIsOnPath = path.some((cert) => isAnchorOnPath(cert, anchor));
+        const holders: readonly { readonly description: string; readonly constraints: NameConstraints }[] = [
+            ...(anchorIsOnPath || anchor.nameConstraints === null
+                ? []
+                : [{ description: `the trust anchor (issuer DN "${anchor.issuer}")`, constraints: anchor.nameConstraints }]),
+            ...path
+                .slice(subjectIndex + 1)
+                .toReversed()
+                .filter((holder) => holder.nameConstraints !== null)
+                .map((holder) => ({
+                    description: `certificate at index ${path.indexOf(holder)} (issuer DN "${holder.issuer}")`,
+                    constraints: holder.nameConstraints as NameConstraints,
+                })),
+        ];
+        for (const holder of holders) {
+            const violation = nameConstraintViolation(
+                holder.constraints,
+                subject.sanNames,
+                subject.subjectNameValue,
+                subjectIsTarget,
+                selfIssued,
+            );
+            if (violation !== undefined) {
+                return {
+                    reason: "name-constraint-violation",
+                    message: nameConstraintViolationMessage(subjectIndex, subject, holder.description, violation),
+                };
+            }
+        }
+    }
+    return undefined;
+}
+
+/** Throwing wrapper around {@link pathNameConstraintsError} (see it for the WHY). */
+export function checkPathNameConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
+    const failure = pathNameConstraintsError(path, anchor);
+    if (failure !== undefined) {
+        throw new TlsCertificateError(failure.reason, failure.message);
+    }
+}
+
+/**
  * Whether `cert` IS the trust anchor on a completed path — the pinned identity
  * match (self-signed, subject DN bytes AND SPKI bytes equal to the anchor's),
  * exactly {@link findPinnedAnchor}'s rule. Only the anchor can sit ON a built
@@ -684,10 +847,10 @@ export function checkPathServerAuthEku(path: readonly ParsedCertificate[], ancho
  * only checked when trust-anchor CONSTRAINT enforcement is enabled, which
  * Chrome does not do by default) — hence the {@link isAnchorOnPath} exemption.
  * The recognized set is decided by extension-policy.ts
- * ({@link isCriticalExtensionHandled}); a critical nameConstraints is
- * deliberately rejected there until the name-constraints subset lands (this
- * verifier does not process name constraints, and RFC 5280 §4.2 requires
- * rejecting unprocessed critical extensions).
+ * ({@link isCriticalExtensionHandled}); nameConstraints (2.5.29.30) is in the
+ * recognized set because its constraints are now PROCESSED (see
+ * {@link pathNameConstraintsError}) — BoringSSL's IsHandledCriticalExtension
+ * accepts it for the same reason.
  */
 export function pathCriticalExtensionsError(
     path: readonly ParsedCertificate[],
@@ -705,11 +868,9 @@ export function pathCriticalExtensionsError(
                 continue;
             }
             const note =
-                ext.oid === NAME_CONSTRAINTS_OID
-                    ? " (name constraints are not processed yet — RFC 5280 §4.2 requires rejecting an unprocessed critical extension)"
-                    : ext.oid === CERTIFICATE_POLICIES_OID
-                        ? " (critical certificatePolicies must parse with only CPS or userNotice qualifiers — BoringSSL IsHandledCriticalExtension)"
-                        : "";
+                ext.oid === CERTIFICATE_POLICIES_OID
+                    ? " (critical certificatePolicies must parse with only CPS or userNotice qualifiers — BoringSSL IsHandledCriticalExtension)"
+                    : "";
             return {
                 reason: "unsupported-critical-extension",
                 message:

@@ -230,7 +230,9 @@ Exactly what is checked, and when:
    Usage is NOT processed for end-entity certificates … however it is
    considered 'handled' here in order to allow being marked as critical"),
    extendedKeyUsage (2.5.29.37, processed — rule 7), subjectAltName
-   (2.5.29.17, processed — the hostname check), policyMappings (2.5.29.33),
+   (2.5.29.17, processed — the hostname check), nameConstraints (2.5.29.30,
+   processed — rule 9; BoringSSL's branch is unconditional `return true`
+   BECAUSE it processes the constraints), policyMappings (2.5.29.33),
    policyConstraints (2.5.29.36) and inhibitAnyPolicy (2.5.29.54) (accepted
    like BoringSSL's unconditional `return true`; policy ENFORCEMENT is a
    documented limitation below), certificatePolicies (2.5.29.32) when the
@@ -255,33 +257,104 @@ Exactly what is checked, and when:
    rejected, and a present-but-malformed EKU value rejected
    (`kFailedParsingEku`).
 
+9. **nameConstraints (RFC 5280 §4.2.1.10)** — on the built path, processed
+   EXACTLY as BoringSSL pki/name_constraints.cc processes it for TLS server
+   authentication at the pinned revision. The extension VALUE is parsed for
+   EVERY certificate carrying it, critical or not (`kFailedParsingName
+   Constraints` rejects the certificate): the extnValue is one SEQUENCE {
+   permittedSubtrees [0] OPTIONAL, excludedSubtrees [1] OPTIONAL }, at least
+   one side present ("Conforming CAs MUST NOT issue certificates where name
+   constraints is an empty sequence"), each side SEQUENCE SIZE (1..MAX) OF
+   GeneralSubtree { base } with NO minimum/maximum (name_constraints.cc
+   179-181 rejects any element after the base — including an explicitly
+   encoded DEFAULT minimum), an iPAddress base of exactly 8 or 32 octets with
+   a contiguous-ones CIDR netmask, ASCII dNSName/rfc822Name bases, and no
+   unknown GeneralName tag. CONSTRAINTS apply to every certificate BELOW the
+   carrier — the trust anchor's included (Chrome arms caller-supplied
+   constrained anchors with `.WithEnforceAnchorConstraints()`) and never the
+   carrier itself ("Don't do any other checks for root certificates";
+   name_constraints_list_ is consumed by the NEXT certificates). A
+   SELF-ISSUED non-target certificate is skipped ("If certificate i is
+   self-issued and it is not the final certificate in the path, skip this
+   step for certificate i"). The per-name rules: dNSName suffix matching,
+   case-insensitive, label-boundary enforced ("foobar.com is not a match for
+   bar.com"), a leading-dot constraint permits SUBDOMAINS ONLY ("foo.bar.com
+   matches constraint .bar.com, but bar.com doesn't"), one trailing dot
+   stripped from BOTH sides, the EMPTY constraint matches everything,
+   wildcards are literal strings with BoringSSL's two special cases
+   (exclusions: "*.bar.com" matches constraint "foo.bar.com" — any expansion;
+   permissions: it matches only a constraint matching EVERY expansion);
+   iPAddress by netmask with no cross-family matching (an IPv6 SAN under
+   IPv4-only permitted subtrees is not permitted); directoryName by
+   RFC 5280 §7.1 subtree match (prefix-of-RDNs-in-order, per-attribute
+   normalization — verify_name_match.cc) applied to SAN directoryNames AND
+   the subject DN (unless the subject is empty with a SAN — RFC 5280 §4.1.2.6);
+   rfc822Name mailbox/domain forms plus the subject's emailAddress attributes
+   when NO SAN exists (RFC 5280 §4.2.1.10 legacy rule). commonName is NEVER
+   consulted: "this method does not check hostname or IP address in
+   commonName, which is deprecated (crbug.com/308330)"
+   (name_constraints.h:59-60) — and there is NO empty-SAN rejection rule at
+   the pinned revision (every check iterates the names actually present).
+   Constraints on forms BoringSSL does not process (URI, otherName,
+   x400Address, ediPartyName, registeredID) are ignored when the extension is
+   NON-critical (`constrained_name_types_ & kSupportedNameTypes` mask) and —
+   when critical — reject any certificate whose SAN carries that form
+   (name_constraints.cc:450-454, RFC 5280's MUST-process-or-reject). A DoS
+   ceiling caps name × constraint combinations at 2^20
+   (`kMaxChecks = 1048576`). Violations fail with
+   `name-constraint-violation`, naming the constrained certificate (wire
+   index + issuer DN), the constraint holder, the offending name and whether
+   it matched an excludedSubtrees entry or no permittedSubtrees entry.
+
+10. **Malformed NON-critical extension values are rejected (Part B parity)** —
+    BoringSSL's ParsedCertificate::Create parses the VALUE of basic
+    Constraints, keyUsage, extendedKeyUsage, subjectAltName, nameConstraints,
+    authorityInfoAccess, certificatePolicies, policyConstraints,
+    policyMappings, inhibitAnyPolicy, subjectKeyIdentifier and
+    authorityKeyIdentifier at certificate-parse time — critical or NOT — and
+    rejects the whole certificate on a malformed value (`kFailedParsing…`).
+    This verifier does the same with a typed `TlsMalformedExtensionError`
+    naming the extension OID. Faults per extension follow BoringSSL exactly
+    (e.g. an empty AIA list, an empty certificatePolicies sequence, duplicate
+    policy OIDs, qualifiers under anyPolicy restricted to CPS/userNotice —
+    unknown qualifier OIDs under OTHER policies are TOLERATED at parse time —
+    an empty policyConstraints sequence, an inhibitAnyPolicy that is not one
+    uint8 INTEGER, an authorityKeyIdentifier with only one of [1]/[2]);
+    explicitly-encoded cA=FALSE in basicConstraints is tolerated (BoringSSL's
+    own TODO — real certificates use the broken encoding), and an EMPTY
+    AuthorityKeyIdentifier SEQUENCE is legal. cRLDistributionPoints is
+    deliberately NOT value-parsed: `ParseCrlDistributionPoints` has no caller
+    in the parse path at the pinned revision, so a malformed value does not
+    reject the certificate in Chrome — and does not here.
+
 Every certificate-phase failure is a `TlsCertificateError` (a
 `TlsHandshakeError` with phase `"certificate"`) carrying a discriminated
 `reason`: `no-anchors` (verifyChain called with an empty anchor list — never a
 vacuous success), `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`,
 `not-a-ca`, `missing-key-cert-sign`, `path-too-long`,
-`unsupported-critical-extension`, `missing-server-auth-eku`. The message names
-the offending certificate (wire index + issuer DN — and, for the extension and
-EKU failures, the offending OID) so an operator can identify it without
-re-running the handshake.
+`unsupported-critical-extension`, `missing-server-auth-eku`,
+`name-constraint-violation`. The message names the offending certificate (wire
+index + issuer DN — and, for the extension, EKU and name-constraint failures,
+the offending OID / offending name) so an operator can identify it without
+re-running the handshake. A malformed extension VALUE at PARSE time throws a
+`TlsMalformedExtensionError` (a `TlsHandshakeError` subclass with phase
+"certificate" carrying the `extensionOid`).
 
-Explicit limitations — current scope, tracked as a separate follow-up subset
+Explicit limitations — current scope, tracked as separate follow-up subsets
 (not permanent design decisions): no revocation checking of any kind (no
-CRL, no OCSP — neither stapled nor fetched); NO NAME CONSTRAINTS (RFC 5280
-§4.2.1.10) — a certificate carrying a CRITICAL nameConstraints extension is
-REJECTED (`unsupported-critical-extension`) until the name-constraints subset
-lands, because this verifier cannot process it and RFC 5280 §4.2 requires
-rejecting unprocessed critical extensions (the same certificate WITHOUT the
-critical flag is accepted; openssl, which processes name constraints, accepts
-both); no AIA fetching; no policy constraints / policy mappings /
-certificate-policies ENFORCEMENT (the critical-acceptance of those OIDs above
-only mirrors BoringSSL's parseability bar — the constraint VALUES are not
-applied, and non-critical policy extensions are not parsed at all: a
-malformed VALUE of an extension this verifier does not process is ignored
-where Chrome rejects the certificate at parse time); no IP-address SAN
-matching. Additionally, DN comparison is byte-exact: a path whose
-issuer/subject encodings differ for the same DN (rare; real CAs copy the DER
-bytes) fails with `no-issuer` rather than being leniently matched, and the
+CRL, no OCSP — neither stapled nor fetched); no AIA fetching; no policy
+constraints / policy mappings / certificate-policies ENFORCEMENT (the
+critical-acceptance of those OIDs mirrors BoringSSL's parseability bar and the
+values are parsed per rule 10 — but the policy GRAPH is not evaluated, exactly
+like BoringSSL's own policy processing which this verifier does not implement;
+under Chrome's SERVER_AUTH verification the initial policy set is {anyPolicy},
+so these cannot make Chrome reject a path this verifier would accept); no
+IP-address SAN matching for the HOSTNAME check (name-constraint iPAddress
+checking IS implemented — rule 9). Additionally, DN comparison for path
+BUILDING is byte-exact: a path whose issuer/subject encodings differ for the
+same DN (rare; real CAs copy the DER bytes) fails with `no-issuer` rather than
+being leniently matched (the name-constraint DN matcher, by contrast, is
+BoringSSL's normalized per-attribute comparison — rule 9), and the
 inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced
 (the TBSCertificate identifier is authoritative).
 

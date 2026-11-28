@@ -43,6 +43,14 @@ export const KEY_USAGE_OID = "2.5.29.15";
 export const SUBJECT_ALT_NAME_OID = "2.5.29.17";
 /** id-ce-nameConstraints (RFC 5280 §4.2.1.10). */
 export const NAME_CONSTRAINTS_OID = "2.5.29.30";
+/** id-ce-cRLDistributionPoints (RFC 5280 §4.2.1.13) — NOT parsed at parse time (see README). */
+export const CRL_DISTRIBUTION_POINTS_OID = "2.5.29.31";
+/** id-ce-subjectKeyIdentifier (RFC 5280 §4.2.1.2). */
+export const SUBJECT_KEY_IDENTIFIER_OID = "2.5.29.14";
+/** id-ce-authorityKeyIdentifier (RFC 5280 §4.2.1.1). */
+export const AUTHORITY_KEY_IDENTIFIER_OID = "2.5.29.35";
+/** id-pe-authorityInfoAccess (RFC 5280 §4.2.2.1). */
+export const AUTHORITY_INFO_ACCESS_OID = "1.3.6.1.5.5.7.1.1";
 /** id-ce-certificatePolicies (RFC 5280 §4.2.1.4). */
 export const CERTIFICATE_POLICIES_OID = "2.5.29.32";
 /** id-ce-inhibitAnyPolicy (RFC 5280 §4.2.1.5). */
@@ -105,12 +113,14 @@ export const USER_NOTICE_QUALIFIER_OID = "1.3.6.1.5.5.7.2.2";
  *     verification the initial policy set is {anyPolicy}, so these constraints
  *     cannot make Chrome reject a path this verifier would accept — accepting
  *     them critical matches Chrome exactly for the purposes of this verifier.
- *   - nameConstraints 2.5.29.30 is deliberately NOT listed: BoringSSL marks it
- *     handled BECAUSE IT PROCESSES name constraints (`NameConstraints::Create`
- *     + `IsPermittedCert`). This verifier does not process them yet (separate
- *     follow-up subset), and RFC 5280 §4.2 requires rejecting an unprocessed
- *     critical extension — so a CRITICAL nameConstraints is rejected until the
- *     name-constraints subset lands (README documents this stance).
+ *   - nameConstraints 2.5.29.30: PROCESSED (the name-constraints subset) —
+ *     BoringSSL marks it handled BECAUSE IT PROCESSES name constraints
+ *     (`NameConstraints::Create` + `IsPermittedCert`; its
+ *     IsHandledCriticalExtension branch is `if (extension.oid ==
+ *     der::Input(kNameConstraintsOid)) { return true; }`); the constraints
+ *     are enforced by certificate-path.ts, and the extension VALUE is
+ *     strictly parsed at certificate-parse time (critical or not) by
+ *     name-constraints.ts.
  */
 export const RECOGNIZED_CRITICAL_EXTENSION_OIDS: readonly string[] = Object.freeze([
     BASIC_CONSTRAINTS_OID,
@@ -120,6 +130,7 @@ export const RECOGNIZED_CRITICAL_EXTENSION_OIDS: readonly string[] = Object.free
     POLICY_MAPPINGS_OID,
     POLICY_CONSTRAINTS_OID,
     INHIBIT_ANY_POLICY_OID,
+    NAME_CONSTRAINTS_OID,
 ]);
 
 /**

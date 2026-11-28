@@ -21,6 +21,7 @@ export {
     TlsError,
     TlsHandshakeError,
     TlsCertificateError,
+    TlsMalformedExtensionError,
     TlsDecryptError,
     TlsAlertError,
     ensureTlsError,
