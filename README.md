@@ -446,18 +446,51 @@ the next batch: `@browsercore/quic` stops importing `@browsercore/tls`
 directly and receives the engine via injection, exactly like crypto/transport
 (no-hard-wires invariant).
 
+## Session resumption offer (wire level)
+
+`buildClientHello` takes an optional `psk` argument (`PskIdentity`) that turns
+the ClientHello into a TLS 1.3 resumption offer (RFC 8446 §4.2.11). The caller
+supplies the identity: the ticket bytes verbatim, the ticket's resumption PSK
+(the binder input — it never crosses the wire), the hash of the TICKET's
+cipher suite (it sizes the binder), and the `obfuscatedTicketAge` u32. The
+`src/session/` helpers (package-internal) cover the rest of the caller's job:
+`mayOfferTicket` gates the offer on the ticket's suite being among the offered
+suites, `obfuscatedTicketAge` computes the u32 age
+(`(nowMs − receivedAt + ticketAgeAdd) mod 2^32`), and `buildPskIdentity`
+converts a stored ticket into the wire-ready identity.
+
+On the wire, a PSK-offering ClientHello carries:
+
+- `psk_key_exchange_modes` with the single `psk_dhe_ke` value;
+- `pre_shared_key` as the last extension — after the trailing GREASE and the
+  padding extension — with ONE identity (`ticket<16>` +
+  `obfuscated_ticket_age` u32) and ONE zero-placeholder binder sized by the
+  ticket hash. The padding probe counts the PSK bytes, and servers reject a
+  `pre_shared_key` that is not last with `illegal_parameter`.
+- the placeholder binder is then computed (`computePskBinder`,
+  RFC 8446 §4.2.11.2) as `HMAC(finished_key, Hash(transcript ‖ truncated
+  ClientHello))`, keyed through `HKDF-Extract(0, psk)` → `"res binder"` →
+  `"finished"`, and patched over the last `Hash.length` bytes of the message
+  (`truncateClientHelloForBinder` + `patchPskBinder`).
+
+Invalid inputs fail with the typed `TlsPskError`: a ticket outside the u16
+identity range, a binder longer than the ClientHello, or a ClientHello
+shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
+extension is emitted and the ClientHello is byte-identical to the
+non-resuming build.
+
 ## Not implemented
 
-- Session resumption from `connectTls` — today no connection ever offers a
-  PSK, so every ClientHello stays byte-identical to a non-resuming one. The
-  wire-level library pieces exist and are unit-tested: `buildClientHello`
-  accepts an optional `PskIdentity` and encodes `pre_shared_key` as the last
-  extension with a zero-placeholder binder; `src/session/` provides the binder
-  computation (`computePskBinder`, RFC 8446 §4.2.11.2), the truncation rule,
-  the placeholder patch, and the offer-decision helpers. What is not wired
-  yet: the ticket store consult (no `TlsOptions.sessionStore`), the
-  PSK-aware key schedule, and the resumed-state-machine — so tickets received
-  today cannot be reused by the client itself.
+- Session resumption from `connectTls` — no connection offers a PSK. The
+  connection does receive and store tickets: NewSessionTicket post-handshake
+  messages are parsed, the resumption PSK is derived and kept in a
+  per-connection `SessionCache`, and `getResumptionTicket(serverName)` hands
+  the stored ticket to the caller. What the client does not do is offer one:
+  the handshake driver never consults the store, so every ClientHello it
+  emits is a fresh full handshake — no `pre_shared_key`, no PSK-aware key
+  schedule, no resumed state machine. Tickets received today reach the wire
+  only when a caller feeds one back into `buildClientHello`'s `psk` argument
+  (tracked in #91).
 - Mutual TLS (client certificate)
 - 0-RTT early data (never offered; `max_early_data_size` from a ticket is stored informationally only)
 - Certificate compression
