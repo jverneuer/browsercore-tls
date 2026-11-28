@@ -1,36 +1,60 @@
 /**
  * Pure RFC 5280 §6.1 certification-path building and path checks (no I/O).
  *
- * `buildCertificatePath` starts at the leaf and repeatedly finds the issuer of
- * the current certificate among (a) the trust anchors — preferred, reaching one
- * ends the path — and (b) the remaining server-sent certificates. Every
- * candidate must match the current certificate's issuer DN byte-for-byte AND
- * its public key must verify the current certificate's signature; each such
+ * `buildCertificatePath` runs a depth-first search with backtracking from the
+ * leaf. At every step the candidates for the current certificate's issuer are
+ * tried in order: first the certificate ITSELF as a pinned anchor (identity
+ * match, see below), then the trust anchors as issuers, then the remaining
+ * server-sent certificates in wire order. A candidate matches when its
+ * subject DN equals the current certificate's issuer DN byte-for-byte AND its
+ * public key verifies the current certificate's signature; each such
  * verification performed during building IS the chain verification (RFC 5280
- * §6.1.3 (a)), so callers must not verify the same pair again.
+ * §6.1.3 (a)), so no pair is ever verified twice.
  *
- * Two invariants make termination unconditional:
- *   - a certificate is never used twice (a cycle cannot re-consume its own
- *     entries), and
- *   - at most {@link MAX_PATH_INTERMEDIATES} intermediates are accepted.
+ * PINNED ANCHORS — matched by identity, never verified: a certificate that is
+ * itself an anchor (self-signed, subject DN bytes AND subjectPublicKeyInfo
+ * bytes equal to the anchor's) ends the path immediately WITHOUT any
+ * signature verification, because there is no issuer edge left to verify —
+ * trust rests on the anchor identity, not on the certificate's own signature
+ * (old pinned leaves/roots are commonly self-signed with SHA-1 or another
+ * rejected algorithm). A NON-self-signed certificate whose ISSUER is an
+ * anchor is a real edge and stays signature-verified. A self-signed
+ * certificate that merely SHARES the anchor's subject DN but not its SPKI is
+ * a name collision: it is not the anchor and has no (real) issuer, so it
+ * fails with no-issuer.
  *
- * The checks (`checkPathValidityWindow`, `checkPathCaConstraints`,
- * `checkPathLengthConstraints`) run on the BUILT path, one decision per
- * function, mirroring RFC 5280 §6.1.3/§6.1.4 step by step. The
- * signature-algorithm policy is deliberately NOT re-checked here — it lives in
- * `validateCertificateChain`'s sweep, which runs in every mode.
+ * BACKTRACKING: reaching an anchor completes a candidate path; the path
+ * checks below then decide whether it is valid. The FIRST FULLY VALID path
+ * (anchored and passing every check) is the result; a candidate whose
+ * completed path fails a check is abandoned and the NEXT candidate is tried,
+ * so the outcome never depends on the order the server happened to choose
+ * (e.g. a cross-signed intermediate sent in a constrained and an unconstrained
+ * variant). Termination is unconditional: a certificate is never used twice
+ * on one path, and at most {@link MAX_PATH_INTERMEDIATES} intermediates are
+ * accepted, so the search visits at most (candidates × path length) states.
+ *
+ * FAILURE REPORTING: only when every candidate is exhausted is the path
+ * reported unanchored, with the failure observed at the DEEPEST search depth —
+ * the attempt that got closest to acceptance, where a completed-but-invalid
+ * path (anchor edge already added) outranks a dead end at the same prefix —
+ * ties resolved by the FIRST attempt recorded at that depth. The message
+ * always names the offending certificate.
+ *
+ * The signature-algorithm policy is deliberately NOT re-checked here — it
+ * lives in `validateCertificateChain`'s sweep, which runs in every mode.
  *
  * DN comparison detail: candidate filtering compares the DER byte spans of the
  * candidate's subject and the current certificate's issuer. The signature check
  * is what actually binds issuer to subject — DN equality only selects the
  * candidate set (BoringSSL matches names byte-exactly for the same reason). A
  * false-negative filter (differing encodings of the same DN) yields no-issuer,
- * never a false-accept: nothing is trusted without a verifying signature.
+ * never a false-accept: nothing is trusted without a verifying signature (or
+ * an identity match with a pinned anchor).
  */
 
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
-import { TlsCertificateError } from "../errors.js";
-import { assertNever, constantTimeEqual } from "../utils.js";
+import { TlsCertificateError, type CertificateFailureReason } from "../errors.js";
+import { constantTimeEqual } from "../utils.js";
 
 // ONE definition rule (code-standards §22): `Certificate` is the canonical
 // contract shape; everything here is the tls-internal superset needed for path
@@ -58,8 +82,9 @@ export interface ParsedCertificate extends Certificate {
     /** True when a present keyUsage extension asserts the keyCertSign bit. */
     readonly keyUsageKeyCertSign: boolean;
     /**
-     * BasicConstraints pathLenConstraint (RFC 5280 §4.2.1.9); null when absent
-     * or unparseable — the parser is lenient about malformed extension values.
+     * BasicConstraints pathLenConstraint (RFC 5280 §4.2.1.9); null when
+     * absent. A sign-violating or non-minimal INTEGER is a malformed
+     * certificate and throws at parse time (see parsePathLenConstraint).
      */
     readonly pathLenConstraint: number | null;
 }
@@ -79,26 +104,36 @@ export interface CertificateChain {
 /**
  * A trust anchor: a parsed certificate trusted a priori (RFC 5280 §6.1.1).
  * Consumers parse the anchor DER (typically a self-signed root) with
- * `parseCertificateDetails`; its SPKI verifies the top of the path and its
- * subject DN selects it as a candidate issuer.
+ * `parseCertificateDetails`; its SPKI + subject DN identify it (identity
+ * match for a pinned certificate) and its key verifies the top of the path.
  */
 export type TrustAnchor = ParsedCertificate;
 
 /**
  * Maximum intermediates between the leaf and the anchor. Chrome caps path
  * length the same way; without a limit a degenerate chain (or a hostile
- * server) could make the builder walk hundreds of useless entries.
+ * server) could make the search walk hundreds of useless entries.
  */
 export const MAX_PATH_INTERMEDIATES = 8;
 
-/** Why building stopped short of an anchor (kept distinct from the check-phase reasons). */
-export type CertificatePathFailureReason = "no-issuer" | "bad-signature" | "too-long";
+/**
+ * Why building stopped short of a fully valid path: the two search-level
+ * failures plus every path-check failure (the builder validates each
+ * completed candidate path, so an expired/not-CA/path-too-long intermediate
+ * surfaces through the same union). This is {@link CertificateFailureReason}
+ * minus "no-anchors", which verifyChain raises before building starts.
+ */
+export type CertificatePathFailureReason = Exclude<CertificateFailureReason, "no-anchors">;
 
 /**
  * The discriminated build result: `anchored` carries the ordered path from the
- * leaf to the top intermediate (the anchor is NOT part of the path — RFC 5280
- * §6.1 treats it as trusted a priori) plus the anchor that ended it;
- * `unanchored` names the certificate that could not be issued and why.
+ * leaf to the certificate that ended it plus the anchor (for an issuer edge
+ * the anchor is NOT part of the path — RFC 5280 §6.1 treats it as trusted a
+ * priori; for a pinned identity match the anchor IS the path's last
+ * certificate). `unanchored` names the failure of the deepest attempted path:
+ * `certificate`/`certificateIndex` identify the certificate whose issuer
+ * search failed (or that would exceed the limit / whose completed path failed
+ * a check), and `message` is the fully rendered diagnostic.
  */
 export type CertificatePath =
     | {
@@ -109,37 +144,49 @@ export type CertificatePath =
     | {
         readonly kind: "unanchored";
         readonly reason: CertificatePathFailureReason;
-        /** The certificate whose issuer was missing/unverifiable, or that would exceed the limit. */
+        /** Diagnostic for the reported (deepest) failure; names the offender. */
+        readonly message: string;
+        /** The certificate the failure is attributed to. */
         readonly certificate: ParsedCertificate;
         /** Wire index of `certificate` in the server-sent list (leaf is 0). */
         readonly certificateIndex: number;
-        /** For bad-signature: how many DN-matching candidate issuers were tried. */
+        /** DN-matching candidates tried at the failure level whose signature failed. */
         readonly candidateCount: number;
     };
 
 /**
- * Outcome of one issuer-search step. `dn-matched-unverified` remembers that a
- * candidate existed with the right subject DN but no verifying key — the
- * distinction between "no-issuer" and "bad-signature" in the failure reason.
+ * A structured path-check failure: the discriminated reason plus the fully
+ * rendered diagnostic (narrowed to the path-check reasons — the cores never
+ * produce "no-anchors", which verifyChain raises before building).
  */
-type AnchorIssuerSearch =
-    | { readonly outcome: "verified"; readonly issuer: TrustAnchor }
-    | { readonly outcome: "dn-matched-unverified"; readonly matchedCount: number }
-    | { readonly outcome: "no-match" };
+interface PathCheckFailure {
+    readonly reason: CertificatePathFailureReason;
+    readonly message: string;
+}
 
 /**
- * The intermediate-issuer search additionally returns the candidate list minus
- * the used issuer (a certificate is never used twice — one of the two
- * termination guarantees of the builder).
+ * A failure observed while searching, kept so the DEEPEST attempt can be
+ * reported when every candidate is exhausted. `depth` is the number of
+ * certificates on the candidate path, plus one when the anchor edge was
+ * already added — a completed-but-invalid path thereby outranks a dead end at
+ * the same prefix, because it got strictly closer to acceptance.
  */
-type IntermediateIssuerSearch =
-    | {
-        readonly outcome: "verified";
-        readonly issuer: ParsedCertificate;
-        readonly remaining: readonly ParsedCertificate[];
-    }
-    | { readonly outcome: "dn-matched-unverified"; readonly matchedCount: number }
-    | { readonly outcome: "no-match" };
+interface AttemptFailure {
+    readonly reason: CertificatePathFailureReason;
+    readonly message: string;
+    readonly depth: number;
+    readonly certificate: ParsedCertificate;
+    readonly certificateIndex: number;
+    readonly candidateCount: number;
+}
+
+/**
+ * The outcome of extending one path: a fully valid anchored completion, or the
+ * deepest failure observed anywhere in this search subtree.
+ */
+type ExtendResult =
+    | { readonly outcome: "anchored"; readonly anchored: Extract<CertificatePath, { readonly kind: "anchored" }> }
+    | { readonly outcome: "exhausted"; readonly deepest: AttemptFailure };
 
 /**
  * Verify `subject`'s signature with the candidate issuer's SPKI. Returns false
@@ -160,175 +207,249 @@ function signatureVerifies(
 }
 
 /**
- * Look for the current certificate's issuer among the trust anchors. ALL
- * anchors are tried, not just the first DN match: cross-signing means several
- * anchors can share a subject DN (or the same anchor DN appears under
- * different keys), and only the key that actually verifies the signature ends
- * the path.
+ * The pinned-anchor identity match: `cert` is itself a trust anchor when it is
+ * self-signed AND some anchor has byte-equal subject DN AND byte-equal SPKI.
+ * Only identity pins — a same-DN different-key anchor is a collision, not a
+ * match.
  */
-function findAnchorIssuer(
-    current: ParsedCertificate,
-    trustAnchors: readonly TrustAnchor[],
-    provider: CryptoProvider,
-): AnchorIssuerSearch {
-    let matched = 0;
-    for (const anchor of trustAnchors) {
-        if (!constantTimeEqual(anchor.subjectDn, current.issuerDn)) {
-            continue;
-        }
-        matched++;
-        if (signatureVerifies(current, anchor.subjectPublicKeyInfo, provider)) {
-            return { outcome: "verified", issuer: anchor };
-        }
+function findPinnedAnchor(cert: ParsedCertificate, trustAnchors: readonly TrustAnchor[]): TrustAnchor | undefined {
+    if (!cert.selfSigned) {
+        return undefined;
     }
-    return matched > 0 ? { outcome: "dn-matched-unverified", matchedCount: matched } : { outcome: "no-match" };
+    return trustAnchors.find(
+        (anchor) =>
+            constantTimeEqual(anchor.subjectDn, cert.subjectDn) &&
+            constantTimeEqual(anchor.subjectPublicKeyInfo, cert.subjectPublicKeyInfo),
+    );
 }
 
 /**
- * Look for the current certificate's issuer among the remaining server-sent
- * certificates. Returns the verifying issuer with the candidate list reduced
- * by it.
+ * Run the path checks on a completed candidate path (RFC 5280 §6.1.2–§6.1.4,
+ * in verifyChain's documented order) WITHOUT throwing; the first failure is
+ * returned so the search can record it and backtrack. `anchor` is the trust
+ * anchor that completed this path — exempt from all three checks (trusted a
+ * priori), including when a pinned anchor sits at the top of the path.
  */
-function findIntermediateIssuer(
-    current: ParsedCertificate,
-    candidates: readonly ParsedCertificate[],
-    provider: CryptoProvider,
-): IntermediateIssuerSearch {
-    let matched = 0;
-    // `seen` accumulates the candidates BEFORE the match so the reduced list
-    // can be rebuilt without indexed reads (noUncheckedIndexedAccess makes
-    // every indexed read a branch — iteration is branch-free).
-    const seen: ParsedCertificate[] = [];
-    for (const candidate of candidates) {
-        if (constantTimeEqual(candidate.subjectDn, current.issuerDn)) {
-            matched++;
-            if (signatureVerifies(current, candidate.subjectPublicKeyInfo, provider)) {
-                // Found the issuing intermediate; drop it from the pool.
-                const remaining = [...seen, ...candidates.slice(seen.length + 1)];
-                return { outcome: "verified", issuer: candidate, remaining };
-            }
-        }
-        seen.push(candidate);
-    }
-    return matched > 0 ? { outcome: "dn-matched-unverified", matchedCount: matched } : { outcome: "no-match" };
+function validateBuiltPath(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+    now: number,
+): PathCheckFailure | undefined {
+    return (
+        pathValidityWindowError(path, anchor, now) ??
+        pathCaConstraintsError(path, anchor) ??
+        pathLengthConstraintsError(path, anchor)
+    );
 }
 
 /**
  * Build the certification path from the leaf to a trust anchor.
  *
- * Anchors are tried FIRST at every step: reaching one ends the path, so a
- * server that sends the root (or a same-DN decoy certificate) can never extend
- * the path past its anchor. Unanchored results never throw — the caller
- * decides how to surface them.
+ * Depth-first search with backtracking: candidates are tried anchors-first,
+ * then server certificates in wire order; the first FULLY VALID path (reaching
+ * an anchor and passing every check) wins; exhausted candidates yield an
+ * unanchored result carrying the deepest failure (see the module comment).
+ * Unanchored results never throw — the caller decides how to surface them.
  */
 export function buildCertificatePath(
     chain: CertificateChain,
     trustAnchors: readonly TrustAnchor[],
     provider: CryptoProvider,
+    now: number,
 ): CertificatePath {
-    const path: ParsedCertificate[] = [chain.leaf];
-    let candidates = chain.intermediates;
-    let current = chain.leaf;
-    // Every iteration either returns or consumes one candidate, so the loop
-    // cannot run forever (the same sanctioned shape as tls.ts's read loop).
-    for (;;) {
-        // Reasons reflect the step that FAILED (the last one), so the flag
-        // resets every iteration instead of leaking across the loop.
-        let sawDnMatch = false;
-        let matchedCount = 0;
+    /**
+     * Extend `path` (whose LAST element is `current` — the invariant the
+     * failure records rely on) toward an anchor using `candidates`, never
+     * reusing a certificate on one path. Returns the first fully valid
+     * completion, or the deepest failure observed in this subtree.
+     */
+    const extend = (
+        current: ParsedCertificate,
+        path: readonly ParsedCertificate[],
+        candidates: readonly ParsedCertificate[],
+    ): ExtendResult => {
+        // Each extend() invocation tracks its OWN deepest failure; the parent
+        // merges the child's result, so a strictly deeper failure wins and —
+        // on equal depth — the attempt that came first in search order.
+        let deepestHere: AttemptFailure | undefined;
+        const note = (failure: AttemptFailure): AttemptFailure => {
+            deepestHere = deepestHere === undefined || failure.depth > deepestHere.depth ? failure : deepestHere;
+            return deepestHere;
+        };
 
-        const anchorSearch = findAnchorIssuer(current, trustAnchors, provider);
-        if (anchorSearch.outcome === "verified") {
-            return { kind: "anchored", path, anchor: anchorSearch.issuer };
-        }
-        if (anchorSearch.outcome === "dn-matched-unverified") {
-            sawDnMatch = true;
-            matchedCount = anchorSearch.matchedCount;
-        }
-
-        const intermediateSearch = findIntermediateIssuer(current, candidates, provider);
-        if (intermediateSearch.outcome === "verified") {
-            // The verified issuer would become intermediate number path.length
-            // — exceeding the cap is a too-long failure naming the certificate
-            // that would have been added.
-            if (path.length > MAX_PATH_INTERMEDIATES) {
-                return {
-                    kind: "unanchored",
-                    reason: "too-long",
-                    certificate: intermediateSearch.issuer,
-                    certificateIndex: path.length,
-                    candidateCount: 0,
-                };
+        // 0. Pinned identity: current IS an anchor — no edge to verify, its
+        //    own signature algorithm is irrelevant. The completed path must
+        //    still pass the checks; on failure this route is abandoned like
+        //    any other (backtracking) and the search continues.
+        const pinned = findPinnedAnchor(current, trustAnchors);
+        if (pinned !== undefined) {
+            const invalid = validateBuiltPath(path, pinned, now);
+            if (invalid === undefined) {
+                return { outcome: "anchored", anchored: { kind: "anchored", path, anchor: pinned } };
             }
-            path.push(intermediateSearch.issuer);
-            candidates = intermediateSearch.remaining;
-            current = intermediateSearch.issuer;
-            continue;
+            note({
+                reason: invalid.reason,
+                message: invalid.message,
+                depth: path.length + 1,
+                certificate: current,
+                certificateIndex: path.length - 1,
+                candidateCount: 0,
+            });
         }
-        if (intermediateSearch.outcome === "dn-matched-unverified") {
-            sawDnMatch = true;
-            matchedCount += intermediateSearch.matchedCount;
+
+        // 1. The trust anchors as ISSUER of current: a real edge, signature
+        //    verified. Every DN-matching anchor is tried until one yields a
+        //    fully valid path.
+        let anchorDnMatches = 0;
+        let anchorSigFailed = 0;
+        for (const anchor of trustAnchors) {
+            if (!constantTimeEqual(anchor.subjectDn, current.issuerDn)) {
+                continue;
+            }
+            anchorDnMatches++;
+            if (!signatureVerifies(current, anchor.subjectPublicKeyInfo, provider)) {
+                anchorSigFailed++;
+                continue;
+            }
+            const invalid = validateBuiltPath(path, anchor, now);
+            if (invalid === undefined) {
+                return { outcome: "anchored", anchored: { kind: "anchored", path, anchor } };
+            }
+            note({
+                reason: invalid.reason,
+                message: invalid.message,
+                depth: path.length + 1,
+                certificate: current,
+                certificateIndex: path.length - 1,
+                candidateCount: 0,
+            });
         }
-        return {
-            kind: "unanchored",
-            reason: sawDnMatch ? "bad-signature" : "no-issuer",
+
+        // 2. Server-sent certificates as issuer, in wire order, each used at
+        //    most once on a path (a cycle cannot re-consume its own entries).
+        let intermediateDnMatches = 0;
+        let intermediateSigFailed = 0;
+        let candidateIndex = 0;
+        for (const candidate of candidates) {
+            if (constantTimeEqual(candidate.subjectDn, current.issuerDn)) {
+                if (!signatureVerifies(current, candidate.subjectPublicKeyInfo, provider)) {
+                    intermediateDnMatches++;
+                    intermediateSigFailed++;
+                } else if (path.length > MAX_PATH_INTERMEDIATES) {
+                    // The verified issuer would become intermediate number
+                    // path.length — exceeding the cap abandons this route
+                    // (recorded, then the next candidate is tried).
+                    note({
+                        reason: "path-too-long",
+                        message:
+                            `certificate path exceeds the maximum of ${MAX_PATH_INTERMEDIATES} intermediates: ` +
+                            `certificate at index ${path.length} (issuer DN "${candidate.issuer}") would add one more`,
+                        depth: path.length + 1,
+                        certificate: candidate,
+                        certificateIndex: path.length,
+                        candidateCount: 0,
+                    });
+                } else {
+                    const remaining = [...candidates.slice(0, candidateIndex), ...candidates.slice(candidateIndex + 1)];
+                    const child = extend(candidate, [...path, candidate], remaining);
+                    if (child.outcome === "anchored") {
+                        return child;
+                    }
+                    // The route through this candidate dead-ended — its
+                    // deepest failure is merged below; try the next candidate.
+                    note(child.deepest);
+                }
+            }
+            candidateIndex++;
+        }
+
+        // 3. Dead end at this level: record the step failure so it can be
+        //    reported if no deeper attempt exists. For a SELF-SIGNED current,
+        //    a DN match on a different key is a name collision, not a failed
+        //    verification of a real edge — the only legitimate issuer of a
+        //    self-signed certificate is itself, and it is not the anchor —
+        //    so that shape reports no-issuer, not bad-signature.
+        const dnMatched = anchorDnMatches + intermediateDnMatches > 0;
+        const reason: "no-issuer" | "bad-signature" =
+            dnMatched && !current.selfSigned ? "bad-signature" : "no-issuer";
+        const candidateCount = anchorSigFailed + intermediateSigFailed;
+        const message =
+            reason === "bad-signature"
+                ? `signature verification failed: certificate at index ${path.length - 1} (issuer DN "${current.issuer}") ` +
+                    `matched ${candidateCount} candidate issuer(s) by name but none of their public keys verified the signature`
+                : `no issuer found for certificate at index ${path.length - 1} (issuer DN "${current.issuer}"): ` +
+                    `no trust anchor and no remaining server-sent certificate has this subject and verified the signature`;
+        // The returned value is this subtree's deepest failure — the note
+        // above guarantees it is at least the step failure just recorded.
+        const deepest = note({
+            reason,
+            message,
+            depth: path.length,
             certificate: current,
             certificateIndex: path.length - 1,
-            candidateCount: matchedCount,
-        };
-    }
-}
+            candidateCount,
+        });
+        return { outcome: "exhausted", deepest };
+    };
 
-/**
- * Diagnostic message for an unanchored build result, naming the certificate
- * (wire index) and its issuer DN — the DN that could not be found or whose
- * candidate keys did not verify.
- */
-export function describeUnanchored(result: Extract<CertificatePath, { readonly kind: "unanchored" }>): string {
-    const at = `certificate at index ${result.certificateIndex}`;
-    switch (result.reason) {
-        case "no-issuer":
-            return (
-                `no issuer found for ${at} (issuer DN "${result.certificate.issuer}"): ` +
-                `no trust anchor and no remaining server-sent certificate has this subject and verified the signature`
-            );
-        case "bad-signature":
-            return (
-                `signature verification failed: ${at} (issuer DN "${result.certificate.issuer}") ` +
-                `matched ${result.candidateCount} candidate issuer(s) by name but none of their public keys verified the signature`
-            );
-        case "too-long":
-            return (
-                `certificate path exceeds the maximum of ${MAX_PATH_INTERMEDIATES} intermediates: ` +
-                `${at} (issuer DN "${result.certificate.issuer}") would add one more`
-            );
-        default:
-            return assertNever(result.reason);
+    const result = extend(chain.leaf, [chain.leaf], chain.intermediates);
+    if (result.outcome === "anchored") {
+        return result.anchored;
     }
+    // Every candidate exhausted: report the deepest failure of the search
+    // (see the module comment).
+    const failure = result.deepest;
+    return {
+        kind: "unanchored",
+        reason: failure.reason,
+        message: failure.message,
+        certificate: failure.certificate,
+        certificateIndex: failure.certificateIndex,
+        candidateCount: failure.candidateCount,
+    };
 }
 
 /**
  * Validity window for every certificate the path VERIFIES: the leaf and each
- * intermediate (RFC 5280 §6.1.2 (a)/(b) + §6.1.3). The trust anchor is
- * deliberately NOT part of the built path: an anchor is trusted a priori and
- * is not part of the certified path per RFC 5280 §6.1, so its own expiry is
- * never checked (old pinned roots outlive their notAfter all the time).
+ * intermediate (RFC 5280 §6.1.2 (a)/(b) + §6.1.3). Trust anchors are
+ * deliberately exempt: an anchor is trusted a priori and is not part of the
+ * certified path per RFC 5280 §6.1, so its own expiry is never checked (old
+ * pinned roots outlive their notAfter all the time). The exemption is applied
+ * by object identity: when a pinned anchor sits at the top of the built path,
+ * that certificate IS the anchor and skips the window check.
  */
-export function checkPathValidityWindow(path: readonly ParsedCertificate[], now: number): void {
+export function pathValidityWindowError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+    now: number,
+): PathCheckFailure | undefined {
     for (const [index, cert] of path.entries()) {
+        if (cert === anchor) {
+            // The anchor is trusted a priori — not part of the certified path.
+            continue;
+        }
         const window = `(valid ${new Date(cert.notBefore * 1000).toISOString()}..${new Date(cert.notAfter * 1000).toISOString()}, now ${new Date(now * 1000).toISOString()})`;
         if (now < cert.notBefore) {
-            throw new TlsCertificateError(
-                "not-yet-valid",
-                `certificate at index ${index} (issuer DN "${cert.issuer}") is not yet valid ${window}`,
-            );
+            return {
+                reason: "not-yet-valid",
+                message: `certificate at index ${index} (issuer DN "${cert.issuer}") is not yet valid ${window}`,
+            };
         }
         if (now > cert.notAfter) {
-            throw new TlsCertificateError(
-                "expired",
-                `certificate at index ${index} (issuer DN "${cert.issuer}") expired ${window}`,
-            );
+            return {
+                reason: "expired",
+                message: `certificate at index ${index} (issuer DN "${cert.issuer}") expired ${window}`,
+            };
         }
+    }
+    return undefined;
+}
+
+/** Throwing wrapper around {@link pathValidityWindowError} (see it for the WHY). */
+export function checkPathValidityWindow(path: readonly ParsedCertificate[], anchor: TrustAnchor, now: number): void {
+    const failure = pathValidityWindowError(path, anchor, now);
+    if (failure !== undefined) {
+        throw new TlsCertificateError(failure.reason, failure.message);
     }
 }
 
@@ -338,28 +459,41 @@ export function checkPathValidityWindow(path: readonly ParsedCertificate[], now:
  * basicConstraints cA=TRUE, and when it carries a keyUsage extension, that
  * extension must assert keyCertSign. Absence of the keyUsage EXTENSION is
  * tolerated (RFC 5280 makes it optional); absence of the cA flag is not. The
- * anchor is exempt from both: it is trusted a priori and not part of the path
- * (a legacy root without basicConstraints or without keyCertSign must still
- * verify paths under it).
+ * anchor is exempt from both: it is trusted a priori (a legacy root without
+ * basicConstraints or without keyCertSign must still verify paths under it) —
+ * including a pinned anchor at the top of the path (object identity).
  */
-export function checkPathCaConstraints(path: readonly ParsedCertificate[]): void {
+export function pathCaConstraintsError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+): PathCheckFailure | undefined {
     for (const [index, cert] of path.entries()) {
-        if (index === 0) {
-            // The leaf is the end-entity — it need not be a CA.
+        if (index === 0 || cert === anchor) {
+            // The leaf is the end-entity and the anchor is a priori trusted —
+            // neither need be a CA.
             continue;
         }
         if (!cert.isCa) {
-            throw new TlsCertificateError(
-                "not-a-ca",
-                `intermediate certificate at index ${index} (issuer DN "${cert.issuer}") is missing basicConstraints cA`,
-            );
+            return {
+                reason: "not-a-ca",
+                message: `intermediate certificate at index ${index} (issuer DN "${cert.issuer}") is missing basicConstraints cA`,
+            };
         }
         if (cert.keyUsagePresent && !cert.keyUsageKeyCertSign) {
-            throw new TlsCertificateError(
-                "missing-key-cert-sign",
-                `intermediate certificate at index ${index} (issuer DN "${cert.issuer}") carries a keyUsage extension without the keyCertSign bit`,
-            );
+            return {
+                reason: "missing-key-cert-sign",
+                message: `intermediate certificate at index ${index} (issuer DN "${cert.issuer}") carries a keyUsage extension without the keyCertSign bit`,
+            };
         }
+    }
+    return undefined;
+}
+
+/** Throwing wrapper around {@link pathCaConstraintsError} (see it for the WHY). */
+export function checkPathCaConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
+    const failure = pathCaConstraintsError(path, anchor);
+    if (failure !== undefined) {
+        throw new TlsCertificateError(failure.reason, failure.message);
     }
 }
 
@@ -372,20 +506,26 @@ export function checkPathCaConstraints(path: readonly ParsedCertificate[]): void
  * constraint; the anchor's own status is a priori trusted, but its constraint
  * is a delegation LIMIT on the certificates below it). RFC 5280 counts
  * non-self-issued certificates only; our `selfSigned` flag (subject DN bytes
- * equal issuer DN bytes) is exactly the subject==issuer test.
+ * equal issuer DN bytes) is exactly the subject==issuer test. A pinned anchor
+ * at the top of the path (object identity) is exempt: it is the anchor, not a
+ * path intermediate.
  */
-export function checkPathLengthConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
+export function pathLengthConstraintsError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+): PathCheckFailure | undefined {
     // Non-self-issued intermediates BELOW the issuer currently being checked.
     let nonSelfIssuedBelow = 0;
     let index = 0;
     for (const issuer of path) {
-        if (index >= 1) {
+        if (index >= 1 && issuer !== anchor) {
             if (issuer.pathLenConstraint !== null && nonSelfIssuedBelow > issuer.pathLenConstraint) {
-                throw new TlsCertificateError(
-                    "path-too-long",
-                    `pathLenConstraint violated at certificate index ${index} (issuer DN "${issuer.issuer}"): ` +
+                return {
+                    reason: "path-too-long",
+                    message:
+                        `pathLenConstraint violated at certificate index ${index} (issuer DN "${issuer.issuer}"): ` +
                         `${nonSelfIssuedBelow} non-self-issued intermediate(s) below it exceed the limit of ${issuer.pathLenConstraint}`,
-                );
+                };
             }
             // This certificate sits BELOW the next issuer up the path — count it.
             if (!issuer.selfSigned) {
@@ -395,10 +535,20 @@ export function checkPathLengthConstraints(path: readonly ParsedCertificate[], a
         index++;
     }
     if (anchor.pathLenConstraint !== null && nonSelfIssuedBelow > anchor.pathLenConstraint) {
-        throw new TlsCertificateError(
-            "path-too-long",
-            `pathLenConstraint violated at the trust anchor (issuer DN "${anchor.issuer}"): ` +
+        return {
+            reason: "path-too-long",
+            message:
+                `pathLenConstraint violated at the trust anchor (issuer DN "${anchor.issuer}"): ` +
                 `${nonSelfIssuedBelow} non-self-issued intermediate(s) below it exceed the limit of ${anchor.pathLenConstraint}`,
-        );
+        };
+    }
+    return undefined;
+}
+
+/** Throwing wrapper around {@link pathLengthConstraintsError} (see it for the WHY). */
+export function checkPathLengthConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
+    const failure = pathLengthConstraintsError(path, anchor);
+    if (failure !== undefined) {
+        throw new TlsCertificateError(failure.reason, failure.message);
     }
 }

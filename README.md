@@ -133,32 +133,59 @@ the parser's own error unchanged.
 servers almost always omit the root and whether the last entry is a root, an
 intermediate, or an unrelated certificate is decided by path building, never by
 wire position. When trust anchors are supplied (`TlsOptions.trustAnchors`, raw
-DER), `verifyChain` builds the certification path per RFC 5280 §6.1: starting
-at the leaf, the issuer of the current certificate is looked up among the
-trust anchors (preferred — reaching one ends the path) and the remaining
-server-sent certificates. A candidate matches when its subject DN equals the
-current certificate's issuer DN **byte-for-byte** (the same comparison the
-parser uses for `selfSigned`; the DN is only the candidate filter — the
-signature check with the candidate's public key is what actually binds issuer
-to subject) and its key verifies the current certificate's signature over its
-TBSCertificate using the certificate's own `signatureAlgorithm` scheme. Every
+DER), `verifyChain` builds the certification path per RFC 5280 §6.1 with a
+DEPTH-FIRST SEARCH WITH BACKTRACKING: at each step the candidates for the
+current certificate's issuer are tried anchors-first, then the remaining
+server-sent certificates in wire order. A candidate matches when its subject
+DN equals the current certificate's issuer DN **byte-for-byte** (the same
+comparison the parser uses for `selfSigned`; the DN is only the candidate
+filter — the signature check with the candidate's public key is what actually
+binds issuer to subject) and its key verifies the current certificate's
+signature over its TBSCertificate using the certificate's own
+`signatureAlgorithm` scheme. Every completed candidate path is then checked
+(validity window, basicConstraints/keyCertSign, pathLenConstraint); the
+result is the FIRST FULLY VALID path, and a candidate whose completed path
+fails a check is abandoned for the next candidate — so the outcome never
+depends on the order the server happened to choose (e.g. a cross-signed
+intermediate sent in a pathlen-constrained and an unconstrained variant).
+Only when every candidate is exhausted is the path reported unanchored, with
+the failure observed at the DEEPEST search depth (the attempt that got
+closest to acceptance; a completed-but-invalid path outranks a dead end at
+the same prefix; ties resolve to the first attempt in search order). Every
 signature verification performed while building IS the chain verification —
-no pair is verified twice. A certificate is never used twice (cycles
-terminate) and at most 8 intermediates are accepted
+no pair is verified twice (the number of verifications is bounded by
+candidates × path length). A certificate is never used twice on one path
+(cycles terminate) and at most 8 intermediates are accepted
 (`MAX_PATH_INTERMEDIATES`).
+
+PINNED ANCHORS — matched by identity, never verified: a certificate that is
+itself an anchor (self-signed, subject DN bytes AND subjectPublicKeyInfo
+bytes equal to the anchor's) ends the path immediately WITHOUT any signature
+verification, because there is no issuer edge left to verify — trust rests on
+the anchor identity, not on the certificate's own attributes. A pinned leaf
+therefore verifies regardless of its own signature algorithm (a SHA-1 or
+unknown-OID self-signature is accepted), and the same a priori trust exempts
+it from the path checks below. A NON-self-signed certificate whose issuer is
+an anchor is a real edge and stays signature-verified. A self-signed
+certificate that merely SHARES the anchor's subject DN but not its SPKI is a
+name collision: it is not the anchor and has no (real) issuer, so it fails
+with `no-issuer`.
 
 Exactly what is checked, and when:
 
 1. **Hostname** — always, first: SAN DNS names, then the legacy CommonName
-   (RFC 6125). A mismatch fails before anything else, in every mode.
+   (RFC 6125). A mismatch fails before anything else, in every mode (before
+   even the no-anchors guard in `verifyChain`).
 2. **Signature-algorithm policy** — always: a `rejected` algorithm on a
    non-self-signed chain certificate fails the handshake (see the previous
    section). Self-signed certificates are exempt.
 3. **Chain building + signatures** — only when trust anchors are supplied:
-   the path must reach an anchor, with every link cryptographically verified.
+   the path must reach an anchor — by issuer-edge verification or by pinned
+   identity — and be fully valid.
 4. **Validity window** — on the built path (leaf + intermediates) at the
    injected `now`; trust anchors are exempt (RFC 5280 §6.1: an anchor is
-   trusted a priori and is not part of the path).
+   trusted a priori and is not part of the path), so a chain under an
+   EXPIRED anchor still verifies while an expired intermediate fails.
 5. **Issuer authorization** — on the built path: every intermediate must
    carry basicConstraints cA=TRUE (RFC 5280 §6.1.3 (k)) and, when it carries
    a keyUsage extension, the keyCertSign bit (§4.2.1.3). Absence of keyUsage
@@ -176,13 +203,19 @@ vacuous success), `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`,
 offending certificate (wire index + issuer DN) so an operator can identify it
 without re-running the handshake.
 
-Explicit limitations (not implemented, by scope): no revocation checking of
-any kind (no CRL, no OCSP — neither stapled nor fetched), no name constraints
-(RFC 5280 §4.2.1.10), no AIA fetching, no policy constraints or certificate
-policies processing, and no IP-address SAN matching. DN comparison is
-byte-exact: a path whose issuer/subject encodings differ for the same DN
-(rare; real CAs copy the DER bytes) fails with `no-issuer` rather than being
-leniently matched.
+Explicit limitations — current scope, tracked as a separate follow-up subset
+(not permanent design decisions): no revocation checking of any kind (no
+CRL, no OCSP — neither stapled nor fetched); no name constraints (RFC 5280
+§4.2.1.10); no AIA fetching; no policy constraints or certificate policies
+processing; no IP-address SAN matching; extended key usage is PARSED but NOT
+enforced (a leaf without serverAuth EKU is accepted); and unrecognized
+CRITICAL certificate extensions are currently ignored, although RFC 5280
+§4.2 requires rejecting a certificate with an unsupported critical extension.
+Additionally, DN comparison is byte-exact: a path whose issuer/subject
+encodings differ for the same DN (rare; real CAs copy the DER bytes) fails
+with `no-issuer` rather than being leniently matched, and the inner/outer
+AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced (the
+TBSCertificate identifier is authoritative).
 
 ## Dependency graph
 

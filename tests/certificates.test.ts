@@ -26,6 +26,12 @@ import {
 import type { Certificate, CertificateChain, TrustAnchor } from "../src/certificates/certificates.js";
 import { TlsError, TlsHandshakeError } from "../src/errors.js";
 import type { CryptoProvider } from "@browsercore/contracts";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const FIXTURES = fileURLToPath(new URL("./fixtures/certs/", import.meta.url));
+const readFixturePem = (pair: string, file: string): Uint8Array =>
+    pemToDer(readFileSync(`${FIXTURES}${pair}/${file}`, "utf8"));
 
 /**
  * Build a minimal DER-encoded TBSCertificate for an ECDSA P-256 self-signed
@@ -366,15 +372,15 @@ describe("verifyChain", () => {
         });
     });
 
-    it("rejects with bad-signature when the anchor DN matches but the key does not", async () => {
-        // Two DISTINCT key pairs carrying the SAME subject DN: the anchor's
-        // DN matches the leaf's issuer DN, but its key cannot verify the
-        // signature — the DN is only the candidate filter.
-        const good = makeSelfSignedCert("example.com");
-        const decoy = makeSelfSignedCert("example.com");
-        const leaf = parseCertificateDetails(good.der);
+    it("rejects with bad-signature when a NON-self-signed leaf's issuer DN matches an anchor whose key does not verify", async () => {
+        // The pair CAs share one subject DN across families: the sha384 CA
+        // matches the sha256 leaf's issuer DN by name, but its key did not
+        // sign it — a real issuer edge that fails verification.
+        const { der } = makeSelfSignedCert("example.com"); // hostname stand-in is irrelevant here
+        void der;
+        const leaf = parseCertificateDetails(readFixturePem("rsa-pkcs1-sha256", "leaf.pem"));
         const chain: CertificateChain = { leaf, intermediates: [] };
-        const anchor: TrustAnchor = parseCertificateDetails(decoy.der);
+        const anchor: TrustAnchor = parseCertificateDetails(readFixturePem("rsa-pkcs1-sha384", "ca.pem"));
         await expect(
             verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
         ).rejects.toMatchObject({
@@ -383,10 +389,31 @@ describe("verifyChain", () => {
         });
     });
 
+    it("rejects a self-signed leaf that only shares the anchor's subject DN with no-issuer", async () => {
+        // The pinned identity match needs DN AND SPKI bytes: a same-DN
+        // different-key anchor is a name collision. The only legitimate
+        // issuer of a self-signed certificate is itself, and it is not the
+        // anchor — so the failure is no-issuer, not bad-signature.
+        const good = makeSelfSignedCert("example.com");
+        const decoy = makeSelfSignedCert("example.com");
+        const leaf = parseCertificateDetails(good.der);
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        const anchor: TrustAnchor = parseCertificateDetails(decoy.der);
+        await expect(
+            verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
+        ).rejects.toMatchObject({
+            reason: "no-issuer",
+            cause: { message: expect.stringMatching(/no issuer found for certificate at index 0/) },
+        });
+    });
+
     it("wraps a non-Error provider throw into a TlsError (defensive catch)", async () => {
-        const { der } = makeSelfSignedCert("example.com");
-        const chain: CertificateChain = { leaf: parseCertificateDetails(der), intermediates: [] };
-        const anchor: TrustAnchor = parseCertificateDetails(der);
+        // A NON-self-signed leaf: the issuer edge is a real verification, so
+        // the hostile provider is actually invoked (a pinned self-signed leaf
+        // would be matched by identity and never reach the provider).
+        const leaf = parseCertificateDetails(readFixturePem("rsa-pkcs1-sha256", "leaf.pem"));
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        const anchor: TrustAnchor = parseCertificateDetails(readFixturePem("rsa-pkcs1-sha256", "ca.pem"));
         // Same sanctioned negative-test pattern as the bogus CipherSuite in
         // cipher-encoding-regression.test.ts: the injected provider is an
         // interface boundary — a hostile/broken backend may throw ANY value,

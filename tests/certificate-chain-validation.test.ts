@@ -430,6 +430,115 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
         expect(chain.intermediates[0]!.pathLenConstraint).toBe(0);
     });
 
+    it("anchors a pinned leaf with a SHA-1 self-signature (identity match, no verification)", async () => {
+        // A certificate that IS the anchor is matched by identity (subject DN
+        // + SPKI bytes); no signature is verified on it, so the pinned leaf's
+        // own rejected signature algorithm does not matter. The policy sweep
+        // exempts self-signed certificates for the same reason.
+        const chain = await validateCertificateChain(
+            buildCertMessageBody([fixtureDer("pinned-sha1", "cert.pem")]),
+            "example.com",
+            [fixtureDer("pinned-sha1", "cert.pem")],
+            NOW,
+            crypto,
+        );
+        expect(chain.leaf.selfSigned).toBe(true);
+        expect(chain.leaf.signatureAlgorithm).toEqual({ kind: "rejected", reason: "sha1", oid: "1.2.840.113549.1.1.5" });
+    });
+
+    it("does NOT anchor a self-signed leaf that only shares the anchor's subject DN", async () => {
+        // pinned/decoy.pem: same subject DN, different key — a name collision,
+        // not a pin. The only legitimate issuer of a self-signed certificate is
+        // itself, and it is not the anchor, so this fails with no-issuer.
+        await expect(
+            validateCertificateChain(
+                buildCertMessageBody([fixtureDer("pinned", "cert.pem")]),
+                "example.com",
+                [fixtureDer("pinned", "decoy.pem")],
+                NOW,
+                crypto,
+            ),
+        ).rejects.toMatchObject({
+            reason: "no-issuer",
+            cause: { message: expect.stringMatching(/index 0/) },
+        });
+    });
+
+    it("verifies a chain under an EXPIRED anchor (the anchor is trusted a priori)", async () => {
+        // The expired-anchor fixture: root 2020..2021, intermediate and leaf
+        // fully valid. Path checks never inspect the anchor (RFC 5280 §6.1),
+        // so the chain verifies; the mirror assertions live in the two tests
+        // around this one (expired INTERMEDIATE fails, valid chains pass).
+        const chain = await validateCertificateChain(
+            buildCertMessageBody([
+                fixtureDer("expired-anchor", "leaf.pem"),
+                fixtureDer("expired-anchor", "intermediate.pem"),
+            ]),
+            "example.com",
+            [fixtureDer("expired-anchor", "ca.pem")],
+            NOW,
+            crypto,
+        );
+        expect(chain.intermediates).toHaveLength(1);
+    });
+
+    it("backtracks: the fully valid path is found regardless of variant order (constrained first)", async () => {
+        // backtrack/c-self-plen is sent before c-cross: the route through the
+        // pathlen:0 self-signed variant completes but fails the constraint
+        // (K sits below it), so the builder abandons it and uses the
+        // cross-signed variant. Order must not matter.
+        const chain = await validateCertificateChain(
+            buildCertMessageBody([
+                fixtureDer("backtrack", "leaf.pem"),
+                fixtureDer("backtrack", "k.pem"),
+                fixtureDer("backtrack", "c-self-plen.pem"),
+                fixtureDer("backtrack", "c-cross.pem"),
+            ]),
+            "example.com",
+            [fixtureDer("backtrack", "anchor.pem")],
+            NOW,
+            crypto,
+        );
+        // The chain is the verbatim wire list (K + both variants); the
+        // handshake resolving IS the proof that a fully valid path was found.
+        expect(chain.intermediates).toHaveLength(3);
+    });
+
+    it("backtracks: the same chain passes with the variants in the other order", async () => {
+        const chain = await validateCertificateChain(
+            buildCertMessageBody([
+                fixtureDer("backtrack", "leaf.pem"),
+                fixtureDer("backtrack", "k.pem"),
+                fixtureDer("backtrack", "c-cross.pem"),
+                fixtureDer("backtrack", "c-self-plen.pem"),
+            ]),
+            "example.com",
+            [fixtureDer("backtrack", "anchor.pem")],
+            NOW,
+            crypto,
+        );
+        expect(chain.intermediates).toHaveLength(3);
+    });
+
+    it("backtracks through two dead ends to the third candidate", async () => {
+        // Wire order: c-x-signed (issuer X never sent — dead end), then
+        // c-self-plen (completes, violates pathlen:0), then c-cross (valid).
+        const chain = await validateCertificateChain(
+            buildCertMessageBody([
+                fixtureDer("backtrack", "leaf.pem"),
+                fixtureDer("backtrack", "k.pem"),
+                fixtureDer("backtrack", "c-x-signed.pem"),
+                fixtureDer("backtrack", "c-self-plen.pem"),
+                fixtureDer("backtrack", "c-cross.pem"),
+            ]),
+            "example.com",
+            [fixtureDer("backtrack", "anchor.pem")],
+            NOW,
+            crypto,
+        );
+        expect(chain.intermediates).toHaveLength(4);
+    });
+
     it("keeps the hostname-only mode untouched (empty anchors skip chain checks)", async () => {
         // No anchors: hostname + signature-algorithm policy only — chain
         // verification is deliberately skipped (no typed no-anchors error
