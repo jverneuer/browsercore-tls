@@ -76,7 +76,7 @@ await tls.close();
 | `ParsedCertificate` | interface | tls-internal superset of `Certificate` carrying the subject/issuer DN byte spans, keyUsage presence + keyCertSign bit, and `pathLenConstraint` |
 | `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order (breaking change in 0.4.19: the forced `root` field is gone) |
 | `TrustAnchor` | type alias | A parsed certificate trusted a priori (= `ParsedCertificate`; breaking change in 0.4.19: was `{ subjectPublicKeyInfo, subject }`) |
-| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored` (`no-issuer` / `bad-signature` / `too-long`, naming the certificate) |
+| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored` — `reason` is one of `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long` (every certificate failure reason except `no-anchors`, which `verifyChain` raises before building), plus the fully rendered `message` and the certificate the failure names |
 | `buildCertificatePath()` / `parseCertificateDetails()` | functions | The pure RFC 5280 §6.1 path builder; the full internal parse behind `parseCertificate` |
 | `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
 | `Clock` | interface (re-export) | Canonical time source from `@browsercore/contracts`, injected via `TlsOptions.clock` |
@@ -158,18 +158,24 @@ candidates × path length). A certificate is never used twice on one path
 (cycles terminate) and at most 8 intermediates are accepted
 (`MAX_PATH_INTERMEDIATES`).
 
-PINNED ANCHORS — matched by identity, never verified: a certificate that is
-itself an anchor (self-signed, subject DN bytes AND subjectPublicKeyInfo
-bytes equal to the anchor's) ends the path immediately WITHOUT any signature
-verification, because there is no issuer edge left to verify — trust rests on
-the anchor identity, not on the certificate's own attributes. A pinned leaf
-therefore verifies regardless of its own signature algorithm (a SHA-1 or
-unknown-OID self-signature is accepted), and the same a priori trust exempts
-it from the path checks below. A NON-self-signed certificate whose issuer is
-an anchor is a real edge and stays signature-verified. A self-signed
-certificate that merely SHARES the anchor's subject DN but not its SPKI is a
-name collision: it is not the anchor and has no (real) issuer, so it fails
-with `no-issuer`.
+PINNED ANCHORS — matched by identity, never signature-verified: a certificate
+that is itself an anchor (self-signed, subject DN bytes AND
+subjectPublicKeyInfo bytes equal to the anchor's) ends the path immediately
+WITHOUT any signature verification, because there is no issuer edge left to
+verify — so a pinned leaf verifies regardless of its own signature algorithm
+(a SHA-1 or unknown-OID self-signature is accepted). A pinned leaf is still a
+WIRE certificate, and wire certificates are always validity-checked: an
+EXPIRED pinned leaf fails with reason `expired` (the outcome is identical
+whether the pinned match reuses the same parsed object or a second parse of
+the same DER — there is no object-identity exemption). Only the trust anchor
+ITSELF, in its position as the ISSUER of the top certificate (the parsed
+anchor object, which is never part of the built path), is exempt from the
+validity and CA checks — this matches BoringSSL, which checks the target's
+validity unconditionally even for a directly trusted leaf. A NON-self-signed
+certificate whose issuer is an anchor is a real edge and stays
+signature-verified. A self-signed certificate that merely SHARES the anchor's
+subject DN but not its SPKI is a name collision: it is not the anchor and has
+no (real) issuer, so it fails with `no-issuer`.
 
 Exactly what is checked, and when:
 
@@ -182,10 +188,12 @@ Exactly what is checked, and when:
 3. **Chain building + signatures** — only when trust anchors are supplied:
    the path must reach an anchor — by issuer-edge verification or by pinned
    identity — and be fully valid.
-4. **Validity window** — on the built path (leaf + intermediates) at the
-   injected `now`; trust anchors are exempt (RFC 5280 §6.1: an anchor is
-   trusted a priori and is not part of the path), so a chain under an
-   EXPIRED anchor still verifies while an expired intermediate fails.
+4. **Validity window** — on EVERY wire certificate of the built path (leaf +
+   intermediates, a pinned leaf included) at the injected `now`; only the
+   trust anchor itself is exempt (RFC 5280 §6.1: an anchor is trusted a
+   priori and, as the issuer of the top certificate, is not part of the
+   built path), so a chain under an EXPIRED anchor still verifies while an
+   expired intermediate — or an expired pinned leaf — fails.
 5. **Issuer authorization** — on the built path: every intermediate must
    carry basicConstraints cA=TRUE (RFC 5280 §6.1.3 (k)) and, when it carries
    a keyUsage extension, the keyCertSign bit (§4.2.1.3). Absence of keyUsage

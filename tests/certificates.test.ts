@@ -430,7 +430,21 @@ describe("verifyChain", () => {
         ).rejects.toBeInstanceOf(TlsError);
     });
 
-    it("rejects an empty anchor list with the typed no-anchors error", async () => {
+    it("reports the hostname error when hostname fails AND anchors are empty (order pin)", async () => {
+        // Order pin for verifyChain: the hostname check is FIRST — the cheap,
+        // always-applicable check — so a chain that fails BOTH the hostname
+        // check and the no-anchors guard reports the HOSTNAME error, not
+        // no-anchors.
+        const { der } = makeSelfSignedCert("example.com");
+        const chain: CertificateChain = { leaf: parseCertificateDetails(der), intermediates: [] };
+        await expect(
+            verifyChain(chain, [], "other.example", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
+        ).rejects.toMatchObject({
+            cause: { message: expect.stringMatching(/hostname "other\.example" does not match/) },
+        });
+    });
+
+    it("rejects an empty anchor list with the typed no-anchors error (hostname matching)", async () => {
         const { der } = makeSelfSignedCert("example.com");
         const chain: CertificateChain = { leaf: parseCertificateDetails(der), intermediates: [] };
         await expect(
