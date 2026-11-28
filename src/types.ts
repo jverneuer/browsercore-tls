@@ -1,7 +1,8 @@
 /**
  * Domain types for @browsercore/tls.
  *
- * This package owns TLS 1.3 (and 1.2 fallback) protocol logic. It knows about
+ * This package owns TLS 1.3-only protocol logic (RFC 8446): a server that
+ * negotiates TLS 1.2 is rejected with a typed error, never downgraded. It knows about
  * byte streams (@browsercore/transport) and cryptographic primitives (@browsercore/crypto)
  * but NEVER imports node:crypto directly — that boundary is @browsercore/crypto's job.
  */

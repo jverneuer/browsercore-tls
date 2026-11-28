@@ -6,9 +6,10 @@
  * certificate validation — consuming @browsercore/transport and @browsercore/crypto,
  * never node:crypto directly.
  *
- * Supports TLS 1.3 (RFC 8446) with optional TLS 1.2 fallback (RFC 5246).
- * TLS 1.2 support is gated behind server negotiation: if the server selects a
- * TLS 1.2 cipher suite, the handshake driver branches to runTls12Handshake().
+ * TLS 1.3 only (RFC 8446) — there is no TLS 1.2 fallback. A profile that
+ * cannot negotiate TLS 1.3 is rejected up front with a typed error, and a
+ * server that selects a TLS 1.2 cipher suite aborts the handshake with the
+ * same typed error.
  *
  * The connection class is intentionally a thin coordinator: it owns the mutable
  * connection state (read buffer, sequence counters, traffic secrets, transcript)
