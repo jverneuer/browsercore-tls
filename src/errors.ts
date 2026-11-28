@@ -218,7 +218,62 @@ export class TlsKeyScheduleError extends Error {
     }
 }
 
-/** Narrow a caught error to a typed TLS error, or wrap it in {@link TlsError}. */
+/**
+ * A TLS 1.2 PRF call rejected its inputs (RFC 5246 §5): non-ASCII label or an
+ * output length outside 1..65535.
+ */
+export class Tls12PrfError extends Error {
+    public readonly kind = "Tls12PrfError" as const;
+    public readonly hash: string;
+    public override readonly cause: Error | undefined;
+
+    constructor(hash: string, message: string, options?: { cause?: Error }) {
+        super(message);
+        this.name = "Tls12PrfError";
+        this.hash = hash;
+        this.cause = options?.cause;
+    }
+}
+
+/**
+ * A TLS 1.2 cipher-suite code outside the supported set was looked up.
+ *
+ * The six TLS 1.2 ECDHE AEAD suites (RFC 5288 §8, RFC 7905 §4) are the only
+ * TLS 1.2 suites this programme accepts; the CBC and static-RSA suites some
+ * browsers advertise are deliberately out of scope, so the lookup fails with
+ * this typed error instead of accepting the suite silently.
+ */
+export class Tls12UnsupportedSuiteError extends Error {
+    public readonly kind = "Tls12UnsupportedSuiteError" as const;
+    public readonly code: number;
+    public override readonly cause: Error | undefined;
+
+    constructor(code: number, options?: { cause?: Error }) {
+        super(`unsupported TLS 1.2 cipher suite 0x${code.toString(16).padStart(4, "0")}`);
+        this.name = "Tls12UnsupportedSuiteError";
+        this.code = code;
+        this.cause = options?.cause;
+    }
+}
+
+/**
+ * A TLS 1.2 key-derivation input was inconsistent with its hash (RFC 5246
+ * §7.4.9, RFC 7627 §3): e.g. a session hash or handshake hash whose length
+ * does not match the negotiated PRF hash's output length.
+ */
+export class Tls12KeyDerivationError extends Error {
+    public readonly kind = "Tls12KeyDerivationError" as const;
+    public readonly hash: string;
+    public override readonly cause: Error | undefined;
+
+    constructor(hash: string, message: string, options?: { cause?: Error }) {
+        super(message);
+        this.name = "Tls12KeyDerivationError";
+        this.hash = hash;
+        this.cause = options?.cause;
+    }
+}
+
 export function ensureTlsError(e: unknown): TlsError {
     if (e instanceof TlsError) {
         return e;

@@ -1,0 +1,78 @@
+/**
+ * Tests for the TLS 1.2 cipher-suite table (src/tls12/suites.ts).
+ *
+ * The expected parameters below are hard-coded from the RFCs (RFC 5289 §5 for
+ * the AES-GCM suite codes, RFC 5288 §3 for the 4-octet AES-GCM fixed IV,
+ * RFC 7905 §3 for the ChaCha20-Poly1305 suite codes and its 12-byte fixed IV
+ * / 256-bit key, RFC 5246 §5 for the PRF hashes named in the suite names) —
+ * independently of the implementation's table — so any wrong entry fails.
+ * The suite codes are additionally cross-checked against the package's IANA
+ * registry (src/iana/cipher-suites.ts) so the two tables cannot drift.
+ */
+
+import { describe, expect, it } from "vitest";
+import { lookupTls12CipherSuite, TLS12_SUPPORTED_CIPHER_SUITES } from "../../src/tls12/suites.js";
+import { Tls12UnsupportedSuiteError } from "../../src/errors.js";
+import { CIPHER_SUITE_CODES } from "../../src/iana/cipher-suites.js";
+
+describe("supported TLS 1.2 suite table", () => {
+    it("contains exactly the six ECDHE AEAD suites", () => {
+        expect(TLS12_SUPPORTED_CIPHER_SUITES.map((s) => s.name).sort()).toEqual(
+            [
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+            ].sort(),
+        );
+    });
+
+    it.each([
+        [0xc02b, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "SHA-256", 16, 4, "AES-128-GCM", "EC"],
+        [0xc02f, "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "SHA-256", 16, 4, "AES-128-GCM", "RSA"],
+        [0xc02c, "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "SHA-384", 32, 4, "AES-256-GCM", "EC"],
+        [0xc030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "SHA-384", 32, 4, "AES-256-GCM", "RSA"],
+        [0xcca9, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "SHA-256", 32, 12, "CHACHA20-POLY1305", "EC"],
+        [0xcca8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "SHA-256", 32, 12, "CHACHA20-POLY1305", "RSA"],
+    ] as const)("entry 0x%s has the RFC-mandated parameters", (code, name, prfHash, keyLength, fixedIvLength, aead, certType) => {
+        const suite = lookupTls12CipherSuite(code);
+        expect(suite.name).toBe(name);
+        expect(suite.prfHash).toBe(prfHash);
+        expect(suite.keyLength).toBe(keyLength);
+        expect(suite.fixedIvLength).toBe(fixedIvLength);
+        expect(suite.aeadAlgorithm).toBe(aead);
+        expect(suite.certificateKeyType).toBe(certType);
+    });
+
+    it("every table code agrees with the package IANA registry (no drift)", () => {
+        for (const suite of TLS12_SUPPORTED_CIPHER_SUITES) {
+            expect(CIPHER_SUITE_CODES[suite.name]).toBe(suite.code);
+        }
+    });
+});
+
+describe("unsupported TLS 1.2 suite lookup", () => {
+    it.each([
+        [0xc013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (out of scope CBC suite)"],
+        [0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA (out of scope static-RSA suite)"],
+        [0x1301, "TLS_AES_128_GCM_SHA256 (a TLS 1.3 code, not a TLS 1.2 suite)"],
+        [0xc02a, "unassigned code"],
+    ])("rejects 0x%s (%s) with Tls12UnsupportedSuiteError", (code) => {
+        expect(() => lookupTls12CipherSuite(code)).toThrow(Tls12UnsupportedSuiteError);
+    });
+
+    it("the typed error carries the code and a zero-padded message", () => {
+        try {
+            lookupTls12CipherSuite(0xc013);
+            expect.unreachable("must throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(Tls12UnsupportedSuiteError);
+            const err = e as Tls12UnsupportedSuiteError;
+            expect(err.kind).toBe("Tls12UnsupportedSuiteError");
+            expect(err.code).toBe(0xc013);
+            expect(err.message).toContain("0xc013");
+        }
+    });
+});
