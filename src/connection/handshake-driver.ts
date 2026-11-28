@@ -14,7 +14,7 @@
  */
 
 import type { Transport } from "@browsercore/transport";
-import type { CryptoProvider, HashId } from "@browsercore/contracts";
+import type { Certificate as ContractCertificate, CryptoProvider, HashId } from "@browsercore/contracts";
 import { TlsHandshakeError, type AlertLevel, type HandshakePhase as TimeoutPhase } from "../errors.js";
 import { CLIENT_HELLO_RECORD_VERSION, ContentType, cipherSuiteToAead } from "../record/record.js";
 import {
@@ -112,8 +112,22 @@ export interface HandshakeContext {
     hsTrafficReady: boolean;
     /** Set when the server negotiates ALPN in EncryptedExtensions. */
     alpnProtocol?: string | undefined;
-    /** Set to the validated leaf once the Certificate message is consumed. */
-    peerCertificate?: ValidatedCertificate | undefined;
+    /**
+     * Set to the validated leaf once the Certificate message is consumed.
+     *
+     * Typed as the union of tls's rich parsed {@link ValidatedCertificate} and
+     * the canonical contract mirror (`@browsercore/contracts` Certificate):
+     * TlsHandshakeEngine consumers (quic's QuicHandshakeContext) declare this
+     * field with the CONTRACT's shape, so the seam must accept it. tls 0.4.19
+     * replaced the contract-mirrored `signatureScheme` field with the
+     * `signatureAlgorithm` union (see README "Certificate signature
+     * algorithms"), and contracts 0.2.6's copy still carries the old field —
+     * neither structural direction holds between the two shapes, so the
+     * context accepts either. The engine only WRITES tls's shape here; the
+     * contracts shape exists in the type so a contract-typed consumer context
+     * stays drivable.
+     */
+    peerCertificate?: ValidatedCertificate | ContractCertificate | undefined;
     /**
      * Mutable: the handshake phase currently in progress. Updated by the driver
      * before each step so {@link withTimeout} can report the true stall location

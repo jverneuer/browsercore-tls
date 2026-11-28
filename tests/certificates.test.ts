@@ -217,7 +217,9 @@ describe("parseCertificate", () => {
         const { der } = makeSelfSignedCert("example.com");
         const cert = parseCertificate(der);
 
-        expect(cert.signatureScheme).toBe("ecdsa_secp256r1_sha256");
+        expect(cert.signatureAlgorithm).toEqual({ kind: "supported", scheme: "ecdsa_secp256r1_sha256" });
+        // Subject and issuer DN bytes are identical in this hand-built cert.
+        expect(cert.selfSigned).toBe(true);
         expect(cert.commonName).toBe("example.com");
         expect(cert.subjectAltNames).toEqual([]);
         expect(cert.subjectPublicKeyInfo.length).toBeGreaterThan(0);
@@ -266,7 +268,10 @@ describe("validateHostname", () => {
             notAfter: Number.MAX_SAFE_INTEGER,
             keyUsageDigitalSignature: true,
             keyUsageKeyEncipherment: false,
-            signatureScheme: "ecdsa_secp256r1_sha256",
+            // 0.4.19: the parsed algorithm is a supported/rejected union; the
+            // old `signatureScheme` scalar is gone (see README).
+            signatureAlgorithm: { kind: "supported", scheme: "ecdsa_secp256r1_sha256" },
+            selfSigned: false,
             signatureValue: new Uint8Array(0),
             issuer: "",
             isCa: false,

@@ -15,17 +15,15 @@
  */
 
 import type { CryptoProvider } from "@browsercore/contracts";
-import type { SignatureScheme } from "../types.js";
 import { TlsHandshakeError, ensureTlsError } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
 import { validateHostname } from "./hostname.js";
 import {
-    oidToSignatureScheme,
-    parseAlgorithmIdentifierOid,
     parseTime,
     peekTag,
     readTlv,
 } from "./der.js";
+import { parseSignatureAlgorithm, type CertificateSignatureAlgorithm } from "./signature-algorithm.js";
 import {
     parseBasicConstraints,
     parseCommonName,
@@ -34,6 +32,7 @@ import {
     parseName,
     parseSubjectAltNames,
 } from "./cert-extensions.js";
+
 /** A parsed X.509 certificate (validation-relevant fields only). */
 export interface Certificate {
     /** DER-encoded TBSCertificate bytes, needed for signature verification. */
@@ -52,11 +51,29 @@ export interface Certificate {
     readonly keyUsageDigitalSignature: boolean;
     /** True if the certificate has the keyUsage bit for key encipherment/agreement. */
     readonly keyUsageKeyEncipherment: boolean;
-    /** Signature algorithm used by the issuer over the TBSCertificate. */
-    readonly signatureScheme: SignatureScheme;
+    /**
+     * Signature algorithm carried by the certificate (RFC 5280 §4.1.1.2), as
+     * OID + parameters. A discriminated union: `supported` names the TLS
+     * scheme, `rejected` names the policy reason — parsing succeeds for every
+     * structurally valid certificate, and acceptance policy is applied later
+     * (validateCertificateChain), matching Chrome, which parses old SHA-1
+     * roots fine but refuses to trust them. Replaces the pre-0.4.19
+     * `signatureScheme` field, which threw at parse time for any algorithm
+     * outside four hardcoded OIDs.
+     */
+    readonly signatureAlgorithm: CertificateSignatureAlgorithm;
+    /**
+     * True when the certificate is self-signed: subject DN bytes equal issuer
+     * DN bytes (compared on the raw DER spans, not the parsed strings, so
+     * encoding differences cannot produce false positives). Self-signed
+     * certificates are exempt from the signature-algorithm rejection policy —
+     * their signature covers nothing the client relies on, and old trust
+     * anchors are commonly self-signed with SHA-1.
+     */
+    readonly selfSigned: boolean;
     /** Raw signature value from the issuer. */
     readonly signatureValue: Uint8Array;
-    /** DER-encoded SubjectPublicKeyInfo of the issuer (for chain building). */
+    /** Readable issuer DN string (debug/diagnostics; see {@link selfSigned} for identity). */
     readonly issuer: string;
     /** True for a CA certificate. */
     readonly isCa: boolean;
@@ -84,6 +101,9 @@ export interface TrustAnchor {
  * signature verification over it is byte-correct.
  *
  * Throws {@link TlsHandshakeError} with phase "certificate" on malformed input.
+ * A structurally valid certificate is NEVER rejected because of its signature
+ * algorithm — an unsupported/rejected algorithm is reported through
+ * {@link Certificate.signatureAlgorithm} and policed by the caller.
  */
 export function parseCertificate(buf: Uint8Array): Certificate {
     // Outer Certificate SEQUENCE.
@@ -119,8 +139,9 @@ export function parseCertificate(buf: Uint8Array): Certificate {
     // serialNumber INTEGER — skip.
     o = readTlv(buf, o).end;
 
-    // signature AlgorithmIdentifier.
-    const signatureScheme = oidToSignatureScheme(parseAlgorithmIdentifierOid(buf, o));
+    // signature AlgorithmIdentifier — parsed to a supported/rejected union
+    // (never throws for an algorithm we merely do not accept).
+    const signatureAlgorithm = parseSignatureAlgorithm(buf, o);
     o = readTlv(buf, o).end;
 
     // issuer Name — skip past it but remember the span for the issuer string.
@@ -143,8 +164,14 @@ export function parseCertificate(buf: Uint8Array): Certificate {
     const notAfter = parseTime(buf, notAfterTlv.valueStart, notAfterTlv.end, notAfterTlv.tag);
     o = validity.end;
 
-    // subject Name — skip (we only need CN for legacy hostname match).
+    // subject Name — the DER span is kept so selfSigned can be decided by
+    // comparing raw subject vs issuer bytes (never the parsed DN strings,
+    // which collapse encoding differences).
     const subjectTlv = readTlv(buf, o);
+    const selfSigned = constantTimeEqual(
+        buf.subarray(issuerTlv.start, issuerTlv.end),
+        buf.subarray(subjectTlv.start, subjectTlv.end),
+    );
     o = subjectTlv.end;
 
     // subjectPublicKeyInfo — capture the full DER span.
@@ -227,7 +254,8 @@ export function parseCertificate(buf: Uint8Array): Certificate {
             notAfter,
             keyUsageDigitalSignature,
             keyUsageKeyEncipherment,
-            signatureScheme,
+            signatureAlgorithm,
+            selfSigned,
             signatureValue,
             issuer,
             isCa,
@@ -241,7 +269,8 @@ export function parseCertificate(buf: Uint8Array): Certificate {
         notAfter,
         keyUsageDigitalSignature,
         keyUsageKeyEncipherment,
-        signatureScheme,
+        signatureAlgorithm,
+        selfSigned,
         signatureValue,
         issuer,
         isCa,
@@ -299,6 +328,9 @@ export function verifyChain(
 
         // 3. For each (subject, issuer) pair, verify the signature. The issuer's
         //    public key (SPKI) verifies the subject's signature over its TBSCertificate.
+        //    A rejected signature algorithm fails HERE with a typed error rather
+        //    than reaching the provider — verifyChain is exported, so this holds
+        //    even when a caller skips validateCertificateChain's policy sweep.
         const subjects = [chain.leaf, ...chain.intermediates];
         const issuers = [...chain.intermediates, chain.root];
         for (let i = 0; i < subjects.length; i++) {
@@ -309,8 +341,13 @@ export function verifyChain(
                     cause: new Error(`certificate chain entry at index ${i} is missing`),
                 });
             }
+            if (subject.signatureAlgorithm.kind === "rejected") {
+                throw new TlsHandshakeError("certificate", {
+                    cause: new Error(rejectedAlgorithmMessage(i, subject, subject.signatureAlgorithm)),
+                });
+            }
             const ok = provider.verifySignature(
-                subject.signatureScheme,
+                subject.signatureAlgorithm.scheme,
                 issuer.subjectPublicKeyInfo,
                 subject.signatureValue,
                 subject.tbsBytes,
@@ -353,3 +390,24 @@ export function verifyChain(
 }
 
 export { pemToDer } from "./pem.js";
+
+/** The `rejected` variant of {@link CertificateSignatureAlgorithm}. */
+export type RejectedSignatureAlgorithm = Extract<CertificateSignatureAlgorithm, { readonly kind: "rejected" }>;
+
+/**
+ * Diagnostic message for a certificate carrying a rejected signature
+ * algorithm. Names the certificate (chain index + issuer DN), the policy
+ * reason and the OID so an operator can identify the offending certificate
+ * without re-running the handshake. Shared by verifyChain and the
+ * validateCertificateChain policy sweep so the wording has one source.
+ */
+export function rejectedAlgorithmMessage(
+    index: number,
+    cert: Certificate,
+    rejected: RejectedSignatureAlgorithm,
+): string {
+    return (
+        `certificate at index ${index} (${cert.issuer}) carries a rejected ` +
+        `signature algorithm: ${rejected.reason} (OID ${rejected.oid})`
+    );
+}

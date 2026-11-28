@@ -77,8 +77,20 @@ export type {
 export { ExtensionType, parseExtensions, findExtension, wireToNamedGroup } from "./extensions/extensions.js";
 export type { TlsExtension } from "./extensions/extensions.js";
 
-export { parseCertificate, validateHostname, verifyChain, pemToDer } from "./certificates/certificates.js";
-export type { Certificate, CertificateChain, TrustAnchor } from "./certificates/certificates.js";
+export {
+    parseCertificate,
+    pemToDer,
+    rejectedAlgorithmMessage,
+    validateHostname,
+    verifyChain,
+} from "./certificates/certificates.js";
+export type {
+    Certificate,
+    CertificateChain,
+    RejectedSignatureAlgorithm,
+    TrustAnchor,
+} from "./certificates/certificates.js";
+export type { CertificateSignatureAlgorithm } from "./certificates/signature-algorithm.js";
 
 export { SessionCache } from "./session/session-cache.js";
 export type { ResumptionTicket } from "./session/session-cache.js";

@@ -189,10 +189,10 @@ never checked.
 | x448 key exchange | ❌ | `connection/key-exchange.ts:75-79` | P4 | M |
 | FFDHE groups | ❌ | `connection/key-exchange.ts:76-79` | P4 | M |
 | Post-quantum hybrid (Kyber/MLKEM) | 🔶 | Advertised only (`types.ts:87-88`) | P4 | L |
-| ECDSA signature verification | ✅ | `certificates/der.ts:217-219` | — | — |
-| RSA-PSS verification | ✅ | `test-helpers.ts:305-316` | — | — |
-| RSA-PKCS1 verification | ✅ | `test-helpers.ts:317-319` | — | — |
-| Ed25519 verification | ❌ | — | P2 | M |
+| ECDSA signature verification | ✅ | `certificates/signature-algorithm.ts` | — | — |
+| RSA-PSS verification | ✅ | `certificates/signature-algorithm.ts` + `test-helpers.ts` `verifySignature` | — | — |
+| RSA-PKCS1 verification | ✅ | `test-helpers.ts` `verifySignature` | — | — |
+| Ed25519 verification | ✅ | `certificates/signature-algorithm.ts` + `test-helpers.ts` (null-digest verify) | — | — |
 
 ### 1.9 Security & Protocol Hardening
 
@@ -801,7 +801,7 @@ These are lower-priority features for completeness:
 - **Post-handshake authentication** (§4.6.2) — not implemented
 - **Record size limit** (RFC 8449) — not negotiated
 - **TLS 1.2 fallback** — clean rejection only; full implementation is a major effort
-- **Ed25519 signature verification** — requires crypto backend support
+- **Ed25519 signature verification** — implemented (0.4.19: parser + test provider)
 - **secp521r1 / x448 / FFDHE key exchange** — requires crypto backend support
 
 ---
@@ -861,7 +861,7 @@ These items were reviewed and found correct:
 | CCS + full handshake | Unit only | Never tested in full handshake flow (sim doesn't send CCS) |
 | AES-128-CCM | Untested live | Only GCM and ChaCha20 tested |
 | secp256r1/secp384r1 | Unit tested | Not tested in full handshake (profile filters them out at `handshake-driver.ts:131`) |
-| RSA-PSS cert chain | Untested | Sim uses self-signed ECDSA only |
+| RSA-PSS cert chain | ✅ Tested | Fixture pairs (`tests/fixtures/certs/`) + sim `leafCertificate` override |
 | Alert handling (sent) | Untested | Client never sends protocol alerts |
 | KeyUpdate | Untested | Not implemented |
 | HRR | Untested | Not implemented |

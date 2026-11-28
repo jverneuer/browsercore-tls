@@ -70,8 +70,54 @@ await tls.close();
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
 | `TlsDecryptError` | class | Record decryption / auth failure |
 | `TlsAlertError` | class | TLS alert with level + description |
+| `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields) |
+| `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
 | `Clock` | interface (re-export) | Canonical time source from `@browsercore/contracts`, injected via `TlsOptions.clock` |
 | `systemClock` | const | Default `Clock` over the plain JS globals (`Date.now`, `performance.now`, `setTimeout`) |
+
+## Certificate signature algorithms
+
+`parseCertificate` never rejects a structurally valid certificate because of
+its signature algorithm. Instead it reports the parsed SignatureAlgorithm
+Identifier (OID **and** parameters, RFC 5280 §4.1.1.2 / RFC 4055 §3.1) as a
+`Certificate.signatureAlgorithm` discriminated union:
+
+- `{ kind: "supported", scheme }` — maps to a TLS `SignatureScheme` usable for
+  chain-signature verification.
+- `{ kind: "rejected", reason, oid }` — `reason` is one of `"sha1"`, `"md5"`,
+  `"pss-parameters"` (missing/non-conforming RSA-PSS parameters) or `"unknown"`.
+
+Supported mappings: RSA PKCS#1 v1.5 SHA-256/384/512 (`rsa_pkcs1_*`), RSA-PSS
+SHA-256/384/512 with MGF1 using the same hash and salt = digest length
+(`rsa_pss_rsae_*` — the rsae/pss split only exists for TLS CertificateVerify;
+certificate signatures are verified with the issuer's key, so only the hash
+matters), ECDSA with SHA-256/384/512 (`ecdsa_secp256r1_sha256`,
+`ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` — the curve in the name is
+the conventional pairing; verification uses the issuer's actual key), and
+Ed25519 (parameters absent).
+
+This is a breaking rename in 0.4.19: `Certificate.signatureScheme: SignatureScheme`
+(a scalar that threw at parse time for every OID outside four hardcoded
+entries) is replaced by `Certificate.signatureAlgorithm` above.
+
+### Rejection policy
+
+`validateCertificateChain` enforces signature-algorithm policy in EVERY mode —
+with or without trust anchors — the way Chrome does: a chain certificate whose
+signature algorithm is `rejected` fails the handshake with a typed
+`TlsHandshakeError` (phase `"certificate"`) naming the certificate (index +
+issuer), the reason, and the OID. Self-signed certificates are EXEMPT: their
+signature covers nothing the client relies on, and old trust anchors are
+commonly self-signed with SHA-1 — so a SHA-1-self-signed root parses, can sit
+in `trustAnchors`, and is never refused. When trust anchors are supplied,
+`verifyChain` verifies each signature with the certificate's real scheme and
+fails with a typed error for a rejected scheme before touching the crypto
+provider.
+
+Related diagnostics: the "certificate data may be compressed (RFC 8879)" hint
+in a `Certificate`-message parse failure appears only when the offending entry
+does not start with a DER SEQUENCE tag (0x30); a 0x30-prefixed entry surfaces
+the parser's own error unchanged.
 
 ## Dependency graph
 

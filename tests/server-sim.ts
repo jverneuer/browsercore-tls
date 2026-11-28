@@ -12,9 +12,10 @@
 
 import { createTestCryptoProvider } from "./test-helpers.js";
 import type { X25519Backend } from "@browsercore/crypto";
+import type { SignatureScheme } from "../src/types.js";
 
 const crypto = createTestCryptoProvider();
-import { generateKeyPairSync, createSign } from "node:crypto";
+import { generateKeyPairSync, createSign, sign as nodeSign, constants } from "node:crypto";
 import {
     ContentType,
     serializeRecordHeader,
@@ -134,7 +135,68 @@ export interface ServerOptions {
         /** Optional cookie to include in the HRR (RFC 8446 §4.2.2). */
         cookie?: Uint8Array;
     };
+    /**
+     * Replace the default self-signed ECDSA P-256 leaf with a pre-generated
+     * certificate (typically a fixture from tests/fixtures/certs/) signed
+     * with a non-default algorithm — RSA PKCS#1/PSS SHA-384, Ed25519, etc.
+     * `certificateVerifyScheme` must be a scheme the leaf's KEY can produce;
+     * the sim signs the CertificateVerify with it so the client's
+     * verifyCertificateVerify path is exercised end-to-end with the same
+     * algorithm family. The CertificateVerify scheme must also appear in the
+     * client profile's signatureAlgorithms for real servers; the sim does not
+     * enforce that.
+     */
+    leafCertificate?: {
+        /** DER bytes of the leaf certificate. */
+        readonly der: Uint8Array;
+        /** PEM private key matching the leaf certificate's public key. */
+        readonly privateKeyPem: string;
+        /** Scheme used to sign the CertificateVerify message. */
+        readonly certificateVerifyScheme: SignatureScheme;
+    };
 }
+
+/**
+ * Signing recipe per CertificateVerify scheme the sim can SIGN. The
+ * curve/rsae component of the name is irrelevant for the digest — the sim
+ * signs with the leaf's actual key; only the hash (or none, for Ed25519) and
+ * the RSA padding matter. rsa_pss_* schemes sign with PSS padding and
+ * saltLength = digest length, matching what the provider (and real peers)
+ * verify.
+ */
+interface CertVerifyRecipe {
+    /** Digest name for createSign, or null for PureEdDSA (null digest). */
+    readonly digest: string | null;
+    /** PSS salt length; undefined for PKCS#1 v1.5 padding (RSA default). */
+    readonly pssSaltLength?: number;
+}
+const CERT_VERIFY_RECIPES: Partial<Record<SignatureScheme, CertVerifyRecipe>> = {
+    ecdsa_secp256r1_sha256: { digest: "SHA256" },
+    ecdsa_secp384r1_sha384: { digest: "SHA384" },
+    ecdsa_secp521r1_sha512: { digest: "SHA512" },
+    rsa_pkcs1_sha256: { digest: "SHA256" },
+    rsa_pkcs1_sha384: { digest: "SHA384" },
+    rsa_pkcs1_sha512: { digest: "SHA512" },
+    rsa_pss_rsae_sha256: { digest: "SHA256", pssSaltLength: 32 },
+    rsa_pss_rsae_sha384: { digest: "SHA384", pssSaltLength: 48 },
+    rsa_pss_rsae_sha512: { digest: "SHA512", pssSaltLength: 64 },
+    // PureEdDSA: node:crypto signs with a null digest.
+    ed25519: { digest: null },
+};
+
+/** Wire codes for the CertificateVerify scheme (IANA TLS SignatureScheme). */
+const CERT_VERIFY_WIRE: Partial<Record<SignatureScheme, [number, number]>> = {
+    ecdsa_secp256r1_sha256: [0x04, 0x03],
+    ecdsa_secp384r1_sha384: [0x05, 0x03],
+    ecdsa_secp521r1_sha512: [0x06, 0x03],
+    ed25519: [0x08, 0x07],
+    rsa_pss_rsae_sha256: [0x08, 0x04],
+    rsa_pss_rsae_sha384: [0x08, 0x05],
+    rsa_pss_rsae_sha512: [0x08, 0x06],
+    rsa_pkcs1_sha256: [0x04, 0x01],
+    rsa_pkcs1_sha384: [0x05, 0x01],
+    rsa_pkcs1_sha512: [0x06, 0x01],
+};
 
 export class TlsServerSim {
     private serverKeys = crypto.x25519GenerateKeyPair();
@@ -155,9 +217,14 @@ export class TlsServerSim {
     constructor(opts: ServerOptions = {}) {
         this.opts = opts;
         this.x25519Backend = opts.x25519Backend;
-        const { der, privateKeyPem } = this.makeSelfSignedCert("example.com");
-        this.leafDer = der;
-        this.leafPrivateKeyPem = privateKeyPem;
+        if (opts.leafCertificate !== undefined) {
+            this.leafDer = opts.leafCertificate.der;
+            this.leafPrivateKeyPem = opts.leafCertificate.privateKeyPem;
+        } else {
+            const { der, privateKeyPem } = this.makeSelfSignedCert("example.com");
+            this.leafDer = der;
+            this.leafPrivateKeyPem = privateKeyPem;
+        }
     }
 
     /**
@@ -367,12 +434,34 @@ export class TlsServerSim {
             transcriptHashValue,
         );
 
-        // Sign with the leaf cert's ECDSA P-256 private key (real crypto).
-        const signer = createSign("SHA256");
-        signer.update(Buffer.from(signedContent));
-        const signature = new Uint8Array(
-            signer.sign({ key: this.leafPrivateKeyPem, dsaEncoding: "der" }),
-        );
+        // Sign with the leaf cert's private key, using the configured scheme.
+        // Default is the leaf's own ECDSA P-256 SHA-256; the leafCertificate
+        // option switches both the key and the scheme together.
+        const scheme = this.opts.leafCertificate?.certificateVerifyScheme ?? "ecdsa_secp256r1_sha256";
+        const recipe = CERT_VERIFY_RECIPES[scheme];
+        const wire = CERT_VERIFY_WIRE[scheme];
+        if (recipe === undefined || wire === undefined) {
+            throw new Error(`server sim cannot sign CertificateVerify with scheme ${scheme}`);
+        }
+        const signature =
+            recipe.digest === null
+                ? new Uint8Array(nodeSign(null, Buffer.from(signedContent), this.leafPrivateKeyPem))
+                : (() => {
+                    const signer = createSign(recipe.digest);
+                    signer.update(Buffer.from(signedContent));
+                    return new Uint8Array(
+                        signer.sign({
+                            key: this.leafPrivateKeyPem,
+                            dsaEncoding: "der",
+                            ...(recipe.pssSaltLength !== undefined
+                                ? {
+                                    padding: constants.RSA_PKCS1_PSS_PADDING,
+                                    saltLength: recipe.pssSaltLength,
+                                }
+                                : {}),
+                        }),
+                    );
+                })();
 
         // Optionally corrupt the signature so the client's verification fails.
         // The corruption is in the plaintext (before AEAD encryption), so
@@ -381,9 +470,10 @@ export class TlsServerSim {
             signature[signature.length - 1]! ^= 0xff;
         }
 
-        // signature_scheme(2) = ecdsa_secp256r1_sha256 (0x0403) + sig_len(2) + sig.
+        // signature_scheme(2) + sig_len(2) + sig.
         const body = new Uint8Array(2 + 2 + signature.length);
-        body[0] = 0x04; body[1] = 0x03;
+        body[0] = wire[0];
+        body[1] = wire[1];
         body[2] = (signature.length >> 8) & 0xff;
         body[3] = signature.length & 0xff;
         body.set(signature, 4);

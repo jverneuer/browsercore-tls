@@ -1,8 +1,9 @@
 /**
  * Tests for @browsercore/tls X.509/DER parsing internals.
  *
- * The certificate parser's error branches (readTlv, parseOid,
- * parseAlgorithmIdentifierOid, parseTime, parseName, parseExtensionsBlock,
+ * The certificate parser's error branches (readTlv, parseOid, the
+ * AlgorithmIdentifier structural checks now in signature-algorithm.ts,
+ * parseTime, parseName, parseExtensionsBlock,
  * parseSubjectAltNames, parseKeyUsage, parseBasicConstraints) are private and
  * reachable ONLY through parseCertificate with crafted DER input. This file
  * crafts minimal malformed DER buffers to exercise every one of those branches
@@ -286,11 +287,45 @@ describe("TBSCertificate field parser errors", () => {
         expect(() => parseCertificate(cert)).toThrow(/empty OID/);
     });
 
-    it("throws on an unsupported signature algorithm OID", () => {
-        const sig = wrapSequenceOf(wrapOid("1.2.840.113549.1.1.5")); // sha1RSA — unsupported
-        const tbs = wrapSequenceOf(wrapInteger(new Uint8Array([0x01])), sig);
+    // Structurally complete TBSCertificate skeleton with a SUBSTITUTED
+    // signature AlgorithmIdentifier, so algorithm-policy tests exercise the
+    // full parse path (parseCertificate never reaches validity/subject on a
+    // bare serial+algorithm skeleton).
+    function tbsWithSignatureAlgorithm(signatureAlgorithm: Uint8Array): Uint8Array {
+        const subject = wrapSequenceOf(wrapSetOf(wrapSequenceOf(wrapOid("2.5.4.3"), wrapUtf8String(new TextEncoder().encode("x")))));
+        const validity = wrapSequenceOf(wrapGeneralizedTime("20240101000000Z"), wrapGeneralizedTime("20340101000000Z"));
+        return wrapSequenceOf(
+            wrapInteger(new Uint8Array([0x01])),
+            signatureAlgorithm,
+            subject, // issuer == subject (self-signed)
+            validity,
+            subject,
+            wrapSequenceOf(wrapOid("1.2.840.10045.2.1"), wrapOid("1.2.840.10045.1.1"), wrapBitString(new Uint8Array(32).fill(0xaa))),
+        );
+    }
+
+    it("reports sha1WithRSAEncryption as a rejected algorithm instead of throwing (0.4.19)", () => {
+        // parseCertificate NEVER throws for an algorithm we merely do not
+        // accept: a SHA-1-signed certificate must parse so the rejection
+        // policy (and old SHA-1 trust anchors) can be handled by the caller.
+        const sig = wrapSequenceOf(wrapOid("1.2.840.113549.1.1.5"), wrapNull()); // sha1WithRSAEncryption
+        const tbs = tbsWithSignatureAlgorithm(sig);
         const cert = wrapSequence(concatBytes(tbs, sig, wrapBitString(new Uint8Array(0))));
-        expect(() => parseCertificate(cert)).toThrow(/unsupported signature algorithm OID/);
+        const parsed = parseCertificate(cert);
+        expect(parsed.signatureAlgorithm).toEqual({
+            kind: "rejected",
+            reason: "sha1",
+            oid: "1.2.840.113549.1.1.5",
+        });
+        expect(parsed.selfSigned).toBe(true);
+    });
+
+    it("reports an unknown signature algorithm OID as rejected-unknown instead of throwing", () => {
+        const sig = wrapSequenceOf(wrapOid("1.2.3.4.5"), wrapNull()); // no such signature algorithm
+        const tbs = tbsWithSignatureAlgorithm(sig);
+        const cert = wrapSequence(concatBytes(tbs, sig, wrapBitString(new Uint8Array(0))));
+        const parsed = parseCertificate(cert);
+        expect(parsed.signatureAlgorithm).toEqual({ kind: "rejected", reason: "unknown", oid: "1.2.3.4.5" });
     });
 
     it("throws when the validity field is not a SEQUENCE", () => {
@@ -519,7 +554,9 @@ describe("validateHostname edge cases", () => {
             notAfter: Number.MAX_SAFE_INTEGER,
             keyUsageDigitalSignature: true,
             keyUsageKeyEncipherment: false,
-            signatureScheme: "ecdsa_secp256r1_sha256",
+            // 0.4.19: parsed algorithm is a supported/rejected union, not a scalar.
+            signatureAlgorithm: { kind: "supported", scheme: "ecdsa_secp256r1_sha256" },
+            selfSigned: false,
             signatureValue: new Uint8Array(0),
             issuer: "",
             isCa: false,
