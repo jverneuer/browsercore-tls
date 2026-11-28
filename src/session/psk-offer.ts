@@ -1,8 +1,8 @@
 /**
- * Resumption-offer policy (R1 scope) — whether a stored ticket may be offered
- * in the ClientHello, and its wire-ready {@link PskIdentity} conversion.
+ * Resumption-offer policy — whether a stored ticket may be offered in the
+ * ClientHello, and its wire-ready {@link PskIdentity} conversion.
  *
- * R1 gates the offer on the cipher-suite membership rule only: a ticket is
+ * The offer is gated on the cipher-suite membership rule only: a ticket is
  * offered while its issuing suite is among the suites the ClientHello offers.
  * A ticket whose suite is not offered can never be selected, so offering it
  * wastes an identity and a binder (BoringSSL keeps the offer decision on the
@@ -11,13 +11,13 @@
  * membership gate is the client-side analogue that avoids spending a
  * single-use ticket on a suite the server cannot pick).
  *
- * Deliberately NOT here: ticket expiry and the one-second back-date wiggle —
- * that is R4's `selectResumptionTicket` reuse policy, which owns the
- * injectable clock; the HRR PRF-hash re-offer guard lives in the handshake
- * driver (bssl:extensions.cc:1883-1889). R1 wires neither.
+ * Expiry (with its one-second back-date wiggle) is a reuse-policy decision
+ * that needs the injectable clock; this module holds no clock — the caller
+ * passes `nowMs` — so expiry is the caller's gate, checked before
+ * `buildPskIdentity` runs. The HRR PRF-hash re-offer guard lives in the
+ * handshake driver (bssl:extensions.cc:1883-1889); neither check is here.
  *
- * Pure functions over their inputs — the caller owns the clock and passes
- * `nowMs`; no runtime imports (code-standards §21).
+ * Pure functions over their inputs; no runtime imports (code-standards §21).
  */
 
 import type { CipherSuite, PskIdentity } from "../types.js";

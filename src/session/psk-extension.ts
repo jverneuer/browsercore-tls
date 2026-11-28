@@ -30,6 +30,7 @@
  * `./binder.js`); no I/O, no runtime imports (code-standards §21).
  */
 
+import { TlsPskError } from "../errors.js";
 import { hashLengthFor } from "../crypto/keySchedule.js";
 import type { PskIdentity } from "../types.js";
 
@@ -44,7 +45,7 @@ export function buildPskExtensionBody(psk: PskIdentity): Uint8Array {
     // ticket<1..2^16-1> — the u16 length prefix would silently wrap on an
     // oversize ticket, so fail loudly instead of encoding a corrupt identity.
     if (psk.ticket.length === 0 || psk.ticket.length > 0xffff) {
-        throw new RangeError(`PSK ticket length ${psk.ticket.length} outside 1..65535`);
+        throw new TlsPskError(`PSK ticket length ${psk.ticket.length} outside 1..65535`);
     }
     const binderLen = hashLengthFor(psk.hash);
     const identityLen = 2 + psk.ticket.length + 4; // ticket<16> header + ticket + u32 age
@@ -85,7 +86,7 @@ export function buildPskExtensionBody(psk: PskIdentity): Uint8Array {
  */
 export function patchPskBinder(clientHello: Uint8Array, binder: Uint8Array): Uint8Array {
     if (binder.length > clientHello.length) {
-        throw new RangeError(`binder (${binder.length}B) exceeds ClientHello (${clientHello.length}B)`);
+        throw new TlsPskError(`binder (${binder.length}B) exceeds ClientHello (${clientHello.length}B)`);
     }
     const patched = new Uint8Array(clientHello);
     patched.set(binder, clientHello.length - binder.length);

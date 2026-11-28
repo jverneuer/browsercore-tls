@@ -1,13 +1,13 @@
 /**
- * ClientHello PSK-offer tests (RFC 8446 §4.2.11) — R1 of session resumption.
+ * ClientHello PSK-offer tests (RFC 8446 §4.2.11).
  *
  * Rules under test, each with its BoringSSL citation (pinned
  * 0a0009998fa180695f3e2071805dc03c9a5f3124):
  *
  *   1. WITHOUT a PSK identity the ClientHello is byte-identical to the
- *      pre-R1 encoder (golden captured on pristine origin/main ff0a7cc with a
+ *      origin/main encoder (golden captured on pristine ff0a7cc with a
  *      deterministic provider) — kills any accidental ext-41 emission
- *      (plan risk #1: fingerprint regression on the FIRST connection).
+ *      (fingerprint regression on the FIRST connection).
  *   2. WITH a PSK identity, `pre_shared_key` is the ABSOLUTE LAST extension,
  *      after the trailing GREASE and after padding ("The PSK extension must be
  *      last, including after the padding", bssl:extensions.cc
@@ -26,6 +26,7 @@ import { describe, it, expect } from "vitest";
 import { createHash, createHmac } from "node:crypto";
 import { createTestCryptoProvider } from "./test-helpers.js";
 import { buildClientHello } from "../src/handshake/client-hello.js";
+import { TlsPskError } from "../src/errors.js";
 import { ExtensionType } from "../src/extensions/extensions.js";
 import { TLS_1_3 } from "../src/types.js";
 import type { CipherSuite, ClientHelloConfig, KeyPair, PskIdentity } from "../src/types.js";
@@ -38,7 +39,7 @@ const crypto = createTestCryptoProvider();
 
 // ---------------------------------------------------------------------------
 // Deterministic fixtures — byte-identical to the golden-capture harness run on
-// pristine origin/main before the R1 change.
+// pristine origin/main.
 // ---------------------------------------------------------------------------
 
 /** Deterministic byte pattern (identical to the golden-capture harness). */
@@ -145,6 +146,16 @@ function extractExtensionsBlock(hello: Uint8Array): Uint8Array {
     return hello.subarray(extStart, extStart + 2 + extLen);
 }
 
+/** Extract the length-prefixed cipher_suites vector from a serialized ClientHello. */
+function extractCipherSuites(hello: Uint8Array): Uint8Array {
+    let o = 4; // handshake header: type(1) + length(3)
+    o += 2 + 32; // legacy_version(2) + random(32)
+    const sidLen = hello[o] ?? 0;
+    o += 1 + sidLen;
+    const csLen = ((hello[o] ?? 0) << 8) | (hello[o + 1] ?? 0);
+    return hello.subarray(o, o + 2 + csLen); // u16 list length + suite bytes
+}
+
 /** Parse the extensions block into ordered { type, data } records. */
 function parseExtensions(buf: Uint8Array): ReadonlyArray<{ type: number; data: Uint8Array }> {
     let o = 0;
@@ -164,10 +175,10 @@ function parseExtensions(buf: Uint8Array): ReadonlyArray<{ type: number; data: U
 const toHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 
 // ---------------------------------------------------------------------------
-// 1. Byte identity — no PSK argument ⇒ byte-identical to the pre-R1 encoder.
+// 1. Byte identity — no PSK argument ⇒ byte-identical to the origin/main encoder.
 // ---------------------------------------------------------------------------
 
-describe("no-PSK ClientHello is byte-identical to the pre-R1 encoder", () => {
+describe("no-PSK ClientHello is byte-identical to the origin/main encoder", () => {
     // Captured on pristine origin/main (ff0a7cc) with the same deterministic
     // provider, config, key pairs, and random source as below.
     const GOLDEN_HEX =
@@ -304,6 +315,16 @@ describe("PSK-offering ClientHello structure", () => {
         expect(parseExtensions(extractExtensionsBlock(hello)).map((e) => e.type))
             .toContain(ExtensionType.KEY_SHARE);
     });
+
+    it("offers the byte-identical cipher-suite list with and without a PSK", () => {
+        // The list is part of the wire fingerprint, and the offer must not
+        // reorder, drop, or substitute suites: BoringSSL's cipher-list writer
+        // never consults the session (bssl:handshake_client.cc
+        // `ssl_write_client_cipher_list`), so neither does ours.
+        const withPsk = buildClientHello(goldenConfig(), goldenKeyPairs(), () => 0.0, deterministicProvider(), undefined, pskIdentity());
+        const withoutPsk = buildClientHello(goldenConfig(), goldenKeyPairs(), () => 0.0, deterministicProvider());
+        expect(toHex(extractCipherSuites(withPsk))).toBe(toHex(extractCipherSuites(withoutPsk)));
+    });
 });
 
 // ---------------------------------------------------------------------------
@@ -343,9 +364,10 @@ describe("record padding accounts for the PSK extension", () => {
         const withPsk = buildClientHello(goldenConfig(), goldenKeyPairs(), () => 0.0, deterministicProvider(), undefined, pskIdentity());
         const withoutPsk = buildClientHello(goldenConfig(), goldenKeyPairs(), () => 0.0, deterministicProvider());
         expect(withoutPsk).toHaveLength(512);
-        // Natural resumed length: 512-byte padded base without the padding
-        // body (499) + the 63-byte pre_shared_key extension (4 + 59).
-        expect(withPsk).toHaveLength(499 + 63);
+        // Natural resumed length: the 512-byte padded base without the padding
+        // body (491) + the 71-byte pre_shared_key extension (4 + 67 — the
+        // 24-byte ticket makes the extension body 67).
+        expect(withPsk).toHaveLength(491 + 71);
         expect(parseExtensions(extractExtensionsBlock(withPsk)).some((e) => e.type === ExtensionType.PADDING)).toBe(false);
     });
 });
@@ -393,14 +415,14 @@ describe("build → truncate → compute → patch round trip", () => {
     });
 
     it("rejects a binder longer than the message", () => {
-        expect(() => patchPskBinder(new Uint8Array(4), new Uint8Array(33))).toThrow(RangeError);
+        expect(() => patchPskBinder(new Uint8Array(4), new Uint8Array(33))).toThrow(TlsPskError);
     });
 
     it("rejects a ticket outside the u16 identity range", () => {
         const oversize: PskIdentity = { ...pskIdentity(), ticket: new Uint8Array(65_536) };
-        expect(() => buildPskExtensionBody(oversize)).toThrow(RangeError);
+        expect(() => buildPskExtensionBody(oversize)).toThrow(TlsPskError);
         const empty: PskIdentity = { ...pskIdentity(), ticket: new Uint8Array(0) };
-        expect(() => buildPskExtensionBody(empty)).toThrow(RangeError);
+        expect(() => buildPskExtensionBody(empty)).toThrow(TlsPskError);
     });
 });
 

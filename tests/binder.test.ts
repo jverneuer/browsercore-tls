@@ -1,5 +1,5 @@
 /**
- * PSK binder tests (RFC 8446 §4.2.11.2) — R1 of session resumption.
+ * PSK binder tests (RFC 8446 §4.2.11.2).
  *
  * The oracle is INDEPENDENT of src/: the expected binder is computed twice —
  * (1) live in this file with a self-contained `node:crypto` re-implementation
@@ -20,6 +20,7 @@ import { describe, it, expect } from "vitest";
 import { createHash, createHmac } from "node:crypto";
 import { createTestCryptoProvider } from "./test-helpers.js";
 import { computePskBinder, truncateClientHelloForBinder, binderWireTailLength } from "../src/session/binder.js";
+import { TlsPskError } from "../src/errors.js";
 import { buildClientHello } from "../src/handshake/client-hello.js";
 import { ExtensionType } from "../src/extensions/extensions.js";
 import { TLS_1_3 } from "../src/types.js";
@@ -251,6 +252,6 @@ describe("truncateClientHelloForBinder — the hashed range is the CH up to the 
     });
 
     it("throws when the message is shorter than the binder tail", () => {
-        expect(() => truncateClientHelloForBinder(new Uint8Array(10), "SHA-256")).toThrow(RangeError);
+        expect(() => truncateClientHelloForBinder(new Uint8Array(10), "SHA-256")).toThrow(TlsPskError);
     });
 });

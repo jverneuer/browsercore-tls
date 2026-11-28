@@ -34,6 +34,7 @@
  */
 
 import type { CryptoProvider, HashId } from "@browsercore/contracts";
+import { TlsPskError } from "../errors.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { transcriptHash } from "../connection/key-exchange.js";
 
@@ -64,7 +65,7 @@ export function binderWireTailLength(hash: HashId): number {
 export function truncateClientHelloForBinder(clientHello: Uint8Array, hash: HashId): Uint8Array {
     const tail = binderWireTailLength(hash);
     if (clientHello.length < tail) {
-        throw new RangeError(`ClientHello (${clientHello.length}B) shorter than the binder tail (${tail}B)`);
+        throw new TlsPskError(`ClientHello (${clientHello.length}B) shorter than the binder tail (${tail}B)`);
     }
     return clientHello.subarray(0, clientHello.length - tail);
 }
