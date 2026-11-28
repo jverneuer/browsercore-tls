@@ -29,7 +29,7 @@ import {
     pemToDer,
 } from "../src/certificates/certificates.js";
 import type { Certificate, CertificateChain, TrustAnchor } from "../src/certificates/certificates.js";
-import { TlsHandshakeError } from "../src/errors.js";
+import { TlsHandshakeError, TlsMalformedExtensionError } from "../src/errors.js";
 
 // ---------------------------------------------------------------------------
 // Minimal ASN.1 encoding helpers (test-only).
@@ -442,39 +442,43 @@ describe("extensions block parser errors", () => {
         expect(() => parseCertificate(der)).toThrow(/expected extnValue OCTET STRING/);
     });
 
-    it("parses a SAN extension whose value is not a SEQUENCE (empty result)", () => {
-        // SAN (2.5.29.17) whose unwrapped value is an INTEGER — parseSubjectAltNames
-        // returns [] and the parser falls back to the CN.
+    it("rejects a SAN extension whose value is not a SEQUENCE (Part B parity)", () => {
+        // SAN (2.5.29.17) whose unwrapped value is an INTEGER: BoringSSL's
+        // GeneralNames::Create fails (kFailedParsingSubjectAltName) and
+        // ParsedCertificate::Create rejects the certificate — critical or
+        // not. The old lenient empty-list result was the reviewer's finding
+        // (this package LOOSER than Chrome on malformed non-critical values).
         const san = wrapSequenceOf(wrapOid("2.5.29.17"), wrapTag(0x04, wrapInteger(new Uint8Array([0x00]))));
         const tail = tailWith(wrapSequence(san));
         const { der } = makeCertWithTail("san-test.example.com", tail);
-        const cert = parseCertificate(der);
-        // No valid SAN DNS names, so it falls back to the CN.
-        expect(cert.subjectAltNames).toEqual([]);
-        expect(cert.commonName).toBe("san-test.example.com");
+        expect(() => parseCertificate(der)).toThrow(/expected GeneralNames SEQUENCE/);
     });
 
-    it("parses a KeyUsage extension whose BIT STRING content is too short", () => {
-        // KeyUsage (2.5.29.15) whose unwrapped value is a BIT STRING with only the
-        // unused-bits byte (content.length < 2) -> both flags false.
+    it("rejects a KeyUsage extension whose BIT STRING is all zero (Part B parity)", () => {
+        // KeyUsage (2.5.29.15) whose unwrapped value is a BIT STRING with only
+        // the unused-bits byte: an EMPTY, all-zero BIT STRING — RFC 5280
+        // §4.2.1.3 requires at least one asserted bit and BoringSSL's
+        // ParseKeyUsage fails the certificate (kFailedParsingKeyUsage).
         const inner = wrapTag(0x03, new Uint8Array([0x00])); // BIT STRING, 1 byte content
         const ext = wrapSequenceOf(wrapOid("2.5.29.15"), wrapTag(0x04, inner));
         const tail = tailWith(wrapSequence(ext));
         const { der } = makeCertWithTail("example.com", tail);
-        const cert = parseCertificate(der);
-        expect(cert.keyUsageDigitalSignature).toBe(false);
-        expect(cert.keyUsageKeyEncipherment).toBe(false);
+        expect(() => parseCertificate(der)).toThrow(/all zero/);
     });
 
-    it("parses a BasicConstraints extension whose value is not a SEQUENCE", () => {
-        // BasicConstraints (2.5.29.19) whose unwrapped value is an INTEGER ->
-        // parseBasicConstraints returns false.
+    it("rejects a BasicConstraints extension whose value is not a SEQUENCE (Part B parity)", () => {
+        // BasicConstraints (2.5.29.19) whose unwrapped value is an INTEGER:
+        // BoringSSL's ParseBasicConstraints fails (kFailedParsingBasic
+        // Constraints) and ParsedCertificate::Create rejects the certificate
+        // — critical or not. The old lenient isCa=false result was the
+        // reviewer's finding (LOOSER than Chrome on malformed non-critical
+        // values).
         const inner = wrapInteger(new Uint8Array([0x00]));
         const ext = wrapSequenceOf(wrapOid("2.5.29.19"), wrapTag(0x04, inner));
         const tail = tailWith(wrapSequence(ext));
         const { der } = makeCertWithTail("example.com", tail);
-        const cert = parseCertificate(der);
-        expect(cert.isCa).toBe(false);
+        expect(() => parseCertificate(der)).toThrow(TlsMalformedExtensionError);
+        expect(() => parseCertificate(der)).toThrow(/expected a single SEQUENCE/);
     });
 
     it("parses a BasicConstraints extension with no BOOLEAN (cA absent)", () => {

@@ -11,7 +11,7 @@
  */
 
 import { readTlv } from "./der.js";
-import { TlsHandshakeError } from "../errors.js";
+import { TlsMalformedExtensionError } from "../errors.js";
 
 /**
  * keyUsage BIT STRING bit position of keyCertSign (RFC 5280 §4.2.1.3):
@@ -44,67 +44,68 @@ export function hasKeyUsageBit(value: Uint8Array, bitIndex: number): boolean {
 }
 
 /**
- * Parse BasicConstraints (unwrapped extnValue: SEQUENCE { cA BOOLEAN DEFAULT
- * FALSE, pathLenConstraint INTEGER? }) and return the pathLenConstraint, or
- * null when it is absent.
+ * Parse the pathLenConstraint INTEGER element (RFC 5280 §4.2.1.9,
+ * `intTlv` already read inside the BasicConstraints SEQUENCE) under
+ * BoringSSL der::ParseUint8's rule — the same test ParseBasicConstraints
+ * applies at certificate-parse time, whose failure rejects the whole
+ * certificate (kFailedParsingBasicConstraints): the INTEGER must be
+ * non-negative (no high-bit-set leading byte), minimally encoded (a leading
+ * 0x00 is allowed only before a byte with the high bit set), and its value
+ * must fit one unsigned byte (≤ 255).
  *
- * Lenient about structurally odd extension VALUES (non-SEQUENCE content,
- * no INTEGER element, an over-long INTEGER all yield null — "no usable
- * constraint"). A sign-violating or NON-MINIMAL INTEGER, however, is a
- * malformed certificate and THROWS a typed error: RFC 5280 §4.2.1.9 defines
- * pathLenConstraint as a non-negative INTEGER, so a negative value (DER
- * two's-complement, high bit of the first content byte set) or a redundant
- * padding octet (the non-minimal encodings BoringSSL also rejects) cannot be
- * interpreted as "no constraint" — silently ignoring them would turn a
- * malformed constraint into an unlimited one.
+ * Returns the constraint value, or null when the element is absent. Throws
+ * the typed malformed-extension error otherwise.
  */
-export function parsePathLenConstraint(value: Uint8Array): number | null {
-    const seq = readTlv(value, 0);
-    if (seq.tag !== 0x30) {
-        return null;
+export function parsePathLenConstraint(
+    value: Uint8Array,
+    intTlv: { tag: number; valueStart: number; end: number },
+    extensionOid: string,
+): number | null {
+    const content = value.subarray(intTlv.valueStart, intTlv.end);
+    const first = content[0];
+    if (first === undefined) {
+        throw new TlsMalformedExtensionError(
+            extensionOid,
+            "pathLenConstraint INTEGER has no content bytes (der::ParseUint8)",
+        );
     }
-    let o = seq.valueStart;
-    while (o < seq.end) {
-        const element = readTlv(value, o);
-        if (element.tag === 0x02) {
-            // INTEGER: big-endian two's complement; a pathLenConstraint is
-            // always non-negative (0..MAX) and fits in a few bytes.
-            const content = value.subarray(element.valueStart, element.end);
-            if (content.length === 0 || content.length > 4) {
-                return null;
-            }
-            const first = content[0];
-            if (first === undefined) {
-                return null;
-            }
-            if ((first & 0x80) !== 0) {
-                // High bit of the first byte set: a negative two's-complement
-                // INTEGER — never a valid pathLenConstraint.
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error("malformed BasicConstraints pathLenConstraint: negative INTEGER"),
-                });
-            }
-            if (content.length > 1) {
-                const second = content[1] ?? 0;
-                if (first === 0x00 && (second & 0x80) === 0) {
-                    // Redundant positive padding: DER requires the minimal
-                    // encoding (02 02 00 05 is not a valid encoding of 5).
-                    throw new TlsHandshakeError("certificate", {
-                        cause: new Error("malformed BasicConstraints pathLenConstraint: non-minimal INTEGER encoding"),
-                    });
-                }
-            }
-            let decoded = 0;
-            // Iteration over the slice yields plain numbers — no
-            // noUncheckedIndexedAccess branch, and the bounds are validated by
-            // readTlv above.
-            for (const byte of content) {
-                decoded = (decoded << 8) | byte;
-            }
-            return decoded;
+    if ((first & 0x80) !== 0) {
+        // High bit of the first byte set: a negative two's-complement
+        // INTEGER — never a valid pathLenConstraint.
+        throw new TlsMalformedExtensionError(
+            extensionOid,
+            "pathLenConstraint must be a non-negative INTEGER; the leading byte makes it negative (der::ParseUint8)",
+        );
+    }
+    if (content.length === 1) {
+        return first;
+    }
+    const second = content[1] ?? 0;
+    if (first === 0x00) {
+        // Padded form: DER minimality permits the 0x00 only when the next
+        // byte's high bit is set (otherwise the padding octet is redundant —
+        // CBS_is_valid_asn1_integer rejects it, so der::ParseUint8 does too).
+        if ((second & 0x80) === 0) {
+            throw new TlsMalformedExtensionError(
+                extensionOid,
+                "pathLenConstraint INTEGER is not minimally encoded (a leading 0x00 is only valid before a byte with the high bit set)",
+            );
         }
-        // The cA BOOLEAN (or anything unexpected) precedes the INTEGER — walk on.
-        o = element.end;
+        if (content.length > 2) {
+            // [0x00, 0x80, ...] — the value is ≥ 2^15, far above one byte.
+            throw new TlsMalformedExtensionError(
+                extensionOid,
+                "pathLenConstraint must fit one unsigned byte — der::ParseUint8 (ParseUint64) rejects values above 255",
+            );
+        }
+        // [0x00, 0x80..0xFF] — the two's-complement leading zero makes the
+        // value the unsigned second byte (128..255).
+        return second;
     }
-    return null;
+    // first in 0x01..0x7F with ≥ 2 content bytes: a minimal encoding whose
+    // value is ≥ 256 — above the uint8 range ParseUint8 accepts.
+    throw new TlsMalformedExtensionError(
+        extensionOid,
+        "pathLenConstraint must fit one unsigned byte — der::ParseUint8 (ParseUint64) rejects values above 255",
+    );
 }

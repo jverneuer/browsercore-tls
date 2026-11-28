@@ -273,7 +273,7 @@ describe("parseCertificateDetails — the fields path building consumes", () => 
         // (BoringSSL rejects the same encodings in PSS parameters).
         const inner = derWrap(0x30, derWrap(0x02, new Uint8Array([0x00, 0x05])));
         expect(() => parseCertificateDetails(handBuiltCaWithBasicConstraints(inner)))
-            .toThrowError(/non-minimal INTEGER/);
+            .toThrowError(/not minimally encoded/);
     });
 });
 

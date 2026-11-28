@@ -102,7 +102,50 @@ export type CertificateFailureReason =
      * kEkuLacksServerAuth), the policy Chromium 140 enforces. A missing EKU
      * EXTENSION is accepted; the message names the certificate.
      */
-    | "missing-server-auth-eku";
+    | "missing-server-auth-eku"
+    /**
+     * A path certificate violates the nameConstraints extension of a
+     * certificate ABOVE it on the path (RFC 5280 §4.2.1.10; BoringSSL
+     * `NameConstraints::IsPermittedCert` → `kNotPermittedByNameConstraints`
+     * / `kTooManyNameConstraintChecks`, both SEVERITY_HIGH). The message
+     * names the constrained certificate (wire index + issuer DN), the
+     * constraint-holding certificate, and the offending name; the thrown
+     * error's `details.nameConstraint` carries the discriminated outcome
+     * (`excluded` matched an excludedSubtrees entry, `not-permitted` matched
+     * no permittedSubtrees entry, `unsupported-name-form` is the critical
+     * constraint on a name form this verifier does not process,
+     * `subject-email-unreadable` the subject emailAddress that cannot be
+     * parsed under an rfc822Name constraint, `too-many-checks` the DoS
+     * guard at 2^20 name/constraint pairs). Constraints never apply to the
+     * certificate that carries them; the leaf's own nameConstraints apply to
+     * nothing (nothing follows it).
+     */
+    | "name-constraint-violation";
+
+/**
+ * A certificate carries a KNOWN extension whose VALUE is structurally
+ * malformed (RFC 5280 §4.2 extension syntax; BoringSSL parses these values
+ * unconditionally in `ParsedCertificate::Create` — critical or not — and a
+ * failed parse rejects the whole certificate: `kFailedParsingBasicConstraints`,
+ * `kFailedParsingKeyUsage`, `kFailedParsingSubjectAltName`,
+ * `kFailedParsingNameConstraints`, `kFailedParsingAia`, `kFailedParsingPolicies`,
+ * `kFailedParsingPolicyConstraints`, `kFailedParsingPolicyMappings`,
+ * `kFailedParsingInhibitAnyPolicy`, `kFailedParsingSubjectKeyIdentifier`,
+ * `kFailedParsingAuthorityKeyIdentifier`).
+ *
+ * A SUBCLASS of TlsHandshakeError (phase "certificate") so the existing
+ * phase-based alert mapping keeps working; `extensionOid` names the offending
+ * extension so callers can match without parsing the message.
+ */
+export class TlsMalformedExtensionError extends TlsHandshakeError {
+    public readonly extensionOid: string;
+
+    constructor(extensionOid: string, message: string) {
+        super("certificate", { cause: new Error(`${extensionOid}: ${message}`) });
+        this.name = "TlsMalformedExtensionError";
+        this.extensionOid = extensionOid;
+    }
+}
 
 /**
  * Certificate validation failed for a specific, typed reason (RFC 5280 §6.1
@@ -112,11 +155,23 @@ export type CertificateFailureReason =
  * `kind` stays the inherited "TlsHandshakeError" (the base pins the literal
  * type; every handshake-phase failure IS a TlsHandshakeError) — `reason` is
  * the discriminator callers match on, via instanceof TlsCertificateError.
+ *
+ * `details` carries the structured outcome payload where one exists — for
+ * `name-constraint-violation` it holds `nameConstraint`, the discriminated
+ * BoringSSL outcome object (kind excluded / not-permitted /
+ * unsupported-name-form / subject-email-unreadable / too-many-checks plus the
+ * offending form and name) — so callers can match on it without parsing
+ * messages. Reasons without a payload carry `{}`.
  */
 export class TlsCertificateError extends TlsHandshakeError {
     public readonly reason: CertificateFailureReason;
+    public readonly details: Record<string, unknown>;
 
-    constructor(reason: CertificateFailureReason, message: string, options?: { cause?: Error }) {
+    constructor(
+        reason: CertificateFailureReason,
+        message: string,
+        options?: { cause?: Error; details?: Record<string, unknown> | undefined },
+    ) {
         // The detail message becomes the cause so TlsHandshakeError renders it
         // into the standard "TLS handshake failed during certificate: …"
         // message AND programmatic access to `.cause.message` stays uniform
@@ -125,6 +180,7 @@ export class TlsCertificateError extends TlsHandshakeError {
         super("certificate", { cause });
         this.name = "TlsCertificateError";
         this.reason = reason;
+        this.details = options?.details ?? {};
     }
 }
 
