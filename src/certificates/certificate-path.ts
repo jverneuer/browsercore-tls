@@ -236,8 +236,8 @@ function validateBuiltPath(
     now: number,
 ): PathCheckFailure | undefined {
     return (
-        pathValidityWindowError(path, anchor, now) ??
-        pathCaConstraintsError(path, anchor) ??
+        pathValidityWindowError(path, now) ??
+        pathCaConstraintsError(path) ??
         pathLengthConstraintsError(path, anchor)
     );
 }
@@ -410,24 +410,21 @@ export function buildCertificatePath(
 }
 
 /**
- * Validity window for every certificate the path VERIFIES: the leaf and each
- * intermediate (RFC 5280 §6.1.2 (a)/(b) + §6.1.3). Trust anchors are
- * deliberately exempt: an anchor is trusted a priori and is not part of the
- * certified path per RFC 5280 §6.1, so its own expiry is never checked (old
- * pinned roots outlive their notAfter all the time). The exemption is applied
- * by object identity: when a pinned anchor sits at the top of the built path,
- * that certificate IS the anchor and skips the window check.
+ * Validity window for EVERY certificate on the built path (RFC 5280 §6.1.2
+ * (a)/(b) + §6.1.3) — including a pinned leaf: the path's certificates come
+ * from the wire, and the wire target's validity is checked unconditionally
+ * (BoringSSL's verify_certificate_chain does the same for a directly trusted
+ * leaf). The trust anchor itself is never part of the built path when it acts
+ * as the ISSUER of the top certificate, so its own expiry is never checked
+ * (old roots outlive their notAfter all the time); there is deliberately no
+ * object-identity shortcut here — whether the pinned match reuses the same
+ * parsed object or a second parse of the same DER, the outcome is identical.
  */
 export function pathValidityWindowError(
     path: readonly ParsedCertificate[],
-    anchor: TrustAnchor,
     now: number,
 ): PathCheckFailure | undefined {
     for (const [index, cert] of path.entries()) {
-        if (cert === anchor) {
-            // The anchor is trusted a priori — not part of the certified path.
-            continue;
-        }
         const window = `(valid ${new Date(cert.notBefore * 1000).toISOString()}..${new Date(cert.notAfter * 1000).toISOString()}, now ${new Date(now * 1000).toISOString()})`;
         if (now < cert.notBefore) {
             return {
@@ -446,8 +443,8 @@ export function pathValidityWindowError(
 }
 
 /** Throwing wrapper around {@link pathValidityWindowError} (see it for the WHY). */
-export function checkPathValidityWindow(path: readonly ParsedCertificate[], anchor: TrustAnchor, now: number): void {
-    const failure = pathValidityWindowError(path, anchor, now);
+export function checkPathValidityWindow(path: readonly ParsedCertificate[], now: number): void {
+    const failure = pathValidityWindowError(path, now);
     if (failure !== undefined) {
         throw new TlsCertificateError(failure.reason, failure.message);
     }
@@ -459,18 +456,18 @@ export function checkPathValidityWindow(path: readonly ParsedCertificate[], anch
  * basicConstraints cA=TRUE, and when it carries a keyUsage extension, that
  * extension must assert keyCertSign. Absence of the keyUsage EXTENSION is
  * tolerated (RFC 5280 makes it optional); absence of the cA flag is not. The
- * anchor is exempt from both: it is trusted a priori (a legacy root without
- * basicConstraints or without keyCertSign must still verify paths under it) —
- * including a pinned anchor at the top of the path (object identity).
+ * anchor is exempt because it is trusted a priori AND never part of the built
+ * path when it acts as the issuer of the top certificate (a legacy root
+ * without basicConstraints or keyCertSign must still verify paths under it);
+ * a WIRE certificate that merely matches an anchor by DN+SPKI is checked like
+ * any other intermediate.
  */
 export function pathCaConstraintsError(
     path: readonly ParsedCertificate[],
-    anchor: TrustAnchor,
 ): PathCheckFailure | undefined {
     for (const [index, cert] of path.entries()) {
-        if (index === 0 || cert === anchor) {
-            // The leaf is the end-entity and the anchor is a priori trusted —
-            // neither need be a CA.
+        if (index === 0) {
+            // The leaf is the end-entity — it need not be a CA.
             continue;
         }
         if (!cert.isCa) {
@@ -490,8 +487,8 @@ export function pathCaConstraintsError(
 }
 
 /** Throwing wrapper around {@link pathCaConstraintsError} (see it for the WHY). */
-export function checkPathCaConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
-    const failure = pathCaConstraintsError(path, anchor);
+export function checkPathCaConstraints(path: readonly ParsedCertificate[]): void {
+    const failure = pathCaConstraintsError(path);
     if (failure !== undefined) {
         throw new TlsCertificateError(failure.reason, failure.message);
     }
@@ -506,9 +503,12 @@ export function checkPathCaConstraints(path: readonly ParsedCertificate[], ancho
  * constraint; the anchor's own status is a priori trusted, but its constraint
  * is a delegation LIMIT on the certificates below it). RFC 5280 counts
  * non-self-issued certificates only; our `selfSigned` flag (subject DN bytes
- * equal issuer DN bytes) is exactly the subject==issuer test. A pinned anchor
- * at the top of the path (object identity) is exempt: it is the anchor, not a
- * path intermediate.
+ * equal issuer DN bytes) is exactly the subject==issuer test. The counting
+ * loop skips `anchor` by POSITION (the certificate in anchor position is the
+ * issuer, never one of the intermediates it constrains) — a WIRE certificate
+ * that merely matches the anchor by DN+SPKI is counted like any other
+ * intermediate, so the outcome does not depend on whether the pinned match
+ * reused the same parsed object.
  */
 export function pathLengthConstraintsError(
     path: readonly ParsedCertificate[],

@@ -635,36 +635,53 @@ describe("checkPathValidityWindow", () => {
         if (built.kind !== "anchored") {
             return;
         }
-        expect(() => checkPathValidityWindow(built.path, built.anchor, NOW)).not.toThrow();
+        expect(() => checkPathValidityWindow(built.path, NOW)).not.toThrow();
     });
 
-    it("exempts the anchor from the validity window (RFC 5280 §6.1: a priori trust)", () => {
+    it("never checks the anchor, and always checks every wire certificate", () => {
         // The expired-anchor fixture: root expired in 2021, intermediate and
-        // leaf fully valid. The built path's certificates are checked; the
-        // anchor object is skipped by identity.
+        // leaf fully valid. The anchor acts as the ISSUER and is never part
+        // of the built path, so its expiry is never checked — while every
+        // wire certificate is, unconditionally (BoringSSL checks the target's
+        // validity even for a directly trusted leaf).
         const expiredAnchor = parsed("expired-anchor", "ca.pem");
         const intermediate = parsed("expired-anchor", "intermediate.pem");
         const leaf = parsed("expired-anchor", "leaf.pem");
         expect(expiredAnchor.notAfter).toBeLessThan(NOW);
-        // Directly: no throw even though the ANCHOR is long expired.
-        expect(() => checkPathValidityWindow([leaf, intermediate], expiredAnchor, NOW)).not.toThrow();
-        // The mirror: the same shape with a NON-expired anchor also passes.
-        expect(() => checkPathValidityWindow([leaf, intermediate], parsed("unrelated-ca", "ca.pem"), NOW)).not.toThrow();
-        // And an expired INTERMEDIATE still fails.
+        // The anchor is long expired, but it is not a path certificate: no throw.
+        expect(() => checkPathValidityWindow([leaf, intermediate], NOW)).not.toThrow();
+        // An expired INTERMEDIATE (a wire certificate) still fails.
         const expiredIntermediate = parsed("expired-intermediate", "intermediate.pem");
         const validLeaf = parsed("expired-intermediate", "leaf.pem");
-        expect(() =>
-            checkPathValidityWindow([validLeaf, expiredIntermediate], parsed("expired-intermediate", "ca.pem"), NOW),
-        ).toThrowError(TlsCertificateError);
+        expect(() => checkPathValidityWindow([validLeaf, expiredIntermediate], NOW)).toThrowError(TlsCertificateError);
+    });
+
+    it("checks a PINNED leaf's validity: an expired pinned leaf fails with expired", () => {
+        // A pinned leaf is anchored WITHOUT a signature check, but it came
+        // from the wire — its validity window applies. Regression for the
+        // object-identity shortcut: the outcome must not depend on whether
+        // the pinned match reused the same parsed object or a second parse.
+        const expiredPinned = parsed("expired-anchor", "ca.pem"); // expired 2021, self-signed CA
+        expect(expiredPinned.selfSigned).toBe(true);
+        // Same parsed object as leaf and anchor:
+        expect(() => checkPathValidityWindow([expiredPinned], NOW)).toThrowError(TlsCertificateError);
+        // Two separate parses of the same DER: identical outcome.
+        const leafAgain = parseCertificateDetails(pemToDer(readFileSync(`${FIXTURES}expired-anchor/ca.pem`, "utf8")));
+        expect(() => checkPathValidityWindow([leafAgain], NOW)).toThrowError(TlsCertificateError);
+        try {
+            checkPathValidityWindow([expiredPinned], NOW);
+        } catch (e) {
+            const err = e as TlsCertificateError;
+            expect(err.reason).toBe("expired");
+        }
     });
 
     it("rejects an expired certificate with reason expired, naming it", () => {
         const expiredIntermediate = parsed("expired-intermediate", "intermediate.pem");
         const leaf = parsed("expired-intermediate", "leaf.pem");
-        const anchor = parsed("expired-intermediate", "ca.pem");
-        expect(() => checkPathValidityWindow([leaf, expiredIntermediate], anchor, NOW)).toThrowError(TlsCertificateError);
+        expect(() => checkPathValidityWindow([leaf, expiredIntermediate], NOW)).toThrowError(TlsCertificateError);
         try {
-            checkPathValidityWindow([leaf, expiredIntermediate], anchor, NOW);
+            checkPathValidityWindow([leaf, expiredIntermediate], NOW);
         } catch (e) {
             const err = e as TlsCertificateError;
             expect(err.reason).toBe("expired");
@@ -677,11 +694,10 @@ describe("checkPathValidityWindow", () => {
         // 2020 sits before the fixture's notBefore (fixtures are generated in
         // 2026 with 100-year validity).
         const leaf = parsed("rsa-pkcs1-sha256", "chain-leaf.pem");
-        const anchor = parsed("rsa-pkcs1-sha256", "ca.pem");
-        expect(() => checkPathValidityWindow([leaf], anchor, Math.floor(Date.UTC(2020, 0, 1) / 1000)))
+        expect(() => checkPathValidityWindow([leaf], Math.floor(Date.UTC(2020, 0, 1) / 1000)))
             .toThrowError(TlsCertificateError);
         try {
-            checkPathValidityWindow([leaf], anchor, Math.floor(Date.UTC(2020, 0, 1) / 1000));
+            checkPathValidityWindow([leaf], Math.floor(Date.UTC(2020, 0, 1) / 1000));
         } catch (e) {
             const err = e as TlsCertificateError;
             expect(err.reason).toBe("not-yet-valid");
@@ -695,26 +711,29 @@ describe("checkPathCaConstraints", () => {
         const intermediate = parsed("rsa-pkcs1-sha256", "intermediate.pem");
         const leaf = parsed("rsa-pkcs1-sha256", "chain-leaf.pem");
         // The leaf carries keyUsage WITHOUT keyCertSign — legal at index 0.
-        expect(() => checkPathCaConstraints([leaf, intermediate], parsed("rsa-pkcs1-sha256", "ca.pem"))).not.toThrow();
+        expect(() => checkPathCaConstraints([leaf, intermediate])).not.toThrow();
     });
 
-    it("exempts a pinned anchor sitting at the top of the path", () => {
-        // The pinned certificate plays the anchor role — trusted a priori —
-        // even though it is also the path's last certificate. It carries leaf
-        // extensions (no basicConstraints) and must still pass when compared
-        // by identity to the anchor.
-        const pinned = parsed("pinned", "cert.pem");
-        expect(pinned.isCa).toBe(false);
-        expect(() => checkPathCaConstraints([pinned], pinned)).not.toThrow();
+    it("checks a wire certificate at the top of the path like any intermediate", () => {
+        // A self-signed certificate that arrives ON THE WIRE and matches an
+        // anchor by DN+SPKI sits in INTERMEDIATE position when it is above the
+        // leaf — no object-identity exemption (the anchor exemption belongs to
+        // the anchor POSITION: the parsed anchor object, which is never part
+        // of the built path). The pinned cert carries leaf extensions (no
+        // basicConstraints), so a chain [leaf, pinnedWire] fails not-a-ca
+        // regardless of any anchor it may equal.
+        const leaf = parsed("pinned", "cert.pem");
+        const pinnedWire = parseCertificateDetails(pemToDer(readFileSync(`${FIXTURES}pinned/cert.pem`, "utf8")));
+        expect(pinnedWire.isCa).toBe(false);
+        expect(() => checkPathCaConstraints([leaf, pinnedWire])).toThrowError(TlsCertificateError);
     });
 
     it("rejects an intermediate without basicConstraints cA (not-a-ca)", () => {
         const badIntermediate = parsed("no-ca-intermediate", "intermediate.pem");
         const leaf = parsed("no-ca-intermediate", "leaf.pem");
-        const anchor = parsed("no-ca-intermediate", "ca.pem");
-        expect(() => checkPathCaConstraints([leaf, badIntermediate], anchor)).toThrowError(TlsCertificateError);
+        expect(() => checkPathCaConstraints([leaf, badIntermediate])).toThrowError(TlsCertificateError);
         try {
-            checkPathCaConstraints([leaf, badIntermediate], anchor);
+            checkPathCaConstraints([leaf, badIntermediate]);
         } catch (e) {
             const err = e as TlsCertificateError;
             expect(err.reason).toBe("not-a-ca");
@@ -725,12 +744,11 @@ describe("checkPathCaConstraints", () => {
     it("rejects an intermediate whose keyUsage lacks keyCertSign (missing-key-cert-sign)", () => {
         const badIntermediate = parsed("no-keycertsign", "intermediate.pem");
         const leaf = parsed("no-keycertsign", "leaf.pem");
-        const anchor = parsed("no-keycertsign", "ca.pem");
         expect(badIntermediate.isCa).toBe(true);
         expect(badIntermediate.keyUsagePresent).toBe(true);
         expect(badIntermediate.keyUsageKeyCertSign).toBe(false);
         try {
-            checkPathCaConstraints([leaf, badIntermediate], anchor);
+            checkPathCaConstraints([leaf, badIntermediate]);
             expect.fail("should have thrown");
         } catch (e) {
             const err = e as TlsCertificateError;
@@ -748,9 +766,7 @@ describe("checkPathCaConstraints", () => {
             .find((cert) => !cert.keyUsagePresent && cert.isCa);
         expect(noKeyUsageRoot).toBeDefined();
         const leaf = parsed("pinned", "cert.pem");
-        expect(() =>
-            checkPathCaConstraints([leaf, noKeyUsageRoot as ParsedCertificate], parsed("unrelated-ca", "ca.pem")),
-        ).not.toThrow();
+        expect(() => checkPathCaConstraints([leaf, noKeyUsageRoot as ParsedCertificate])).not.toThrow();
     });
 });
 
@@ -820,6 +836,44 @@ describe("checkPathLengthConstraints", () => {
         const pinned = parsed("pinned", "cert.pem"); // self-signed
         const leaf = parsed("pinned", "cert.pem");
         expect(() => checkPathLengthConstraints([leaf], pinned)).not.toThrow();
+    });
+});
+
+describe("pinned outcomes are object-identity independent", () => {
+    // The pinned identity match must behave identically whether the SAME
+    // parsed object is used as leaf and anchor or two separate parses of the
+    // same DER — no object-identity shortcut may leak into the outcome. A
+    // valid pinned leaf anchors with ZERO signature verifications (identity,
+    // not a verified edge); an expired pinned leaf fails with `expired`
+    // because wire certificates are always validity-checked.
+    it("anchors a valid pinned leaf with zero verifications, both identity shapes", () => {
+        const pinned = parsed("pinned", "cert.pem");
+        const pinnedAgain = parseCertificateDetails(pemToDer(readFileSync(`${FIXTURES}pinned/cert.pem`, "utf8")));
+        for (const anchor of [pinned, pinnedAgain]) {
+            const { provider, count } = countingProvider();
+            const result = buildCertificatePath({ leaf: pinned, intermediates: [] }, [anchor], provider, NOW);
+            expect(result.kind).toBe("anchored");
+            if (result.kind === "anchored") {
+                expect(result.path).toHaveLength(1);
+                expect(result.path[0]).toBe(pinned);
+            }
+            expect(count()).toBe(0);
+        }
+    });
+
+    it("fails an expired pinned leaf with expired, both identity shapes", () => {
+        // expired-anchor/ca.pem: self-signed, expired 2021.
+        const expired = parsed("expired-anchor", "ca.pem");
+        const expiredAgain = parseCertificateDetails(pemToDer(readFileSync(`${FIXTURES}expired-anchor/ca.pem`, "utf8")));
+        for (const anchor of [expired, expiredAgain]) {
+            const result = buildCertificatePath({ leaf: expired, intermediates: [] }, [anchor], crypto, NOW);
+            expect(result.kind).toBe("unanchored");
+            if (result.kind !== "unanchored") {
+                return;
+            }
+            expect(result.reason).toBe("expired");
+            expect(result.certificateIndex).toBe(0);
+        }
     });
 });
 
