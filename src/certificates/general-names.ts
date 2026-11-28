@@ -189,7 +189,7 @@ export function parseGeneralName(
             // BoringSSL's kSupportedNameTypes either.
             return undefined;
         default:
-            malformed(
+            return malformed(
                 oid,
                 `unknown GeneralName tag 0x${tag.toString(16)} — BoringSSL kUnknownGeneralNameType ` +
                     "rejects the certificate at parse time",

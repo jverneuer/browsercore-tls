@@ -22,8 +22,8 @@
  *   - authorityInfoAccess — ParseAuthorityInfoAccessURIs: SEQUENCE SIZE
  *     (1..MAX) OF AccessDescription { accessMethod OID, accessLocation
  *     GeneralName }, nothing trailing. The accessLocation is read with
- *     ReadRawTLV — ANY well-formed TLV tag is accepted (parse_certificate.cc
- *     813); only a uniformResourceIdentifier [6] location gets the ASCII
+     *     ReadRawTLV — ANY well-formed TLV tag is accepted (parse_certificate.cc
+     *     851-852); only a uniformResourceIdentifier [6] location gets the ASCII
  *     check (:886-891), and other tags are simply never retained.
  *   - certificatePolicies — ParseCertificatePoliciesExtensionOids with
  *     fail_parsing_unknown_qualifier_oids = FALSE (the parse-time call):
@@ -140,7 +140,7 @@ export const AD_CA_ISSUERS_OID = "1.3.6.1.5.5.7.48.2";
  * AccessDescription { accessMethod OBJECT IDENTIFIER, accessLocation
  * GeneralName } — each AccessDescription exactly two elements; the
  * accessLocation is read with ReadRawTLV, so ANY well-formed TLV tag is
- * accepted (parse_certificate.cc:813 — ParseAuthorityInfoAccess retains the
+     * accepted (parse_certificate.cc:851-852 — ParseAuthorityInfoAccess retains the
  * raw TLV and ParseAuthorityInfoAccessURIs only inspects it when the tag is
  * uniformResourceIdentifier [6], which must be ASCII, :886-891).
  */
