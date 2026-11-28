@@ -69,12 +69,29 @@
 #                              Chrome ignores it when an EKU extension is
 #                              present — the script does not openssl-verify it.
 #   nameconstraints-critical/  leaf with critical nameConstraints (permitted
-#                              DNS:example.com, matching its SAN): openssl
-#                              PROCESSES name constraints and accepts; this
-#                              verifier rejects per RFC 5280 §4.2 until the
-#                              name-constraints subset lands. The acceptance
-#                              by openssl is asserted to document the
-#                              divergence.
+#                              DNS:example.com, matching its SAN): both
+#                              openssl and this verifier PROCESS name
+#                              constraints and accept (the verifier enforces
+#                              them per BoringSSL pki/name_constraints.cc;
+#                              gen_nameconstraints_critical asserts the
+#                              openssl acceptance).
+#   name-constraints/          the name-constraint chain fixtures
+#                              (tests/name-constraints-chains.test.ts): ONE
+#                              root CA (nc-root.example), one
+#                              constraint-carrying certificate per shape
+#                              (intermediates, two constrained ROOT anchors, a
+#                              self-issued intermediate), and a leaf per
+#                              pairing (subject /CN=example.com, one shared
+#                              throwaway leaf key). Every committed file comes
+#                              from gen_name_constraints below — fixed
+#                              serials, fixed subjects/extensions, 100-year
+#                              validity; fresh keys per run. The NC-VERDICT
+#                              records in that function pin openssl's verdict
+#                              (`openssl verify -attime 2524608000`) for
+#                              every pairing the chains test asserts, alongside
+#                              the Chrome verdict — the five divergences are
+#                              the documented ones, and the generator fails
+#                              loudly if openssl's verdict changes.
 #   eku/                       root → intermediate (NO EKU) → leaf in six EKU
 #                              variants (serverAuth [ok], anyExtendedKeyUsage
 #                              [ok], serverAuth+clientAuth [ok], clientAuth
@@ -1075,12 +1092,11 @@ gen_recognized_critical() {
 }
 
 # gen_nameconstraints_critical — a leaf with CRITICAL nameConstraints whose
-# permitted subtree covers its own SAN (permitted;DNS:example.com). openssl
-# PROCESSES name constraints and accepts (asserted — that acceptance documents
-# the divergence); this verifier does NOT process name constraints yet, and
-# RFC 5280 §4.2 requires rejecting an unprocessed critical extension, so the
-# TLS-side outcome is `unsupported-critical-extension` until the
-# name-constraints subset lands.
+# permitted subtree covers its own SAN (permitted;DNS:example.com). Both
+# verifiers accept: openssl PROCESSES name constraints (asserted below), and
+# this verifier enforces them per BoringSSL pki/name_constraints.cc — the
+# critical extension is recognized (extension-policy.ts) and its constraint
+# covers the leaf's own SAN, so the chain verifies.
 gen_nameconstraints_critical() {
     local out="$DIR/nameconstraints-critical"
     mkdir -p "$out"
@@ -1211,10 +1227,272 @@ gen_unrelated_ca() {
     echo "generated unrelated-ca"
 }
 
+# The NC-VERDICT records below pin the pairing verdicts the chains test
+# cites. openssl= is `openssl verify -attime 2524608000` (2050-01-01, inside
+# every fixture's validity window) and is RE-CHECKED by gen_name_constraints
+# below; chrome= is the verdict BoringSSL pki/name_constraints.cc rules
+# produce and the verifier under test must reproduce. Where the two differ,
+# the reason is the documented divergence.
+# ---------------------------------------------------------------------------
+# NC-VERDICT leaf-a-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-ab-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-upper-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-trailing-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-wild-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-example-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-bexample-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-ip-only-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=fail chrome=accept ; divergence: BoringSSL checks only the name forms actually present (no CN/IP fallback)
+# NC-VERDICT leaf-no-san-dot.pem <- int-permitted-dot.pem anchor=ca.pem openssl=fail chrome=accept ; divergence: BoringSSL has no commonName fallback under name constraints
+# NC-VERDICT leaf-example-bare.pem <- int-permitted-bare.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-bexample-bare.pem <- int-permitted-bare.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-wild-bare.pem <- int-permitted-bare.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-upper-bare.pem <- int-permitted-bare.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-trailing-bare.pem <- int-permitted-bare.pem anchor=ca.pem openssl=fail chrome=accept ; divergence: BoringSSL strips ONE trailing dot from the SAN before matching
+# NC-VERDICT leaf-example-excluded-bare.pem <- int-excluded-bare.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-bexample-excluded-bare.pem <- int-excluded-bare.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-a-excluded-dot.pem <- int-excluded-dot.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-example-excluded-dot.pem <- int-excluded-dot.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-wild-excluded-foo.pem <- int-excluded-foo.pem anchor=ca.pem openssl=pass chrome=reject ; divergence: BoringSSL WILDCARD_PARTIAL_MATCH excludes *.example.com by foo.example.com
+# NC-VERDICT leaf-a-excluded-foo.pem <- int-excluded-foo.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-a-multi.pem <- int-permitted-multi.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-c-multi.pem <- int-permitted-multi.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-ip192-permitted-ip.pem <- int-permitted-ip.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-ip198-permitted-ip.pem <- int-permitted-ip.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-ip6-permitted-ip.pem <- int-permitted-ip.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-ip192-excluded-ip.pem <- int-excluded-ip.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-ip6-excluded-ip.pem <- int-excluded-ip.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-a-noncrit.pem <- int-permitted-noncrit.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-example-noncrit.pem <- int-permitted-noncrit.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-uri-under-uri-crit.pem <- int-permitted-uri.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-dns-under-uri-crit.pem <- int-permitted-uri.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-rfc822-san.pem <- int-excluded-rfc822-bad.pem anchor=ca.pem openssl=pass chrome=reject ; divergence: an EXCLUDED rfc822 constraint that is structurally invalid (a@b@c) MATCHES (fail closed, Rfc822NameMatches error_value)
+# NC-VERDICT leaf-wild-foo-permitted.pem <- int-permitted-foo.pem anchor=ca.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-a-under-self-issued.pem <- int-self-issued.pem anchor=ca.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-a-under-root.pem <- - anchor=root-permitted-dot.pem openssl=pass chrome=accept
+# NC-VERDICT leaf-example-under-root.pem <- - anchor=root-permitted-dot.pem openssl=fail chrome=reject
+# NC-VERDICT leaf-example-under-root-excluded.pem <- - anchor=root-excluded-bare.pem openssl=fail chrome=reject
+
+gen_name_constraints() {
+    local out="$DIR/name-constraints"
+    # Regenerate the WHOLE directory so the committed set is exactly this
+    # function's output (no stale fixtures survive a rerun).
+    rm -rf "$out"
+    mkdir -p "$out"
+    local nc_int_cnf="$DIR/.nc-int.cnf" nc_leaf_cnf="$DIR/.nc-leaf.cnf"
+
+    # Intermediate sections: the CA set + the nameConstraints line (+ the two
+    # SANs two carriers carry).
+    {
+        printf '[ v3_nc_permitted_dot ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, permitted;DNS:.example.com\nsubjectAltName = DNS:forbidden.example\n\n'
+        printf '[ v3_nc_permitted_bare ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, permitted;DNS:example.com\n\n'
+        printf '[ v3_nc_excluded_dot ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, excluded;DNS:.example.com\n\n'
+        printf '[ v3_nc_excluded_bare ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, excluded;DNS:example.com\n\n'
+        printf '[ v3_nc_excluded_foo ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, excluded;DNS:foo.example.com\n\n'
+        printf '[ v3_nc_permitted_multi ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, permitted;DNS:a.example.com, permitted;DNS:b.example.com\n\n'
+        printf '[ v3_nc_permitted_ip ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, permitted;IP:192.0.2.0/255.255.255.0\n\n'
+        printf '[ v3_nc_excluded_ip ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, excluded;IP:192.0.2.0/255.255.255.0\n\n'
+        printf '[ v3_nc_permitted_noncrit ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = permitted;DNS:.example.com\n\n'
+        printf '[ v3_nc_permitted_uri ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, permitted;URI:https://example.com\n\n'
+        printf '[ v3_nc_excluded_rfc822_bad ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, excluded;email:a@b@c\n\n'
+        printf '[ v3_nc_permitted_foo ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, permitted;DNS:foo.example.com\n\n'
+        printf '[ v3_nc_self_issued ]\nbasicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nsubjectAltName = DNS:bad.example\n\n'
+        printf '[ v3_nc_root_permitted_dot ]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, permitted;DNS:.example.com\nsubjectAltName = DNS:sub.forbidden.example\n\n'
+        printf '[ v3_nc_root_excluded_bare ]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\nnameConstraints = critical, excluded;DNS:example.com\n\n'
+    } > "$nc_int_cnf"
+
+    # One FULL leaf section per variant (extfile sections cannot inherit):
+    # the base leaf set plus the variant's SAN line (empty = no SAN — the
+    # no-CN-fallback fixture).
+    : > "$nc_leaf_cnf"
+    local spec san
+    while IFS='|' read -r spec san; do
+        { printf '[ v3_nc_%s ]\n' "$spec"
+          printf 'basicConstraints = CA:FALSE\nkeyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\n'
+          if [ -n "$san" ]; then printf 'subjectAltName = %s\n' "$san"; fi
+          printf '\n'; } >> "$nc_leaf_cnf"
+    done <<'NC_LEAVES'
+a_dot|DNS:a.example.com
+example_dot|DNS:example.com
+ab_dot|DNS:a.b.example.com
+upper_dot|DNS:EXAMPLE.COM
+wild_dot|DNS:*.example.com
+trailing_dot|DNS:example.com.
+bexample_dot|DNS:bexample.com
+ip_only_dot|IP:192.0.2.5
+no_san_dot|
+example_bare|DNS:example.com
+bexample_bare|DNS:bexample.com
+wild_bare|DNS:*.example.com
+upper_bare|DNS:EXAMPLE.COM
+trailing_bare|DNS:example.com.
+example_excluded_bare|DNS:example.com
+bexample_excluded_bare|DNS:bexample.com
+a_excluded_dot|DNS:a.example.com
+example_excluded_dot|DNS:example.com
+wild_excluded_foo|DNS:*.example.com
+a_excluded_foo|DNS:a.example.com
+a_multi|DNS:a.example.com
+c_multi|DNS:c.example.com
+ip192_permitted_ip|IP:192.0.2.5, DNS:a.example.com
+ip198_permitted_ip|IP:198.51.100.5, DNS:a.example.com
+ip6_permitted_ip|IP:2001:DB8::1, DNS:a.example.com
+ip192_excluded_ip|IP:192.0.2.5, DNS:a.example.com
+ip6_excluded_ip|IP:2001:DB8::1, DNS:a.example.com
+a_noncrit|DNS:a.example.com
+example_noncrit|DNS:example.com
+uri_under_uri_crit|DNS:a.example.com, URI:https://a.example.com/x
+dns_under_uri_crit|DNS:a.example.com
+a_under_root|DNS:a.example.com
+example_under_root|DNS:example.com
+example_under_root_excluded|DNS:example.com
+a_under_self_issued|DNS:a.example.com
+rfc822_san|DNS:a.example.com, email:user@example.com
+wild_foo_permitted|DNS:*.example.com
+NC_LEAVES
+
+    # nc_int <name> <serial> <section> — a constraint carrier issued by the
+    # root CA (own throwaway key, file int-<name>.pem, subject
+    # CN=nc-<name>.example).
+    nc_int() {
+        local name="$1" serial="$2" section="$3"
+        "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+            -keyout "$out/$name-key.pem" -out "$out/$name.csr" \
+            -subj "/CN=nc-${name#int-}.example" >/dev/null 2>&1
+        "$OPENSSL" x509 -req -in "$out/$name.csr" \
+            -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial "$serial" \
+            -days "$DAYS" -extfile "$nc_int_cnf" -extensions "$section" \
+            -out "$out/$name.pem" -sha256 >/dev/null 2>&1
+        rm -f "$out/$name.csr"
+    }
+    # nc_root <file-base> <subject-cn> <serial> <section> — a SELF-SIGNED
+    # constrained anchor (its own DN, so the leaves under it chain to it as
+    # the issuer AND the tests can use it directly as the trust anchor).
+    nc_root() {
+        local base="$1" cn="$2" serial="$3" section="$4"
+        "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$out/$base-key.pem" -out "$out/$base.pem" \
+            -subj "/CN=$cn" -days "$DAYS" -set_serial "$serial" \
+            -config "$nc_int_cnf" -extensions "$section" -sha256 >/dev/null 2>&1
+    }
+    # nc_leaf <issuer-cert> <issuer-key> <serial> <section> — a leaf off the
+    # SHARED throwaway leaf key (subject /CN=example.com, file
+    # leaf-<section-suffix-with-dashes>.pem: the spec/section names use
+    # underscores, the committed file names use dashes).
+    nc_leaf() {
+        local issuer_cert="$1" issuer_key="$2" serial="$3" section="$4"
+        "$OPENSSL" req -new -key "$out/leaf-key.pem" -out "$out/leaf.csr" \
+            -subj "/CN=example.com" >/dev/null 2>&1
+        "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+            -CA "$issuer_cert" -CAkey "$issuer_key" -set_serial "$serial" \
+            -days "$DAYS" -extfile "$nc_leaf_cnf" -extensions "$section" \
+            -out "$out/leaf-$(printf '%s' "${section#v3_nc_}" | tr '_' '-').pem" -sha256 >/dev/null 2>&1
+        rm -f "$out/leaf.csr"
+    }
+
+    # The root CA.
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=nc-root.example" -days "$DAYS" -set_serial $((0x44C)) \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    # The shared leaf key.
+    if [ ! -f "$out/leaf-key.pem" ]; then
+        "$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+            -out "$out/leaf-key.pem" >/dev/null 2>&1
+    fi
+
+    # Constraint carriers (intermediates + the two constrained root anchors +
+    # the self-issued intermediate, subject = the root CA's subject DN).
+    nc_int int-permitted-dot $((0x456)) v3_nc_permitted_dot
+    nc_int int-permitted-bare $((0x457)) v3_nc_permitted_bare
+    nc_int int-excluded-dot $((0x458)) v3_nc_excluded_dot
+    nc_int int-excluded-bare $((0x459)) v3_nc_excluded_bare
+    nc_int int-excluded-foo $((0x45A)) v3_nc_excluded_foo
+    nc_int int-permitted-multi $((0x45B)) v3_nc_permitted_multi
+    nc_int int-permitted-ip $((0x45C)) v3_nc_permitted_ip
+    nc_int int-excluded-ip $((0x45D)) v3_nc_excluded_ip
+    nc_int int-permitted-noncrit $((0x45E)) v3_nc_permitted_noncrit
+    nc_int int-permitted-uri $((0x45F)) v3_nc_permitted_uri
+    nc_int int-excluded-rfc822-bad $((0x4E0)) v3_nc_excluded_rfc822_bad
+    nc_int int-permitted-foo $((0x4E1)) v3_nc_permitted_foo
+    nc_root root-permitted-dot nc-constrained-root.example $((0x461)) v3_nc_root_permitted_dot
+    nc_root root-excluded-bare nc-excluding-root.example $((0x462)) v3_nc_root_excluded_bare
+    # The self-issued intermediate: the ROOT's subject DN, issued by the root
+    # key (subject == issuer DN = IsSelfIssued).
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/int-self-issued-key.pem" -out "$out/int-self-issued.csr" \
+        -subj "/CN=nc-root.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/int-self-issued.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial $((0x460)) \
+        -days "$DAYS" -extfile "$nc_int_cnf" -extensions v3_nc_self_issued \
+        -out "$out/int-self-issued.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/int-self-issued.csr"
+
+    # Leaves, grouped by their constraint carrier.
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x46A)) v3_nc_a_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x46B)) v3_nc_example_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x46C)) v3_nc_ab_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x46D)) v3_nc_upper_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x46E)) v3_nc_wild_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x46F)) v3_nc_trailing_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x470)) v3_nc_bexample_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x471)) v3_nc_ip_only_dot
+    nc_leaf "$out/int-permitted-dot.pem" "$out/int-permitted-dot-key.pem" $((0x472)) v3_nc_no_san_dot
+    nc_leaf "$out/int-permitted-bare.pem" "$out/int-permitted-bare-key.pem" $((0x474)) v3_nc_example_bare
+    nc_leaf "$out/int-permitted-bare.pem" "$out/int-permitted-bare-key.pem" $((0x475)) v3_nc_bexample_bare
+    nc_leaf "$out/int-permitted-bare.pem" "$out/int-permitted-bare-key.pem" $((0x476)) v3_nc_wild_bare
+    nc_leaf "$out/int-permitted-bare.pem" "$out/int-permitted-bare-key.pem" $((0x477)) v3_nc_upper_bare
+    nc_leaf "$out/int-permitted-bare.pem" "$out/int-permitted-bare-key.pem" $((0x478)) v3_nc_trailing_bare
+    nc_leaf "$out/int-excluded-bare.pem" "$out/int-excluded-bare-key.pem" $((0x488)) v3_nc_example_excluded_bare
+    nc_leaf "$out/int-excluded-bare.pem" "$out/int-excluded-bare-key.pem" $((0x489)) v3_nc_bexample_excluded_bare
+    nc_leaf "$out/int-excluded-dot.pem" "$out/int-excluded-dot-key.pem" $((0x47E)) v3_nc_a_excluded_dot
+    nc_leaf "$out/int-excluded-dot.pem" "$out/int-excluded-dot-key.pem" $((0x47F)) v3_nc_example_excluded_dot
+    nc_leaf "$out/int-excluded-foo.pem" "$out/int-excluded-foo-key.pem" $((0x492)) v3_nc_wild_excluded_foo
+    nc_leaf "$out/int-excluded-foo.pem" "$out/int-excluded-foo-key.pem" $((0x493)) v3_nc_a_excluded_foo
+    nc_leaf "$out/int-permitted-multi.pem" "$out/int-permitted-multi-key.pem" $((0x49C)) v3_nc_a_multi
+    nc_leaf "$out/int-permitted-multi.pem" "$out/int-permitted-multi-key.pem" $((0x49D)) v3_nc_c_multi
+    nc_leaf "$out/int-permitted-ip.pem" "$out/int-permitted-ip-key.pem" $((0x4A6)) v3_nc_ip192_permitted_ip
+    nc_leaf "$out/int-permitted-ip.pem" "$out/int-permitted-ip-key.pem" $((0x4A7)) v3_nc_ip198_permitted_ip
+    nc_leaf "$out/int-permitted-ip.pem" "$out/int-permitted-ip-key.pem" $((0x4A8)) v3_nc_ip6_permitted_ip
+    nc_leaf "$out/int-excluded-ip.pem" "$out/int-excluded-ip-key.pem" $((0x4B0)) v3_nc_ip192_excluded_ip
+    nc_leaf "$out/int-excluded-ip.pem" "$out/int-excluded-ip-key.pem" $((0x4B1)) v3_nc_ip6_excluded_ip
+    nc_leaf "$out/int-permitted-noncrit.pem" "$out/int-permitted-noncrit-key.pem" $((0x4BA)) v3_nc_a_noncrit
+    nc_leaf "$out/int-permitted-noncrit.pem" "$out/int-permitted-noncrit-key.pem" $((0x4BB)) v3_nc_example_noncrit
+    nc_leaf "$out/int-permitted-uri.pem" "$out/int-permitted-uri-key.pem" $((0x4C4)) v3_nc_uri_under_uri_crit
+    nc_leaf "$out/int-permitted-uri.pem" "$out/int-permitted-uri-key.pem" $((0x4C5)) v3_nc_dns_under_uri_crit
+    nc_leaf "$out/root-permitted-dot.pem" "$out/root-permitted-dot-key.pem" $((0x4CE)) v3_nc_a_under_root
+    nc_leaf "$out/root-permitted-dot.pem" "$out/root-permitted-dot-key.pem" $((0x4CF)) v3_nc_example_under_root
+    nc_leaf "$out/root-excluded-bare.pem" "$out/root-excluded-bare-key.pem" $((0x4D0)) v3_nc_example_under_root_excluded
+    nc_leaf "$out/int-self-issued.pem" "$out/int-self-issued-key.pem" $((0x4D8)) v3_nc_a_under_self_issued
+    nc_leaf "$out/int-excluded-rfc822-bad.pem" "$out/int-excluded-rfc822-bad-key.pem" $((0x4E2)) v3_nc_rfc822_san
+    nc_leaf "$out/int-permitted-foo.pem" "$out/int-permitted-foo-key.pem" $((0x4E3)) v3_nc_wild_foo_permitted
+
+    # Re-check every NC-VERDICT record: openssl's verdict must still match.
+    # A flipped verdict means openssl (or the fixture shape) changed — fix the
+    # record and the chains-test divergence notes together.
+    local leaf int anchor_part verdict anchor expected actual
+    while read -r _ _ leaf _ int anchor_part verdict; do
+        anchor="${anchor_part#anchor=}"
+        if [ "$int" = "-" ]; then
+            (cd "$out" && "$OPENSSL" verify -attime 2524608000 -CAfile "$anchor" "$leaf" >/dev/null 2>&1) && actual=pass || actual=fail
+        else
+            (cd "$out" && "$OPENSSL" verify -attime 2524608000 -CAfile "$anchor" -untrusted "$int" "$leaf" >/dev/null 2>&1) && actual=pass || actual=fail
+        fi
+        expected="${verdict%% *}"
+        expected="${expected#openssl=}"
+        if [ "$actual" != "$expected" ]; then
+            echo "error: NC-VERDICT mismatch for $leaf (int $int): records say openssl=$expected, openssl now says $actual" >&2
+            exit 1
+        fi
+    done < <(grep '^# NC-VERDICT ' "$0")
+
+    echo "generated name-constraints (NC-VERDICT records re-checked)"
+}
+
+
 main() {
     write_ext_files
     write_policy_ext_files
-    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.no-keyusage-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf"' EXIT
+    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.no-keyusage-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf" "$DIR/.nc-int.cnf" "$DIR/.nc-leaf.cnf"' EXIT
 
     gen_pair rsa-pkcs1-sha256 "rsa:2048" "-sha256" "rsa:2048" "-sha256"
     gen_pair rsa-pkcs1-sha384 "rsa:2048" "-sha384" "rsa:2048" "-sha384"
@@ -1301,6 +1579,7 @@ main() {
     gen_nameconstraints_critical
     gen_eku
     gen_anchor_critical
+    gen_name_constraints
 
     # OpenSSL itself must accept every generated chain.
     for pair in rsa-pkcs1-sha256 rsa-pkcs1-sha384 rsa-pkcs1-sha512 \

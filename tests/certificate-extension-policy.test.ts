@@ -58,7 +58,7 @@ import {
     type TrustAnchor,
 } from "../src/certificates/certificate-path.js";
 import { pemToDer } from "../src/certificates/pem.js";
-import { TlsCertificateError, TlsHandshakeError } from "../src/errors.js";
+import { TlsCertificateError, TlsMalformedExtensionError } from "../src/errors.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
 const crypto = createTestCryptoProvider();
@@ -284,14 +284,15 @@ describe("isCriticalExtensionHandled (BoringSSL IsHandledCriticalExtension + Ver
             POLICY_MAPPINGS_OID,
             POLICY_CONSTRAINTS_OID,
             INHIBIT_ANY_POLICY_OID,
+            // nameConstraints joined the recognized set when its constraints
+            // became PROCESSED — BoringSSL marks it handled BECAUSE it
+            // processes them (`if (extension.oid ==
+            // der::Input(kNameConstraintsOid)) { return true; }`).
+            NAME_CONSTRAINTS_OID,
         ];
         for (const oid of recognized) {
             expect(isCriticalExtensionHandled(oid, notValue, false)).toBe(true);
         }
-    });
-
-    it("rejects a critical nameConstraints (not processed here — RFC 5280 §4.2)", () => {
-        expect(isCriticalExtensionHandled(NAME_CONSTRAINTS_OID, notValue, false)).toBe(false);
     });
 
     it("rejects critical extensions Chrome also rejects: cRLDistributionPoints, AIA, SCT list, CT poison, Netscape cert type", () => {
@@ -405,10 +406,15 @@ describe("parseExtendedKeyUsage (RFC 5280 §4.2.1.12 SEQUENCE OF KeyPurposeId)",
         expect(parseExtendedKeyUsage(wrapSequence(new Uint8Array(0)))).toEqual([]);
     });
 
-    it("throws the typed certificate-phase error for a non-OID element (BoringSSL kFailedParsingEku)", () => {
+    it("throws the typed malformed-extension error for a non-OID element (BoringSSL kFailedParsingEku)", () => {
         const value = wrapSequence(concatBytes(wrapOid(SERVER_AUTH_EKU_OID), wrapTag(0x02, new Uint8Array([0x00]))));
-        expect(() => parseExtendedKeyUsage(value)).toThrow(TlsHandshakeError);
-        expect(() => parseExtendedKeyUsage(value)).toThrow(/KeyPurposeId OBJECT IDENTIFIER/);
+        expect(() => parseExtendedKeyUsage(value)).toThrow(TlsMalformedExtensionError);
+        try {
+            parseExtendedKeyUsage(value);
+        } catch (e) {
+            expect((e as TlsMalformedExtensionError).extensionOid).toBe(EXTENDED_KEY_USAGE_OID);
+            expect((e as TlsMalformedExtensionError).message).toMatch(/KeyPurposeId OBJECT IDENTIFIER/);
+        }
     });
 
     it("throws when the value is not a SEQUENCE", () => {
@@ -525,27 +531,26 @@ describe("unrecognized critical extensions are rejected (RFC 5280 §4.2)", () =>
         expect(chain.leaf.extensions.some((ext) => ext.oid === UNKNOWN_CRIT_OID && !ext.critical)).toBe(true);
     });
 
-    it("rejects a critical nameConstraints until the name-constraints subset lands", async () => {
+    it("accepts a critical nameConstraints whose constraints are PROCESSED (name-constraints subset)", async () => {
         // openssl PROCESSES name constraints and accepts this fixture
-        // (generate.sh asserts that); this verifier does not process them yet,
-        // and RFC 5280 §4.2 requires rejecting an unprocessed critical
-        // extension — the documented stance.
-        await expect(
-            validateCertificateChain(
-                buildCertMessageBody([fixtureDer("nameconstraints-critical", "leaf.pem")]),
-                "example.com",
-                [fixtureDer("nameconstraints-critical", "ca.pem")],
-                NOW,
-                crypto,
-            ),
-        ).rejects.toMatchObject({
-            reason: "unsupported-critical-extension",
-            cause: {
-                message: expect.stringMatching(
-                    /OID 2\.5\.29\.30.*name constraints are not processed yet/,
-                ),
-            },
-        });
+        // (generate.sh asserts that); so does this verifier now — the
+        // extension is recognized-critical (BoringSSL's IsHandledCritical
+        // Extension branch returns true for kNameConstraintsOid BECAUSE the
+        // constraints are processed), its value parsed at certificate-parse
+        // time, and its constraints enforced on the certificates BELOW the
+        // carrier. Here the constrained certificate IS the leaf: nothing
+        // follows it, so the constraints bind nobody — and the leaf's own
+        // SAN (example.com) is not checked against them (the carrier is
+        // exempt from its own constraints). The chain verifies.
+        const chain = await validateCertificateChain(
+            buildCertMessageBody([fixtureDer("nameconstraints-critical", "leaf.pem")]),
+            "example.com",
+            [fixtureDer("nameconstraints-critical", "ca.pem")],
+            NOW,
+            crypto,
+        );
+        const ncExtension = chain.leaf.extensions.find((ext) => ext.oid === NAME_CONSTRAINTS_OID);
+        expect(ncExtension?.critical).toBe(true);
     });
 });
 

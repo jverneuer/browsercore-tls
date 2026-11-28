@@ -121,6 +121,7 @@ graceful close. Missing: `handshake_failure` (40), `bad_certificate` (42), `decr
 |---------|--------|-------|---------|----------|--------|
 | DER parsing | ✅ | RFC 5280 | `certificates/der.ts` | — | — |
 | X.509 field extraction | ✅ | RFC 5280 | `certificates/certificates.ts` | — | — |
+| Malformed extension-value rejection (Part B parity) | ✅ | RFC 5280 §4.2 | `certificates/extension-values.ts`, `certificates/cert-extensions.ts`, `certificates/general-names.ts` (BoringSSL ParsedCertificate::Create parses the VALUE of BC/KU/EKU/SAN/NC/AIA/policies/policyConstraints/policyMappings/inhibitAnyPolicy/SKI/AKI critical-or-not and rejects; cRLDistributionPoints deliberately not parsed — no caller at the pinned revision) | — | — |
 | Hostname validation (SAN/CN) | ✅ | RFC 6125 | `certificates/hostname.ts` | — | — |
 | Wildcard matching | ✅ | RFC 6125 §6.4.3 | `certificates/hostname.ts:34-48` | — | — |
 | IP address SAN matching | ❌ | RFC 6125 §6.4 | `certificates/hostname.ts` | P3 | S |
@@ -136,7 +137,7 @@ graceful close. Missing: `handshake_failure` (40), `bad_certificate` (42), `decr
 | OCSP stapling | ❌ | RFC 6066 §8 | — | P3 | M |
 | CRL checking | ❌ | RFC 5280 | — | P4 | M |
 | Certificate Transparency | ❌ | RFC 6962 | — | P4 | M |
-| Name constraints checking | ❌ | RFC 5280 §4.2.1.10 | — (a CRITICAL nameConstraints certificate is rejected via `unsupported-critical-extension` until this lands — RFC 5280 §4.2) | P4 | M |
+| Name constraints checking | ✅ | RFC 5280 §4.2.1.10 | `certificates/name-constraints.ts`, `certificates/name-match.ts`, `certificates/general-names.ts`, `certificates/certificate-path.ts` (BoringSSL pki/name_constraints.cc at 0a0009998fa180695f3e2071805dc03c9a5f3124 — dNSName/iPAddress/directoryName/rfc822Name processed, self-issued skip, 2^20 DoS ceiling; no CN fallback per name_constraints.h) | P4 | M |
 
 **✅ Path building (resolved):** `buildCertificatePath` (certificates/certificate-path.ts)
 builds the RFC 5280 §6.1 path from the leaf with a depth-first search that BACKTRACKS over
