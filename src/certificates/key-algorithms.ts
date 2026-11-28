@@ -9,8 +9,9 @@
  * algorithms they are used with"). The Node crypto provider verifies ECDSA
  * generically (the curve is a property of the key, not the scheme it is asked
  * to check), so without this gate a mismatched scheme would be accepted where
- * Chrome/BoringSSL rejects it (ssl_privkey.cc
- * `ssl_pkey_supports_algorithm` → `SSL_R_WRONG_SIGNATURE_TYPE`).
+ * Chrome/BoringSSL rejects it (ssl/ssl_privkey.cc
+ * `ssl_pkey_supports_algorithm`; the `SSL_R_WRONG_SIGNATURE_TYPE` error is
+ * raised by its CALLERS — ssl/extensions.cc:359 in `tls12_check_peer_sigalg`).
  *
  * Two pure functions, no I/O:
  * - {@link parseSubjectPublicKeyInfo} classifies a DER SubjectPublicKeyInfo
@@ -98,6 +99,15 @@ export type PeerKey =
  * (RFC 5246 §7.4.3) — so the compatibility table is keyed by context.
  */
 export type SignatureSchemeContext = "certificate-verify" | "server-key-exchange" | "certificate";
+
+/**
+ * The two HANDSHAKE signature contexts — the ones where the peer's scheme
+ * must additionally be one this client OFFERED (see
+ * {@link peerHandshakeSignatureSchemeAcceptable}). Certificate signatures
+ * ({@link SignatureSchemeContext} "certificate") are deliberately excluded:
+ * there is no offered-list rule for them.
+ */
+export type HandshakeSignatureContext = Exclude<SignatureSchemeContext, "certificate">;
 
 /**
  * Row key of the compatibility table: the PeerKey families whose scheme
@@ -340,6 +350,14 @@ function describeParameters(parameters: Tlv | undefined): string {
  * - "certificate": signatures that appear ON certificates (RFC 8446 §4.2.3
  *   scopes the rsa_pkcs1_* schemes to exactly this; in this package the
  *   certificate's signature OID is mapped by signature-algorithm.ts).
+ *
+ * SHA-1 POLICY: ecdsa_sha1 and rsa_pkcs1_sha1 are absent from EVERY cell of
+ * this table (and the rsa row says why): RFC 8446 §4.2.3 groups them under
+ * "Legacy algorithms ... deprecated ... Endpoints SHOULD NOT negotiate these
+ * algorithms", and BoringSSL's sha1-tolerant table entries are a compat
+ * allowance this client does not extend — SHA-1 signatures are refused in
+ * every context, matching the package's certificate parser, which rejects
+ * ecdsa-with-SHA1/sha1WithRSAEncryption outright.
  */
 export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
     Record<PeerKeyDescriptor, Readonly<Record<SignatureSchemeContext, readonly SignatureScheme[]>>>
@@ -412,52 +430,67 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
         certificate: [],
     },
     "ec-secp256r1": {
-        // RFC 8446 §4.2.3 defines each ECDSA scheme as ECDSA with "the
-        // corresponding curve ... and the corresponding hash", so a P-256 key
-        // is compatible with exactly ecdsa_secp256r1_sha256 — any other curve
-        // label in the scheme name is a mismatch. BoringSSL enforces this in
-        // the TLS 1.3 branch of ssl_pkey_supports_algorithm:
+        // TLS 1.3 CertificateVerify — the ONLY context where the scheme's
+        // curve must match the key: ssl/ssl_privkey.cc
+        // ssl_pkey_supports_algorithm applies the curve test inside the TLS
+        // 1.3 branch only,
+        //     // EC keys have a curve requirement.
         //     if (alg->pkey_type == EVP_PKEY_EC &&
         //         (alg->curve == NID_undef ||
         //          EVP_PKEY_get_ec_curve_nid(pkey) != alg->curve)) {
         //       return false;
         //     }
-        // — a mismatch surfaces as SSL_R_WRONG_SIGNATURE_TYPE.
+        // and RFC 8446 §4.2.3 defines each ECDSA scheme as ECDSA with "the
+        // corresponding curve ... and the corresponding hash" — so a P-256 key
+        // is compatible with exactly ecdsa_secp256r1_sha256 here.
         "certificate-verify": ["ecdsa_secp256r1_sha256"],
-        // TLS 1.2 ServerKeyExchange: RFC 5246 §7.4.3 carries a
-        // (hash, ecdsa) pair, and RFC 8446 §4.2.3 notes "the old semantics did
-        // not constrain the signing curve" for TLS 1.2 — BoringSSL's curve
-        // check sits inside its TLS 1.3 branch only. This module STILL pins
-        // the same-curve triplet in this context (programme policy, fail
-        // closed): the package's SignatureScheme names are the TLS 1.3 names,
-        // and a scheme whose curve label does not describe the signing key is
-        // a mislabelled negotiation this gate refuses; matched-hash ECDSA SKE
-        // signatures — the only shape real browser-negotiated servers emit —
-        // are unaffected.
-        "server-key-exchange": ["ecdsa_secp256r1_sha256"],
-        // Certificate signatures: ecdsa-with-SHA256 on a P-256 key is the
-        // conventional mapping this package's certificate parser
-        // (signature-algorithm.ts) produces for the ecdsa-with-SHA256 OID
-        // (RFC 5758 §3.2 fixes only the hash; the curve in the TLS name is the
-        // conventional pairing). The same-curve rule keeps that pairing
-        // mandatory — a deviant key/hash pairing is refused.
-        certificate: ["ecdsa_secp256r1_sha256"],
+        // TLS 1.2 ServerKeyExchange — curve-generic. The same BoringSSL
+        // function's TLS 1.2 branch is ONLY
+        //     } else if (!alg->tls12_ok) {
+        //       return false;
+        //     }
+        // (ssl_privkey.cc:193) — no curve test — so Chrome accepts any of the
+        // three tls12_ok ECDSA schemes with ANY EC key: RFC 5246 §7.4.3
+        // carries a plain (hash, ecdsa) pair, and RFC 8446 §4.2.3 notes "the
+        // old semantics did not constrain the signing curve". The curve part
+        // of the scheme name carries no information about the key here.
+        "server-key-exchange": ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
+        // Certificate signatures — curve-generic too. BoringSSL's
+        // pki/verify_signed_data.cc (what Chrome uses for chain signatures)
+        // checks only the key TYPE,
+        //     if (expected_pkey_id != EVP_PKEY_id(public_key)) {
+        //       return false;
+        //     }
+        // (verify_signed_data.cc:258) — its ECDSA entries
+        // (SignatureAlgorithm::kEcdsaSha256/384/512) select EVP_PKEY_EC plus a
+        // digest, with no curve pairing — so a P-384 issuer key signing
+        // ecdsa-with-SHA256 verifies in Chrome. This package names certificate
+        // signatures by HASH CONVENTION only (signature-algorithm.ts maps
+        // ecdsa-with-SHA256 → ecdsa_secp256r1_sha256 regardless of the actual
+        // key curve), so the curve component is not a fact about the
+        // certificate and all three names are accepted for any EC key.
+        // ecdsa_sha1 stays excluded by the SHA-1 policy (the shared row note).
+        certificate: ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
     },
     "ec-secp384r1": {
-        // See the ec-secp256r1 row: identical reasoning with the
-        // RFC 8446 §4.2.3 / BoringSSL curve rule applied to P-384 keys
-        // (BoringSSL: SSL_SIGN_ECDSA_SECP384R1_SHA384 ↔ NID_secp384r1).
+        // See the ec-secp256r1 row: curve-matched only in TLS 1.3
+        // CertificateVerify (ssl_privkey.cc TLS 1.3 branch, P-384 ↔
+        // NID_secp384r1); curve-generic in TLS 1.2 ServerKeyExchange
+        // (TLS 1.2 branch checks only tls12_ok) and in certificate signatures
+        // (verify_signed_data.cc:258 checks only the key type).
         "certificate-verify": ["ecdsa_secp384r1_sha384"],
-        "server-key-exchange": ["ecdsa_secp384r1_sha384"],
-        certificate: ["ecdsa_secp384r1_sha384"],
+        "server-key-exchange": ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
+        certificate: ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
     },
     "ec-secp521r1": {
-        // See the ec-secp256r1 row: identical reasoning with the
-        // RFC 8446 §4.2.3 / BoringSSL curve rule applied to P-521 keys
-        // (BoringSSL: SSL_SIGN_ECDSA_SECP521R1_SHA512 ↔ NID_secp521r1).
+        // See the ec-secp256r1 row: curve-matched only in TLS 1.3
+        // CertificateVerify (ssl_privkey.cc TLS 1.3 branch, P-521 ↔
+        // NID_secp521r1); curve-generic in TLS 1.2 ServerKeyExchange
+        // (TLS 1.2 branch checks only tls12_ok) and in certificate signatures
+        // (verify_signed_data.cc:258 checks only the key type).
         "certificate-verify": ["ecdsa_secp521r1_sha512"],
-        "server-key-exchange": ["ecdsa_secp521r1_sha512"],
-        certificate: ["ecdsa_secp521r1_sha512"],
+        "server-key-exchange": ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
+        certificate: ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
     },
     ed25519: {
         // RFC 8446 §4.2.3: ed25519 is the PureEdDSA scheme over the
@@ -495,4 +528,54 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
 export function signatureSchemeAllowedForKey(peerKey: PeerKey, scheme: SignatureScheme, context: SignatureSchemeContext): boolean {
     const row = SIGNATURE_SCHEME_COMPATIBILITY[peerKeyDescriptorOf(peerKey)];
     return row[context].includes(scheme);
+}
+
+/** Inputs for {@link peerHandshakeSignatureSchemeAcceptable}. */
+export interface PeerHandshakeSignatureSchemeCheck {
+    /** The peer certificate's parsed public key (parseSubjectPublicKeyInfo). */
+    readonly peerKey: PeerKey;
+    /** The scheme the peer selected for this handshake signature. */
+    readonly scheme: SignatureScheme;
+    /** Which handshake signature this is — NEVER "certificate" (typed out). */
+    readonly context: HandshakeSignatureContext;
+    /**
+     * The schemes THIS CLIENT offered in its ClientHello
+     * "signature_algorithms" extension (the browser profile's list).
+     */
+    readonly offeredSchemes: readonly SignatureScheme[];
+}
+
+/**
+ * Full acceptance rule for a peer's HANDSHAKE signature scheme (TLS 1.3
+ * CertificateVerify and TLS 1.2 ServerKeyExchange): the scheme must be BOTH
+ * one this client offered AND compatible with the peer's key for the context.
+ *
+ * BoringSSL makes the same peer check two conjuncts — ssl/extensions.cc:352
+ * `tls12_check_peer_sigalg`, the function both the TLS 1.2 ServerKeyExchange
+ * path (handshake_client.cc:1068) and the TLS 1.3 CertificateVerify path
+ * (tls13_both.cc:384) call:
+ *
+ *     // The peer must have selected an algorithm that is consistent with its public
+ *     // key, the TLS version, and what we advertised.
+ *     Span<const uint16_t> sigalgs = tls12_get_verify_sigalgs(hs);
+ *     if (std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end() ||
+ *         !ssl_pkey_supports_algorithm(hs->ssl, pkey, sigalg, is_verify=true)) {
+ *       OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);   // extensions.cc:359
+ *       *out_alert = SSL_AD_ILLEGAL_PARAMETER;
+ *
+ * The first conjunct is the offered list (`std::find` over what we
+ * advertised); the second is {@link signatureSchemeAllowedForKey}. Both must
+ * hold — an empty or wrong offered list rejects the handshake signature even
+ * for a perfectly compatible key.
+ *
+ * There is deliberately NO offered-list rule for CERTIFICATE signatures (the
+ * "certificate" context of {@link signatureSchemeAllowedForKey}): a
+ * certificate's signature algorithm is chosen by its issuer, not negotiated —
+ * RFC 8446 §4.2.3: "A certificate that begins a certification path MAY use a
+ * signature algorithm that is not advertised as being supported in the
+ * 'signature_algorithms' extension." That is why this function's `context`
+ * excludes "certificate" at the type level.
+ */
+export function peerHandshakeSignatureSchemeAcceptable(check: PeerHandshakeSignatureSchemeCheck): boolean {
+    return check.offeredSchemes.includes(check.scheme) && signatureSchemeAllowedForKey(check.peerKey, check.scheme, check.context);
 }

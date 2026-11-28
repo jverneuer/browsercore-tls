@@ -62,52 +62,26 @@ import {
     TLS12_AAD_LENGTH,
     TLS12_CHACHA20_IV_LENGTH,
     TLS12_GCM_EXPLICIT_NONCE_LENGTH,
-    TLS12_GCM_FIXED_IV_LENGTH,
     TLS12_RECORD_VERSION,
     TLS12_SEQUENCE_NUMBER_LENGTH,
-    isTls12AeadCipherSuite,
     type Tls12KeyMaterial,
     type Tls12RecordProtection,
     type Tls12RecordProtectionOptions,
 } from "./record-types.js";
-// The suite union lives with the ONE cipher-suite table (suites.ts); this
-// module consumes it — it does not define its own copy (single-source rule).
-import type { Tls12AeadCipherSuite } from "./suites.js";
+// The ONE cipher-suite table (suites.ts) is this module's ONLY source for the
+// per-suite AEAD algorithm, key length and fixed-IV length — nothing about a
+// suite is restated here (single-source rule); the union type comes from the
+// same table, and the row interface from tls12/types.ts.
+import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
+import type { Tls12CipherSuiteInfo } from "./types.js";
 
 /**
- * AEAD parameters per suite: the provider algorithm plus the exact key and
- * fixed-IV lengths the handshake key schedule must produce (16-byte keys for
- * AES-128, 32 for AES-256/ChaCha20; 4-byte fixed IV for RFC 5288, 12-byte
- * write_iv for RFC 7905 — verified against BoringSSL's
- * `ssl_cipher_get_evp_aead` expected lengths).
+ * The AEAD algorithms the table's rows actually name, DERIVED from the table —
+ * the dispatch switch and the seal/open helpers parameterise on exactly this
+ * union, so a new table row with a new algorithm fails compilation here until
+ * it is dispatched (and there is no second hand-written algorithm list).
  */
-interface Tls12AeadParams {
-    readonly algorithm: "AES-128-GCM" | "AES-256-GCM" | "CHACHA20-POLY1305";
-    readonly keyLength: number;
-    readonly fixedIvLength: number;
-}
-
-/**
- * Suite table for the six TLS 1.2 ECDHE AEAD suites. The factory only reaches
- * the lookup after {@link isTls12AeadCipherSuite} narrows the negotiated suite,
- * so the table is typed with the six names as its exact keys — anything else
- * (TLS 1.3 suites, CBC, RSA-GCM, GREASE) fails closed in the guard instead of
- * guessing a layout.
- *
- * This record-protection table must stay in agreement with the canonical
- * derivation table in `./suites.js` (same names, same key/fixed-IV lengths):
- * tests/tls12/suite-agreement.test.ts pins the two consumers together by
- * driving the factory with lengths taken from the suites.ts table, so a
- * one-byte disagreement in either direction fails the build's tests.
- */
-const SUITE_PARAMS: Readonly<Record<Tls12AeadCipherSuite, Tls12AeadParams>> = {
-    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: { algorithm: "AES-128-GCM", keyLength: 16, fixedIvLength: TLS12_GCM_FIXED_IV_LENGTH },
-    TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: { algorithm: "AES-128-GCM", keyLength: 16, fixedIvLength: TLS12_GCM_FIXED_IV_LENGTH },
-    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: { algorithm: "AES-256-GCM", keyLength: 32, fixedIvLength: TLS12_GCM_FIXED_IV_LENGTH },
-    TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: { algorithm: "AES-256-GCM", keyLength: 32, fixedIvLength: TLS12_GCM_FIXED_IV_LENGTH },
-    TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: { algorithm: "CHACHA20-POLY1305", keyLength: 32, fixedIvLength: TLS12_CHACHA20_IV_LENGTH },
-    TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: { algorithm: "CHACHA20-POLY1305", keyLength: 32, fixedIvLength: TLS12_CHACHA20_IV_LENGTH },
-};
+type Tls12RowAeadAlgorithm = (typeof TLS12_SUPPORTED_CIPHER_SUITES)[number]["aeadAlgorithm"];
 
 /** 2^64 — exclusive upper bound of the uint64 sequence-number space (RFC 5246 §6.1). */
 const TLS12_SEQUENCE_MODULUS: bigint = 2n ** 64n;
@@ -203,7 +177,7 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
  * inside that envelope for all six suites and matches the existing TLS 1.3
  * path's MAX_PLAINTEXT_FRAGMENT in `../record/record.ts`.
  */
-function assertSealablePlaintext(algorithm: Tls12AeadParams["algorithm"], plaintext: Uint8Array): void {
+function assertSealablePlaintext(algorithm: Tls12RowAeadAlgorithm, plaintext: Uint8Array): void {
     if (plaintext.length > MAX_PLAINTEXT_FRAGMENT) {
         throw new TlsError("TLSCompressed.fragment exceeds the 2^14 seal limit", {
             algorithm,
@@ -321,26 +295,28 @@ function openTls12ChaChaFragment(
  * Validate one direction's key material against the suite's exact lengths
  * BEFORE any record is sealed — a wrong-length key would otherwise surface as
  * a provider-side error mid-connection instead of a construction-time failure.
+ * The expected lengths are the TABLE ROW's (`suiteRow`, from suites.ts) —
+ * this module keeps no lengths of its own.
  */
 function assertDirectionKeyMaterial(
     suite: string,
     direction: "client" | "server",
     material: Tls12KeyMaterial["client"],
-    params: Tls12AeadParams,
+    suiteRow: Tls12CipherSuiteInfo,
 ): void {
-    if (material.key.length !== params.keyLength) {
+    if (material.key.length !== suiteRow.keyLength) {
         throw new TlsError(`invalid ${direction} key length for TLS 1.2 suite ${suite}`, {
             suite,
             direction,
-            expectedKeyLength: params.keyLength,
+            expectedKeyLength: suiteRow.keyLength,
             actualKeyLength: material.key.length,
         });
     }
-    if (material.fixedIv.length !== params.fixedIvLength) {
+    if (material.fixedIv.length !== suiteRow.fixedIvLength) {
         throw new TlsError(`invalid ${direction} fixed IV length for TLS 1.2 suite ${suite}`, {
             suite,
             direction,
-            expectedFixedIvLength: params.fixedIvLength,
+            expectedFixedIvLength: suiteRow.fixedIvLength,
             actualFixedIvLength: material.fixedIv.length,
         });
     }
@@ -398,28 +374,43 @@ function makeChaChaProtection(
  * directions. Fails closed with typed errors on any suite outside the six
  * ECDHE AEAD suites and on any key material whose lengths do not match
  * RFC 5288 §2 / RFC 7905 §2.
+ *
+ * The suite's full parameter row comes straight from THE table
+ * (TLS12_SUPPORTED_CIPHER_SUITES in suites.ts): the table lookup IS the
+ * membership test, so there is no second list of suites or lengths anywhere in
+ * this module — a suite can only be protected if it has a table row, and the
+ * lengths enforced are exactly the row's.
  */
 export function createTls12RecordProtection(options: Tls12RecordProtectionOptions): Tls12RecordProtection {
     const { suite, keys, crypto } = options;
-    if (!isTls12AeadCipherSuite(suite)) {
+    // The table lookup doubles as the membership test: a suite without a row
+    // (TLS 1.3 suites, CBC, RSA-GCM, GREASE) fails closed here, identical to
+    // the former guard-then-lookup pair but with ONE table access.
+    const suiteRow = TLS12_SUPPORTED_CIPHER_SUITES.find((candidate) => candidate.name === suite);
+    if (suiteRow === undefined) {
         throw new TlsError(`cipher suite ${suite} is not a TLS 1.2 ECDHE AEAD suite`, { suite });
     }
-    // The guard narrows `suite` to the table's exact key type, so the lookup
-    // is total — noUncheckedIndexedAccess adds no undefined here (verified).
-    const params = SUITE_PARAMS[suite];
-    assertDirectionKeyMaterial(suite, "client", keys.client, params);
-    assertDirectionKeyMaterial(suite, "server", keys.server, params);
-    switch (params.algorithm) {
+    // `suiteRow.name` is the row's literal name — the same value the typed
+    // Tls12AeadCipherSuite union members hold, used for the protection object
+    // and error details below instead of the broad negotiated `suite` string.
+    const name: Tls12AeadCipherSuite = suiteRow.name;
+    assertDirectionKeyMaterial(name, "client", keys.client, suiteRow);
+    assertDirectionKeyMaterial(name, "server", keys.server, suiteRow);
+    // Extracted so the exhaustive switch narrows the ALGORITHM (a plain
+    // Tls12RowAeadAlgorithm local) rather than the row object itself.
+    const algorithm: Tls12RowAeadAlgorithm = suiteRow.aeadAlgorithm;
+    switch (algorithm) {
         case "AES-128-GCM":
         case "AES-256-GCM":
-            return makeGcmProtection(suite, params.algorithm, keys, crypto);
+            return makeGcmProtection(name, algorithm, keys, crypto);
         case "CHACHA20-POLY1305":
-            return makeChaChaProtection(suite, keys, crypto);
+            return makeChaChaProtection(name, keys, crypto);
         default:
             // Unreachable by construction: the three cases above cover the
-            // whole params.algorithm union. Kept per the code-standards
-            // exhaustive-switch rule (default: assertNever) so a future union
-            // member fails compilation here instead of silently mis-dispatching.
-            return assertNever(params.algorithm);
+            // whole aeadAlgorithm union of the table's rows. Kept per the
+            // code-standards exhaustive-switch rule (default: assertNever) so
+            // a future AEAD algorithm fails compilation here instead of
+            // silently mis-dispatching.
+            return assertNever(algorithm);
     }
 }

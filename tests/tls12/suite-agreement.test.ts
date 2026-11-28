@@ -132,6 +132,19 @@ describe("record protection accepts exactly the table's lengths", () => {
         expect(EXPECTED_LENGTHS.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.keyLength).toBe(16);
         expect(EXPECTED_LENGTHS.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.fixedIvLength).toBe(4);
     });
+
+    it("ChaCha20 suites reject the AES-GCM-sized material (16-byte key, 4-byte IV)", () => {
+        // Pins that the factory enforces PER-ROW lengths from the table, not
+        // one shared constant: the ChaCha20 rows (32-byte key, 12-byte write
+        // IV — RFC 7905 §3) must fail with exactly the AES-128 numbers.
+        for (const suite of TLS12_SUPPORTED_CIPHER_SUITES) {
+            if (EXPECTED_LENGTHS[suite.name].kind !== "chacha20-poly1305") {
+                continue;
+            }
+            const gcmSized = keyMaterialAt(16, 4);
+            expect(() => createTls12RecordProtection({ suite: suite.name, keys: gcmSized, crypto: provider })).toThrow(TlsError);
+        }
+    });
 });
 
 describe("key-block derivation slices exactly the table's lengths", () => {

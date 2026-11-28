@@ -26,7 +26,12 @@ import { describe, expect, it } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import type { NonSharedBuffer } from "node:buffer";
-import { parseSubjectPublicKeyInfo, signatureSchemeAllowedForKey, type PeerKey } from "../src/certificates/key-algorithms.js";
+import {
+    parseSubjectPublicKeyInfo,
+    peerHandshakeSignatureSchemeAcceptable,
+    signatureSchemeAllowedForKey,
+    type PeerKey,
+} from "../src/certificates/key-algorithms.js";
 import { readTlv } from "../src/certificates/der.js";
 import { TlsHandshakeError } from "../src/errors.js";
 import type { SignatureScheme } from "../src/types.js";
@@ -393,10 +398,15 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "rsa-pss", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa-pss", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa-pss", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
-    // ---- EC P-256 (RFC 8446 §4.2.3: the scheme's curve must be the key's) ----
+    // ---- EC P-256: curve-matched ONLY in TLS 1.3 CertificateVerify
+    // (ssl_privkey.cc TLS 1.3 branch); in TLS 1.2 ServerKeyExchange
+    // (ssl_privkey.cc:193: TLS 1.2 branch checks only tls12_ok) and in
+    // certificate signatures (verify_signed_data.cc:258: key TYPE only) the
+    // curve component of the scheme name carries no information, so ALL THREE
+    // curve names are allowed and ecdsa_sha1 stays excluded by SHA-1 policy.
     { key: "ec-p256", scheme: "ecdsa_secp256r1_sha256", certificateVerify: true, serverKeyExchange: true, certificate: true },
-    { key: "ec-p256", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
-    { key: "ec-p256", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: true, certificate: true },
+    { key: "ec-p256", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p256", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -406,10 +416,10 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p256", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
-    // ---- EC P-384 ----
-    { key: "ec-p384", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- EC P-384 (same three-column rule as P-256) ----
+    { key: "ec-p384", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p384", scheme: "ecdsa_secp384r1_sha384", certificateVerify: true, serverKeyExchange: true, certificate: true },
-    { key: "ec-p384", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p384", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -419,9 +429,9 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p384", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
-    // ---- EC P-521 ----
-    { key: "ec-p521", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
-    { key: "ec-p521", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- EC P-521 (same three-column rule as P-256) ----
+    { key: "ec-p521", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: true, certificate: true },
+    { key: "ec-p521", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p521", scheme: "ecdsa_secp521r1_sha512", certificateVerify: true, serverKeyExchange: true, certificate: true },
     { key: "ec-p521", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -482,5 +492,273 @@ describe("signatureSchemeAllowedForKey: full matrix (key × scheme × context)",
         const schemes = new Set(MATRIX.map((row) => row.scheme));
         expect(schemes.size).toBe(12);
         expect(MATRIX.length).toBe(84);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// peerHandshakeSignatureSchemeAcceptable — the FULL handshake rule: offered
+// AND key-compatible. Chrome's ClientHello "signature_algorithms" list (the
+// chrome-140 profile's signatureAlgorithms; BoringSSL's client sends exactly
+// such a list and tls12_check_peer_sigalg requires the peer's scheme to be in
+// it — ssl/extensions.cc:356 `std::find(sigalgs...)`), written out here as an
+// independent test constant.
+// ---------------------------------------------------------------------------
+
+const CHROME_OFFERED: readonly SignatureScheme[] = [
+    "ecdsa_secp256r1_sha256",
+    "rsa_pss_rsae_sha256",
+    "rsa_pkcs1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "rsa_pss_rsae_sha384",
+    "rsa_pkcs1_sha384",
+    "rsa_pss_rsae_sha512",
+    "rsa_pkcs1_sha512",
+];
+
+/** One row of the Chrome-offered handshake gate: explicit expected booleans. */
+interface HandshakeMatrixRow {
+    readonly key: keyof typeof MATRIX_KEYS;
+    readonly scheme: SignatureScheme;
+    /** TLS 1.3 CertificateVerify with Chrome's exact offered list. */
+    readonly certificateVerify: boolean;
+    /** TLS 1.2 ServerKeyExchange with Chrome's exact offered list. */
+    readonly serverKeyExchange: boolean;
+}
+
+// NOT offered by Chrome (absent from CHROME_OFFERED): ed25519,
+// ecdsa_secp521r1_sha512, ecdsa_sha1, rsa_pkcs1_sha1 — those cells are false
+// even when the key itself would be compatible.
+const HANDSHAKE_MATRIX: readonly HandshakeMatrixRow[] = [
+    // ---- rsa ----
+    { key: "rsa", scheme: "rsa_pss_rsae_sha256", certificateVerify: true, serverKeyExchange: true },
+    { key: "rsa", scheme: "rsa_pss_rsae_sha384", certificateVerify: true, serverKeyExchange: true },
+    { key: "rsa", scheme: "rsa_pss_rsae_sha512", certificateVerify: true, serverKeyExchange: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: true },
+    { key: "rsa", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false },
+    // ---- rsa-pss (nothing in the union is legal for a PSS-restricted key) ----
+    { key: "rsa-pss", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "rsa-pss", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false },
+    // ---- EC P-256 (curve-generic in both handshake contexts, but Chrome
+    // does not offer ecdsa_secp521r1_sha512) ----
+    { key: "ec-p256", scheme: "ecdsa_secp256r1_sha256", certificateVerify: true, serverKeyExchange: true },
+    { key: "ec-p256", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: true },
+    { key: "ec-p256", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p256", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false },
+    // ---- EC P-384 ----
+    { key: "ec-p384", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: true },
+    { key: "ec-p384", scheme: "ecdsa_secp384r1_sha384", certificateVerify: true, serverKeyExchange: true },
+    { key: "ec-p384", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p384", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false },
+    // ---- EC P-521 (key-compatible with all three curve names in SKE and
+    // key-compatible only with its own name in CertificateVerify; but Chrome
+    // does not OFFER ecdsa_secp521r1_sha512, so every secp521 cell is false,
+    // while the offered secp256r1/secp384r1 names pass in SKE and fail the
+    // TLS 1.3 curve check in CertificateVerify) ----
+    { key: "ec-p521", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: true },
+    { key: "ec-p521", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: true },
+    { key: "ec-p521", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ec-p521", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false },
+    // ---- Ed25519 (key-compatible everywhere, but Chrome never offers
+    // ed25519 — the offered-list conjunct rejects it) ----
+    { key: "ed25519", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "ed25519", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false },
+    // ---- unsupported (secp256k1 key) ----
+    { key: "unsupported", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false },
+    { key: "unsupported", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false },
+];
+
+describe("peerHandshakeSignatureSchemeAcceptable: offered list AND key compatibility", () => {
+    const HANDSHAKE_CONTEXTS = [
+        ["certificate-verify", (row: HandshakeMatrixRow) => row.certificateVerify],
+        ["server-key-exchange", (row: HandshakeMatrixRow) => row.serverKeyExchange],
+    ] as const;
+
+    for (const [context, expectedOf] of HANDSHAKE_CONTEXTS) {
+        describe(`context ${context} with Chrome's exact offered list`, () => {
+            it.each(HANDSHAKE_MATRIX.map((row) => [row.key, row.scheme, expectedOf(row)] as const))(
+                "%s × %s → %s",
+                (keyName, scheme, expected) => {
+                    expect(
+                        peerHandshakeSignatureSchemeAcceptable({
+                            peerKey: MATRIX_KEYS[keyName],
+                            scheme,
+                            context,
+                            offeredSchemes: CHROME_OFFERED,
+                        }),
+                    ).toBe(expected);
+                },
+            );
+        });
+    }
+
+    it("Chrome's offered list is exactly the 8-scheme browser profile set", () => {
+        expect(CHROME_OFFERED.length).toBe(8);
+        // The absent schemes are what makes the ed25519 / secp521 cells false.
+        expect(CHROME_OFFERED).not.toContain("ed25519");
+        expect(CHROME_OFFERED).not.toContain("ecdsa_secp521r1_sha512");
+        expect(CHROME_OFFERED).not.toContain("ecdsa_sha1");
+        expect(CHROME_OFFERED).not.toContain("rsa_pkcs1_sha1");
+    });
+
+    it("an offered list WITHOUT ed25519 rejects ed25519 even for an Ed25519 key", () => {
+        const edKey = MATRIX_KEYS.ed25519;
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({ peerKey: edKey, scheme: "ed25519", context: "certificate-verify", offeredSchemes: CHROME_OFFERED }),
+        ).toBe(false);
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({ peerKey: edKey, scheme: "ed25519", context: "server-key-exchange", offeredSchemes: CHROME_OFFERED }),
+        ).toBe(false);
+        // ...while the KEY-compatibility table alone would allow it (the two
+        // rules are conjuncts, and this isolates the offered-list conjunct).
+        expect(signatureSchemeAllowedForKey(edKey, "ed25519", "certificate-verify")).toBe(true);
+    });
+
+    it("offering ed25519 makes an Ed25519-key handshake signature acceptable", () => {
+        const offered: readonly SignatureScheme[] = [...CHROME_OFFERED, "ed25519"];
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({
+                peerKey: MATRIX_KEYS.ed25519,
+                scheme: "ed25519",
+                context: "certificate-verify",
+                offeredSchemes: offered,
+            }),
+        ).toBe(true);
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({
+                peerKey: MATRIX_KEYS.ed25519,
+                scheme: "ed25519",
+                context: "server-key-exchange",
+                offeredSchemes: offered,
+            }),
+        ).toBe(true);
+    });
+
+    it("an offered list WITHOUT ecdsa_secp521r1_sha512 rejects it even for a P-521 key", () => {
+        const p521 = MATRIX_KEYS["ec-p521"];
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({
+                peerKey: p521,
+                scheme: "ecdsa_secp521r1_sha512",
+                context: "certificate-verify",
+                offeredSchemes: CHROME_OFFERED,
+            }),
+        ).toBe(false);
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({
+                peerKey: p521,
+                scheme: "ecdsa_secp521r1_sha512",
+                context: "server-key-exchange",
+                offeredSchemes: CHROME_OFFERED,
+            }),
+        ).toBe(false);
+        expect(signatureSchemeAllowedForKey(p521, "ecdsa_secp521r1_sha512", "server-key-exchange")).toBe(true);
+    });
+
+    it("offering ecdsa_secp521r1_sha512 makes a P-521-key handshake signature acceptable", () => {
+        const offered: readonly SignatureScheme[] = [...CHROME_OFFERED, "ecdsa_secp521r1_sha512"];
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({
+                peerKey: MATRIX_KEYS["ec-p521"],
+                scheme: "ecdsa_secp521r1_sha512",
+                context: "certificate-verify",
+                offeredSchemes: offered,
+            }),
+        ).toBe(true);
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({
+                peerKey: MATRIX_KEYS["ec-p521"],
+                scheme: "ecdsa_secp521r1_sha512",
+                context: "server-key-exchange",
+                offeredSchemes: offered,
+            }),
+        ).toBe(true);
+    });
+
+    it("an EMPTY offered list rejects every handshake signature regardless of key compatibility", () => {
+        for (const scheme of CHROME_OFFERED) {
+            expect(
+                peerHandshakeSignatureSchemeAcceptable({
+                    peerKey: MATRIX_KEYS.rsa,
+                    scheme,
+                    context: "server-key-exchange",
+                    offeredSchemes: [],
+                }),
+            ).toBe(false);
+        }
+    });
+
+    it("key compatibility alone is not acceptance: a offered-mismatched scheme fails the conjunct", () => {
+        // rsa_pkcs1_sha256 is allowed for an RSA key in SKE, but if the client
+        // did not offer it, the handshake signature is unacceptable.
+        expect(signatureSchemeAllowedForKey(MATRIX_KEYS.rsa, "rsa_pkcs1_sha256", "server-key-exchange")).toBe(true);
+        expect(
+            peerHandshakeSignatureSchemeAcceptable({
+                peerKey: MATRIX_KEYS.rsa,
+                scheme: "rsa_pkcs1_sha256",
+                context: "server-key-exchange",
+                offeredSchemes: ["ecdsa_secp256r1_sha256"],
+            }),
+        ).toBe(false);
     });
 });
