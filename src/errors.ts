@@ -156,6 +156,8 @@ export const AlertDescription = {
     BAD_CERTIFICATE: 42,
     /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel). */
     ILLEGAL_PARAMETER: 47,
+    /** A handshake message was malformed and could not be decoded (e.g. a TLS 1.2 CertificateRequest with an empty/odd signature-algorithms list). */
+    DECODE_ERROR: 50,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
     /** Unexpected exception not covered by a more specific alert. */
@@ -296,9 +298,11 @@ export class Tls12KeyDerivationError extends Error {
  * classical ECDHE groups, and `tls1_check_group_id` in ssl/extensions.cc
  * rejects post-quantum groups below TLS 1.3). BoringSSL answers such a group
  * with the illegal_parameter alert (SSL_R_WRONG_CURVE, ssl/extensions.cc
- * `tls1_check_group_id` caller in handshake_client.cc), so the message carries
- * the substring "illegal" — the marker this package's error-to-alert mapping
- * uses for illegal_parameter.
+ * `tls1_check_group_id` caller in handshake_client.cc); the error-to-alert
+ * mapping routes this class to illegal_parameter (47) by CLASS identity,
+ * checked before the legacy message-substring fallback. The message keeps the
+ * "illegal" substring only as diagnostic continuity — it is no longer the
+ * routing key.
  *
  * A subclass of {@link TlsHandshakeError} with phase fixed to
  * "server_key_exchange" (the message whose parameters were rejected) so the
@@ -336,11 +340,12 @@ export class Tls12UnsupportedGroupError extends TlsHandshakeError {
  * SSL_R_BAD_ECPOINT / SSL_AD_ILLEGAL_PARAMETER (ssl/ssl_key_share.cc
  * `ECKeyShare::Decap` — "ciphertext[0] != POINT_CONVERSION_UNCOMPRESSED" and
  * `EC_POINT_oct2point` — and `X25519KeyShare::Decap`), so the class identity
- * lets the error-to-alert mapping send illegal_parameter by TYPE (the message
- * also carries the "illegal" marker, the substring the mapping historically
- * keys on, for belt and braces). A subclass of {@link TlsHandshakeError} with
- * phase fixed to "server_key_exchange" — the message whose parameters were
- * rejected.
+ * lets the error-to-alert mapping send illegal_parameter by TYPE — the class
+ * branch runs BEFORE the legacy message-substring fallback, so the mapping is
+ * correct even for messages without the historical "illegal" marker (the
+ * marker now serves diagnostics only). A subclass of {@link TlsHandshakeError}
+ * with phase fixed to "server_key_exchange" — the message whose parameters
+ * were rejected.
  */
 export class Tls12BadEcdhePointError extends TlsHandshakeError {
     constructor(message: string, options?: { cause?: Error }) {
@@ -365,6 +370,63 @@ export class Tls12BadSignatureError extends TlsHandshakeError {
         const cause = options?.cause ?? new Error(message);
         super("server_key_exchange", { cause });
         this.name = "Tls12BadSignatureError";
+    }
+}
+
+/**
+ * A TLS 1.2 ServerKeyExchange signature scheme the client cannot accept. Two
+ * throw sites share this class because BoringSSL decides both in ONE place:
+ *
+ * (a) PARSE TIME — a SignatureAndHashAlgorithm pair outside this package's
+ *     IANA SignatureScheme vocabulary (ServerKeyExchange only;
+ *     CertificateRequest pairs are carried raw, never rejected — see
+ *     Tls12ParsedCertificateRequest.signatureSchemeCodes). BoringSSL has no
+ *     parse-time reject for this: an unknown pair simply fails the checks
+ *     below (`get_signature_algorithm` returns nullptr → conjunct false).
+ * (b) VERIFY TIME — the pair fails the offered-list / key-compatibility gate
+ *     (`peerHandshakeSignatureSchemeAcceptable`), which includes BoringSSL's
+ *     RSA-PSS key-too-small rule.
+ *
+ * WHY illegal_parameter (47): ssl/extensions.cc `tls12_check_peer_sigalg`
+ * makes the offered-list and key-compatibility decisions as ONE conjunct and
+ * answers both with the same alert:
+ * ```
+ * if (std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end() ||
+ *     !ssl_pkey_supports_algorithm(hs->ssl, pkey, sigalg, is_verify=true)) {
+ *   OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);
+ *   *out_alert = SSL_AD_ILLEGAL_PARAMETER;
+ *   return false;
+ * }
+ * ```
+ * and the TLS 1.2 client sends that alert for the ServerKeyExchange signature
+ * (ssl/handshake_client.cc `do_read_server_key_exchange`):
+ * `uint8_t alert = SSL_AD_DECODE_ERROR; if (!tls12_check_peer_sigalg(hs,
+ * &alert, signature_algorithm, hs->peer_pubkey.get())) { ssl_send_alert(ssl,
+ * SSL3_AL_FATAL, alert); }`. The RSA-PSS key-size gate
+ * (`EVP_PKEY_size(pkey) < 2 * EVP_MD_size(...) + 2`) lives inside
+ * `ssl_pkey_supports_algorithm` (ssl/ssl_privkey.cc), i.e. inside the SAME
+ * conjunct — a PSS-restricted key that is too small for the hash is therefore
+ * illegal_parameter too, not handshake_failure.
+ *
+ * WHY a dedicated class: the error-to-alert mapping routes by class identity
+ * BEFORE the legacy message-substring fallback, so this error sends
+ * illegal_parameter (47) even though its message deliberately carries neither
+ * the "illegal" nor the "downgrade" substring. A subclass of
+ * {@link TlsHandshakeError} with phase fixed to "server_key_exchange".
+ */
+export class Tls12WrongSignatureSchemeError extends TlsHandshakeError {
+    /** The rejected 16-bit SignatureAndHashAlgorithm wire pair (hash<<8 | signature). */
+    public readonly schemeWire: number;
+
+    constructor(schemeWire: number, message: string, options?: { cause?: Error }) {
+        // The detail message becomes the cause so TlsHandshakeError renders it
+        // into the standard "TLS handshake failed during server_key_exchange: …"
+        // message AND programmatic access to `.cause.message` stays uniform
+        // with every other handshake-phase error (TlsCertificateError pattern).
+        const cause = options?.cause ?? new Error(message);
+        super("server_key_exchange", { cause });
+        this.name = "Tls12WrongSignatureSchemeError";
+        this.schemeWire = schemeWire;
     }
 }
 

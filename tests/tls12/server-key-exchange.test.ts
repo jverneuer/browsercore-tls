@@ -13,7 +13,8 @@ import { fileURLToPath } from "node:url";
 import { createSign, constants as cryptoConstants } from "node:crypto";
 import { parseServerKeyExchange } from "../../src/tls12/messages.js";
 import { verifyServerKeyExchange } from "../../src/tls12/server-key-exchange.js";
-import { Tls12UnsupportedGroupError, TlsHandshakeError } from "../../src/errors.js";
+import { Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError } from "../../src/errors.js";
+import { SIGNATURE_SCHEME_CODES } from "../../src/iana/signature-schemes.js";
 import type { Tls12AeadCipherSuite } from "../../src/tls12/suites.js";
 import { parseCertificate } from "../../src/certificates/certificates.js";
 import { pemToDer } from "../../src/certificates/pem.js";
@@ -257,8 +258,14 @@ describe("verifyServerKeyExchange rejects forged or mismatched input", () => {
             offeredSchemes: ["ecdsa_secp256r1_sha256"], // scheme NOT offered
             provider,
         });
-        expect(thrown).toBeInstanceOf(TlsHandshakeError);
-        expect((thrown as TlsHandshakeError).phase).toBe("server_key_exchange");
+        // Dedicated class: BoringSSL's tls12_check_peer_sigalg answers the
+        // not-offered conjunct with SSL_R_WRONG_SIGNATURE_TYPE +
+        // SSL_AD_ILLEGAL_PARAMETER (ssl/extensions.cc), so the alert mapping
+        // routes this class to illegal_parameter by type.
+        expect(thrown).toBeInstanceOf(Tls12WrongSignatureSchemeError);
+        const error = thrown as Tls12WrongSignatureSchemeError;
+        expect(error.phase).toBe("server_key_exchange");
+        expect(error.schemeWire).toBe(SIGNATURE_SCHEME_CODES["rsa_pkcs1_sha256"]);
     });
 
     it("rejects an empty offered list", () => {
@@ -290,6 +297,10 @@ describe("verifyServerKeyExchange rejects forged or mismatched input", () => {
         });
         expect(thrown).toBeInstanceOf(TlsHandshakeError);
         expect(thrown).not.toBeInstanceOf(Tls12UnsupportedGroupError);
+        // The key/scheme-compatibility conjunct is the SAME dedicated class —
+        // ssl_pkey_supports_algorithm false → SSL_R_WRONG_SIGNATURE_TYPE →
+        // illegal_parameter (tls12_check_peer_sigalg, ssl/extensions.cc).
+        expect(thrown).toBeInstanceOf(Tls12WrongSignatureSchemeError);
     });
 
     it("rejects an ECDHE_ECDSA suite negotiated with an RSA certificate (suite/cert key-type mismatch)", () => {

@@ -26,7 +26,7 @@ import {
     parseTls12NewSessionTicket,
     serverKeyExchangeSignedData,
 } from "../../src/tls12/messages.js";
-import { Tls12UnsupportedGroupError, TlsHandshakeError, type HandshakePhase } from "../../src/errors.js";
+import { Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, type HandshakePhase } from "../../src/errors.js";
 import { TLS12_VERIFY_DATA_LENGTH } from "../../src/tls12/key-derivation.js";
 import { TLS12_ECDHE_GROUP_CODES } from "../../src/tls12/key-agreement.js";
 import { NAMED_GROUP_CODES } from "../../src/iana/named-groups.js";
@@ -305,10 +305,15 @@ describe("parseServerKeyExchange", () => {
 
     it("rejects an SKE SignatureAndHashAlgorithm pair outside the registry (tls12_check_peer_sigalg)", () => {
         // BoringSSL: get_signature_algorithm(0x0909) == nullptr →
-        // ssl_pkey_supports_algorithm false → SSL_R_WRONG_SIGNATURE_TYPE.
+        // ssl_pkey_supports_algorithm false → SSL_R_WRONG_SIGNATURE_TYPE →
+        // SSL_AD_ILLEGAL_PARAMETER (tls12_check_peer_sigalg, sent from
+        // do_read_server_key_exchange) — the dedicated typed class carries
+        // the wire pair so the alert mapping can route by class.
         const point = fakePoint("x25519");
         const body = concat(new Uint8Array([3]), u16(groupWire("x25519")), u8(point.length), point, u16(0x0909), u16(4), pattern(4, 0x99));
         const error = expectTypedPhase("server_key_exchange", () => parseServerKeyExchange(body));
+        expect(error).toBeInstanceOf(Tls12WrongSignatureSchemeError);
+        expect((error as Tls12WrongSignatureSchemeError).schemeWire).toBe(0x0909);
         expect(error.message).toContain("unsupported signature scheme wire value 0x0909");
     });
 

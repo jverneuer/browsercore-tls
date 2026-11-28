@@ -11,6 +11,11 @@
  * - errorToAlertDescription: cause message includes "illegal" → ILLEGAL_PARAMETER
  * - errorToAlertDescription: TlsHandshakeError phase "certificate" → BAD_CERTIFICATE
  * - errorToAlertDescription: cause is TlsDecryptError → DECRYPT_ERROR
+ * - errorToAlertDescription: TLS 1.2 classes route by class BEFORE the legacy
+ *   substrings (Tls12BadSignatureError → DECRYPT_ERROR; Tls12UnsupportedGroupError /
+ *   Tls12BadEcdhePointError / Tls12WrongSignatureSchemeError → ILLEGAL_PARAMETER) —
+ *   pinned with substring-free messages so disabling the class branch fails
+ * - errorToAlertDescription: TlsHandshakeError phase "certificate_request" → DECODE_ERROR
  * - handleKeyUpdate: body.length === 0 → throws TlsHandshakeError
  */
 
@@ -20,6 +25,7 @@ import {
     Tls12BadEcdhePointError,
     Tls12BadSignatureError,
     Tls12UnsupportedGroupError,
+    Tls12WrongSignatureSchemeError,
     TlsError,
     TlsHandshakeError,
     TlsDecryptError,
@@ -111,14 +117,16 @@ describe("handleKeyUpdate — empty body guard", () => {
 });
 
 // ---------------------------------------------------------------------------
-// TLS 1.2 ServerKeyExchange phase (src/tls12): typed mapping per BoringSSL
-// ssl/handshake_client.cc do_read_server_key_exchange — bad signature →
-// SSL_R_BAD_SIGNATURE + SSL_AD_DECRYPT_ERROR; unsupported group
-// (SSL_R_WRONG_CURVE) and bad peer point (SSL_R_BAD_ECPOINT) →
-// SSL_AD_ILLEGAL_PARAMETER; anything else → handshake_failure.
+// TLS 1.2 classes (src/tls12): mapped by CLASS IDENTITY, checked BEFORE the
+// legacy message-substring fallback (BoringSSL picks the alert from the
+// failure reason — SSL_R_* → SSL_AD_*, sent from ssl/handshake_client.cc
+// do_read_server_key_exchange). Every message below deliberately contains
+// NEITHER the "illegal" nor the "downgrade" substring, so a test only passes
+// while the class branch is actually reachable: disabling the class routing
+// makes these fall through to the phase default (handshake_failure) and fail.
 // ---------------------------------------------------------------------------
 
-describe("errorToAlertDescription — server_key_exchange phase (TLS 1.2)", () => {
+describe("errorToAlertDescription — TLS 1.2 classes route before legacy substrings", () => {
     /** Wrap a TlsHandshakeError subclass in the TlsError envelope the mapper receives. */
     const envelope = (handshakeError: TlsHandshakeError): TlsErrorType =>
         new TlsError("TLS 1.2 handshake failed", {}, { cause: handshakeError });
@@ -132,19 +140,48 @@ describe("errorToAlertDescription — server_key_exchange phase (TLS 1.2)", () =
     });
 
     it("maps Tls12UnsupportedGroupError to ILLEGAL_PARAMETER (47) — SSL_R_WRONG_CURVE", () => {
-        const error = envelope(new Tls12UnsupportedGroupError(
+        const handshakeError = new Tls12UnsupportedGroupError(
             0x001e,
-            "illegal TLS 1.2 ECDHE named group 0x001e (x448) — Chrome's TLS 1.2 ECDHE supports only x25519, secp256r1 and secp384r1",
-        ));
-        expect(errorToAlertDescription(error)).toBe(AlertDescription.ILLEGAL_PARAMETER);
+            "TLS 1.2 ECDHE named group 0x001e (x448) is outside the supported set x25519, secp256r1, secp384r1 (BoringSSL SSL_R_WRONG_CURVE)",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
         expect(AlertDescription.ILLEGAL_PARAMETER).toBe(47);
     });
 
     it("maps Tls12BadEcdhePointError to ILLEGAL_PARAMETER (47) — SSL_R_BAD_ECPOINT", () => {
-        const error = envelope(new Tls12BadEcdhePointError(
-            "illegal TLS 1.2 secp256r1 public key: must be an uncompressed point starting with 0x04 (BoringSSL ECKeyShare::Decap, SSL_R_BAD_ECPOINT)",
-        ));
-        expect(errorToAlertDescription(error)).toBe(AlertDescription.ILLEGAL_PARAMETER);
+        const handshakeError = new Tls12BadEcdhePointError(
+            "TLS 1.2 secp256r1 public key must be the 65-byte uncompressed point 0x04 || X || Y (BoringSSL ECKeyShare::Decap, SSL_R_BAD_ECPOINT)",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
+    });
+
+    it("maps Tls12WrongSignatureSchemeError to ILLEGAL_PARAMETER (47) — SSL_R_WRONG_SIGNATURE_TYPE", () => {
+        const handshakeError = new Tls12WrongSignatureSchemeError(
+            0x0401,
+            'ServerKeyExchange signature scheme rsa_pkcs1_sha256 (0x0401) is not acceptable for the certificate key in context "server-key-exchange" (BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg)',
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("server_key_exchange");
+        expect(handshakeError.schemeWire).toBe(0x0401);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
+    });
+
+    it("maps a certificate_request-phase failure to DECODE_ERROR (50) — BoringSSL do_read_certificate_request", () => {
+        const error = envelope(new TlsHandshakeError("certificate_request", {
+            cause: new Error("supported_signature_algorithms length 3 is not a whole number of 2-byte SignatureAndHashAlgorithm values"),
+        }));
+        expect(errorToAlertDescription(error)).toBe(AlertDescription.DECODE_ERROR);
+        expect(AlertDescription.DECODE_ERROR).toBe(50);
+    });
+
+    it("maps a certificate_request-phase empty-list abort to DECODE_ERROR (50) — tls1_parse_peer_sigalgs", () => {
+        const error = envelope(new TlsHandshakeError("certificate_request", {
+            cause: new Error("supported_signature_algorithms length 0 is below the RFC 5246 §7.4.4 minimum of 2"),
+        }));
+        expect(errorToAlertDescription(error)).toBe(AlertDescription.DECODE_ERROR);
     });
 
     it("maps any other server_key_exchange failure to HANDSHAKE_FAILURE (40)", () => {

@@ -34,7 +34,8 @@ import {
 } from "../certificates/key-algorithms.js";
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
 import { serverKeyExchangeSignedData, type Tls12ParsedServerKeyExchange } from "./messages.js";
-import { Tls12BadSignatureError, TlsHandshakeError } from "../errors.js";
+import { Tls12BadSignatureError, Tls12WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
+import { SIGNATURE_SCHEME_CODES } from "../iana/signature-schemes.js";
 import { assertNever } from "../utils.js";
 
 /** Inputs for {@link verifyServerKeyExchange}. */
@@ -83,7 +84,9 @@ export interface VerifyServerKeyExchangeInput {
  *     "server-key-exchange": the scheme must be one this client OFFERED and
  *     compatible with the certificate key in this context. BoringSSL's
  *     tls12_check_peer_sigalg (ssl/extensions.cc) makes the same two
- *     conjuncts and fails SSL_R_WRONG_SIGNATURE_TYPE → illegal_parameter.
+ *     conjuncts and fails SSL_R_WRONG_SIGNATURE_TYPE → illegal_parameter —
+ *     thrown here as the dedicated {@link Tls12WrongSignatureSchemeError} so
+ *     the alert mapping can send illegal_parameter (47) by class.
  *
  * (c) SIGNATURE — `provider.verifySignature(scheme, certificate SPKI,
  *     signature, signedData)` must hold over
@@ -91,9 +94,9 @@ export interface VerifyServerKeyExchangeInput {
  *     (client_random || server_random || parameter, ssl/handshake_client.cc)
  *     and answers a bad signature with `OPENSSL_PUT_ERROR(SSL,
  *     SSL_R_BAD_SIGNATURE)` + `ssl_send_alert(ssl, SSL3_AL_FATAL,
- *     SSL_AD_DECRYPT_ERROR)` — so this package's failure message carries the
- *     "decrypt_error" marker, the stable input the connection's error-to-alert
- *     mapping needs to send decrypt_error (51) for this phase.
+ *     SSL_AD_DECRYPT_ERROR)` — the error-to-alert mapping routes
+ *     {@link Tls12BadSignatureError} to decrypt_error (51) by class; the
+ *     "decrypt_error" marker in the message is diagnostic only.
  */
 export function verifyServerKeyExchange(input: VerifyServerKeyExchangeInput): void {
     const { ske, serverCertificate, negotiatedSuite, clientRandom, serverRandom, offeredSchemes, provider } = input;
@@ -118,17 +121,27 @@ export function verifyServerKeyExchange(input: VerifyServerKeyExchangeInput): vo
     }
 
     // (b) Offered-list + key/scheme compatibility (tls12_check_peer_sigalg).
+    // Dedicated class (not a bare TlsHandshakeError): BoringSSL fails BOTH
+    // conjuncts — not in the advertised list, or not supported by the peer
+    // key (ssl_pkey_supports_algorithm, which includes the RSA-PSS
+    // key-too-small rule) — with SSL_R_WRONG_SIGNATURE_TYPE +
+    // SSL_AD_ILLEGAL_PARAMETER (ssl/extensions.cc tls12_check_peer_sigalg,
+    // sent from ssl/handshake_client.cc do_read_server_key_exchange), so the
+    // error-to-alert mapping sends illegal_parameter for THIS class by type.
     if (!peerHandshakeSignatureSchemeAcceptable({
         peerKey,
         scheme: ske.scheme,
         context: "server-key-exchange",
         offeredSchemes,
     })) {
-        throw new TlsHandshakeError("server_key_exchange", {
-            cause: new Error(
-                `ServerKeyExchange signature scheme ${ske.scheme} is not acceptable for the certificate key in context "server-key-exchange" (not offered, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE)`,
-            ),
-        });
+        // The wire pair exists for every scheme the typed union can name (the
+        // union IS the registry's recognised subset); `?? 0` is unreachable
+        // and only satisfies noUncheckedIndexedAccess.
+        const schemeWire = SIGNATURE_SCHEME_CODES[ske.scheme] ?? 0;
+        throw new Tls12WrongSignatureSchemeError(
+            schemeWire,
+            `ServerKeyExchange signature scheme ${ske.scheme} (0x${schemeWire.toString(16).padStart(4, "0")}) is not acceptable for the certificate key in context "server-key-exchange" (not offered by this client, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg)`,
+        );
     }
 
     // (c) The signature itself, over client_random || server_random || params.

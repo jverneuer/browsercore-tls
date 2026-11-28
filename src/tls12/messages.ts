@@ -29,7 +29,7 @@
 
 import type { SignatureScheme } from "../types.js";
 import { parseCertificate, type Certificate } from "../certificates/certificates.js";
-import { Tls12UnsupportedGroupError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
+import { Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
 import { HandshakeType } from "../handshake/handshake-types.js";
 import { NAMED_GROUP_CODES } from "../iana/named-groups.js";
 import { TLS12_VERIFY_DATA_LENGTH } from "./key-derivation.js";
@@ -144,14 +144,20 @@ function bodyReader(phase: HandshakePhase, body: Uint8Array): MessageBodyReader 
  * `hs->peer_sigalgs`, ssl/extensions.cc), this package carries the list as the
  * typed {@link SignatureScheme} union and refuses to smuggle an unknown wire
  * value through the type system — the same fail-closed rule as
- * `wireToNamedGroup` in extensions.ts.
+ * `wireToNamedGroup` in extensions.ts. The rejection is
+ * {@link Tls12WrongSignatureSchemeError} (→ illegal_parameter), because that
+ * is exactly how BoringSSL disposes of an unknown pair at the only place it
+ * checks one for the ServerKeyExchange: `get_signature_algorithm(0x0909) ==
+ * nullptr` makes `ssl_pkey_supports_algorithm` false, and
+ * `tls12_check_peer_sigalg` (ssl/extensions.cc) answers
+ * SSL_R_WRONG_SIGNATURE_TYPE + SSL_AD_ILLEGAL_PARAMETER.
  */
-function wireToSignatureScheme(phase: HandshakePhase, wire: number): SignatureScheme {
+function wireToSignatureScheme(wire: number): SignatureScheme {
     const scheme = wireToSignatureSchemeOrUndefined(wire);
     if (scheme === undefined) {
-        throw malformed(
-            phase,
-            `unsupported signature scheme wire value 0x${wire.toString(16).padStart(4, "0")} (not in the IANA TLS SignatureScheme registry)`,
+        throw new Tls12WrongSignatureSchemeError(
+            wire,
+            `unsupported signature scheme wire value 0x${wire.toString(16).padStart(4, "0")} (not in the IANA TLS SignatureScheme registry — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg)`,
         );
     }
     return scheme;
@@ -368,10 +374,13 @@ function resolveNamedGroup(wire: number): Tls12EcdheGroup {
  * `msg.body` minus the signature part) — {@link serverKeyExchangeSignedData}
  * assembles it, so the parser keeps the raw `params` bytes.
  *
- * Curve type, named group and point encoding are validated per
- * {@link resolveCurveType} / {@link resolveNamedGroup} /
- * {@link POINT_LENGTH_BY_GROUP}; every truncation, trailing byte or malformed
- * length fails with the server_key_exchange-phase typed error.
+ * Curve type and named group are validated AT PARSE TIME per
+ * {@link resolveCurveType} / {@link resolveNamedGroup}; the public_key bytes
+ * are taken as they are — parse performs NO length, encoding or on-curve
+ * validation of the point (that lives in `tls12PreMasterSecret` in
+ * key-agreement.ts, whose per-group encoding rules BoringSSL enforces in
+ * ECKeyShare::Decap / X25519KeyShare::Decap). Every truncation, trailing byte
+ * or malformed length fails with the server_key_exchange-phase typed error.
  *
  * An empty signature is grammatically valid (`signature<0..2^16-1>`) and is
  * accepted here exactly as BoringSSL accepts it — the signature verification
@@ -396,7 +405,7 @@ export function parseServerKeyExchange(body: Uint8Array): Tls12ParsedServerKeyEx
     const serverPublicKey = reader.take(pointLength, "ServerECDHParams public_key");
     const params = body.subarray(paramsStart, reader.offset());
 
-    const scheme = wireToSignatureScheme(phase, reader.readU16());
+    const scheme = wireToSignatureScheme(reader.readU16());
     const signatureLength = reader.readU16();
     const signature = reader.take(signatureLength, "ServerKeyExchange signature");
     reader.expectEnd("trailing bytes after the ServerKeyExchange signature");

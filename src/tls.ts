@@ -39,7 +39,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12UnsupportedGroupError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -582,10 +582,19 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * Map a typed TLS error to the appropriate alert description for sending
      * before connection teardown (RFC 8446 §6).
      *
-     * - `handshake_failure` (40): bad cipher suite / version negotiation
+     * Routing is by ERROR CLASS first (each TLS 1.2 class carries its
+     * BoringSSL SSL_AD_* alert — see the class docs in errors.ts), then by the
+     * legacy message-substring markers, then by handshake phase:
+     *
+     * - `decrypt_error` (51): Tls12BadSignatureError; TLS 1.3
+     *   certificate_verify / finished failures; TlsDecryptError
+     * - `illegal_parameter` (47): Tls12UnsupportedGroupError,
+     *   Tls12BadEcdhePointError, Tls12WrongSignatureSchemeError; legacy
+     *   "downgrade"/"illegal" message markers (TLS 1.3 downgrade sentinel)
      * - `bad_certificate` (42): certificate chain or hostname validation failure
-     * - `decrypt_error` (51): signature verification or Finished verify_data mismatch
-     * - `illegal_parameter` (47): downgrade sentinel, unexpected message
+     * - `decode_error` (50): malformed TLS 1.2 CertificateRequest
+     * - `handshake_failure` (40): bad cipher suite / version negotiation and
+     *   the remaining handshake failures
      * - `internal_error` (80): anything not covered above
      */
     private errorToAlertDescription(error: TlsError): number {
@@ -593,6 +602,30 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         // TlsDecryptError) in a TlsError with the original as .cause.
         const cause = error.cause;
         if (cause instanceof TlsHandshakeError) {
+            // TLS 1.2 typed errors route by CLASS, BEFORE the legacy
+            // message-substring fallback: BoringSSL picks the alert from the
+            // failure reason (SSL_R_* → SSL_AD_*, sent from
+            // ssl/handshake_client.cc do_read_server_key_exchange), and a
+            // substring scan is neither necessary nor sufficient for that —
+            // the class docs in errors.ts carry the per-class citations.
+            if (cause instanceof Tls12BadSignatureError) {
+                // SSL_R_BAD_SIGNATURE → SSL_AD_DECRYPT_ERROR.
+                return AlertDescription.DECRYPT_ERROR;
+            }
+            if (
+                cause instanceof Tls12UnsupportedGroupError
+                || cause instanceof Tls12BadEcdhePointError
+                || cause instanceof Tls12WrongSignatureSchemeError
+            ) {
+                // SSL_R_WRONG_CURVE / SSL_R_BAD_ECPOINT /
+                // SSL_R_WRONG_SIGNATURE_TYPE → SSL_AD_ILLEGAL_PARAMETER
+                // (tls12_check_peer_sigalg covers the third, for BOTH of its
+                // conjuncts — not-offered and key-incompatible alike).
+                return AlertDescription.ILLEGAL_PARAMETER;
+            }
+            // Legacy substring markers: the TLS 1.3 downgrade sentinel and the
+            // untyped illegal-parameter messages keep their historical
+            // routing, but never override a typed class above.
             const message = cause.cause?.message ?? "";
             if (message.includes("downgrade") || message.includes("illegal")) {
                 return AlertDescription.ILLEGAL_PARAMETER;
@@ -603,22 +636,20 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             if (cause.phase === "certificate_verify" || cause.phase === "finished") {
                 return AlertDescription.DECRYPT_ERROR;
             }
-            if (cause.phase === "server_key_exchange") {
-                // TLS 1.2 ServerKeyExchange failures, mapped by TYPE to
-                // BoringSSL's alerts (ssl/handshake_client.cc
-                // do_read_server_key_exchange): a bad signature →
-                // SSL_R_BAD_SIGNATURE + SSL_AD_DECRYPT_ERROR; an unsupported
-                // group (SSL_R_WRONG_CURVE) or a bad peer point
-                // (SSL_R_BAD_ECPOINT) → SSL_AD_ILLEGAL_PARAMETER; anything
-                // else in the phase → handshake_failure.
-                if (cause instanceof Tls12BadSignatureError) {
-                    return AlertDescription.DECRYPT_ERROR;
-                }
-                if (cause instanceof Tls12UnsupportedGroupError || cause instanceof Tls12BadEcdhePointError) {
-                    return AlertDescription.ILLEGAL_PARAMETER;
-                }
-                return AlertDescription.HANDSHAKE_FAILURE;
+            if (cause.phase === "certificate_request") {
+                // Every malformed branch in BoringSSL's CertificateRequest
+                // reader sends decode_error (ssl/handshake_client.cc
+                // do_read_certificate_request: SSL_R_DECODE_ERROR +
+                // SSL_AD_DECODE_ERROR for the certificate_types and
+                // supported_signature_algorithms reads — whose
+                // tls1_parse_peer_sigalgs rejects the empty/odd list — the CA
+                // list, and trailing bytes).
+                return AlertDescription.DECODE_ERROR;
             }
+            // Remaining handshake failures — including the rest of the
+            // server_key_exchange phase (suite/certificate key-type mismatch
+            // and unsupported-table gaps, which BoringSSL prevents at cipher
+            // selection rather than alerting here) — keep handshake_failure.
             return AlertDescription.HANDSHAKE_FAILURE;
         }
         if (cause instanceof TlsDecryptError) {
