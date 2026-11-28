@@ -7,7 +7,7 @@ A TLS 1.3-only client implemented entirely in TypeScript (RFC 8446). There is
 no TLS 1.2 fallback: a profile that cannot negotiate TLS 1.3 is rejected up
 front with a typed `TlsHandshakeError`, and a server that answers with a
 TLS 1.2 cipher suite or a downgrade sentinel aborts the handshake with the
-same typed error.
+same typed error. TLS 1.2 support is tracked in #59.
 
 ## Responsibility
 
@@ -134,10 +134,6 @@ matters), ECDSA with SHA-256/384/512 (`ecdsa_secp256r1_sha256`,
 `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` — the curve in the name is
 the conventional pairing; verification uses the issuer's actual key), and
 Ed25519 (parameters absent).
-
-This is a breaking rename in 0.4.19: `Certificate.signatureScheme: SignatureScheme`
-(a scalar that threw at parse time for every OID outside four hardcoded
-entries) is replaced by `Certificate.signatureAlgorithm` above.
 
 ### Rejection policy
 
@@ -342,7 +338,7 @@ Exactly what is checked, and when:
    no permittedSubtrees entry), `unsupported-name-form`,
    `subject-email-unreadable`, or `too-many-checks` (the DoS guard).
 
-10. **Malformed NON-critical extension values are rejected (Part B parity)** —
+10. **Malformed NON-critical extension values are rejected** —
     BoringSSL's ParsedCertificate::Create parses the VALUE of basic
     Constraints, keyUsage, extendedKeyUsage, subjectAltName, nameConstraints,
     authorityInfoAccess, certificatePolicies, policyConstraints,
@@ -376,8 +372,7 @@ re-running the handshake. A malformed extension VALUE at PARSE time throws a
 `TlsMalformedExtensionError` (a `TlsHandshakeError` subclass with phase
 "certificate" carrying the `extensionOid`).
 
-Explicit limitations — current scope, tracked as separate follow-up subsets
-(not permanent design decisions): no revocation checking of any kind (no
+Explicit limitations of the current implementation: no revocation checking of any kind (no
 CRL, no OCSP — neither stapled nor fetched); no AIA fetching; no policy
 constraints / policy mappings / certificate-policies ENFORCEMENT (the
 critical-acceptance of those OIDs mirrors BoringSSL's parseability bar and the
@@ -443,25 +438,22 @@ without leaking backend specifics (`TlsHandshakeError(phase)`,
 
 ## Time: the canonical Clock
 
-Since 0.4.17 this package has **no local Clock type**. `TlsOptions.clock`
-accepts the canonical `Clock` from `@browsercore/contracts` (`src/time.ts`,
-0.2.6), the single time contract the entire stack migrates onto (five
-package-local sibling clocks existed before; tls's `{ now; sleep }` shape was
-one of them and is deleted). The default `systemClock` implements the FULL
+`TlsOptions.clock` accepts the canonical `Clock` from `@browsercore/contracts`
+(`src/time.ts`) — the single time contract for the entire stack. The default
+`systemClock` implements the FULL
 contract (`now` / `monotonic` / `sleep` / `setTimeout` / `clearTimeout`) over
 the plain JS globals, so the same object can serve as the whole stack's
 `Platform.time` without a second adapter.
 
-tls itself only calls `now` and `sleep` today:
+tls itself calls `now` and `sleep`:
 
 - handshake timeout: `withTimeout` races the handshake against `clock.sleep`
 - certificate `notBefore`/`notAfter` validation via `now()` (epoch seconds)
 - NewSessionTicket timestamps and connection-id generation via `now()`
 
-`monotonic()` is available on the same seam for future deadline hardening:
-timeout code can migrate from a single `sleep(ms)` race to monotonic deadline
-math (immune to wall-clock jumps) with no signature change at call sites (noted
-where the timeout is computed, `src/connection/lifecycle.ts`). Unit contract:
+`monotonic()` is available on the same seam for deadline math immune to
+wall-clock jumps; the handshake timeout is computed from a single `sleep(ms)`
+race (`src/connection/lifecycle.ts`). Unit contract:
 `now()` is wall time (epoch ms, can jump); `monotonic()` is elapsed-time ms
 and never goes backwards, so never compare the two.
 
@@ -470,16 +462,14 @@ and never goes backwards, so never compare the two.
 `@browsercore/tls` is formally **an implementation of the contracts handshake
 engine**: `runHandshake`, `generateKeyShares`, and `cipherSuiteToAead`, wired
 from the public barrel, satisfy `TlsHandshakeEngine`
-(`@browsercore/contracts` `src/tls-engine.ts`, 0.2.6) with zero adaptation;
-the contract's signatures were lifted verbatim from this package.
+(`@browsercore/contracts` `src/tls-engine.ts`) with zero adaptation.
 
-The proof is type-level and checked in
+Conformance is type-level, checked in
 `tests/tls-engine-conformance.test.ts`: the real functions are assigned to a
 `TlsHandshakeEngine`-typed object (plus a negative `@ts-expect-error` control),
-compiled under the repo's strict compiler options. This is the foundation for
-the next batch: `@browsercore/quic` stops importing `@browsercore/tls`
-directly and receives the engine via injection, exactly like crypto/transport
-(no-hard-wires invariant).
+compiled under the repo's strict compiler options. `@browsercore/quic` consumes
+this interface: the engine is injected via its options (`handshakeEngine`),
+with a deprecated dynamic-import default loader for back-compat.
 
 ## Not implemented
 
