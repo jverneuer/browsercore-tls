@@ -70,8 +70,8 @@
  *     "In case of parsing errors, return a value that will cause the name to
  *     not be permitted" — error_value is FALSE for a permitted-subtree
  *     constraint (the fault does not match) and TRUE for an excluded one
-     *     (the fault MATCHES, so the certificate is REJECTED — fail closed,
-     *     name_constraints.cc:234-236);
+ *     (the fault MATCHES, so the certificate is REJECTED — fail closed,
+ *     name_constraints.cc:234-236);
  *   - a dNSName SAN is matched case-insensitively with suffix semantics
  *     (DNSNameMatches): the empty constraint matches everything, a trailing
  *     dot is stripped from BOTH sides (once), a leading-dot constraint
