@@ -13,8 +13,12 @@
  * - errorToAlertDescription: cause is TlsDecryptError → DECRYPT_ERROR
  * - errorToAlertDescription: TLS 1.2 classes route by class BEFORE the legacy
  *   substrings (Tls12BadSignatureError → DECRYPT_ERROR; Tls12UnsupportedGroupError /
- *   Tls12BadEcdhePointError / Tls12WrongSignatureSchemeError → ILLEGAL_PARAMETER) —
- *   pinned with substring-free messages so disabling the class branch fails
+ *   Tls12BadEcdhePointError / Tls12WrongSignatureSchemeError → ILLEGAL_PARAMETER;
+ *   the L3c ServerHello classes Tls12ProtocolVersionError → PROTOCOL_VERSION,
+ *   Tls12UnsupportedExtensionError → UNSUPPORTED_EXTENSION,
+ *   Tls12ServerHelloDecodeError → DECODE_ERROR, Tls12IllegalParameterError →
+ *   ILLEGAL_PARAMETER) — pinned with substring-free messages so disabling the
+ *   class branch fails
  * - errorToAlertDescription: TlsHandshakeError phase "certificate_request" → DECODE_ERROR
  * - handleKeyUpdate: body.length === 0 → throws TlsHandshakeError
  */
@@ -24,6 +28,10 @@ import { TlsConnectionImpl } from "../src/tls.js";
 import {
     Tls12BadEcdhePointError,
     Tls12BadSignatureError,
+    Tls12IllegalParameterError,
+    Tls12ProtocolVersionError,
+    Tls12ServerHelloDecodeError,
+    Tls12UnsupportedExtensionError,
     Tls12UnsupportedGroupError,
     Tls12WrongSignatureSchemeError,
     TlsError,
@@ -190,5 +198,51 @@ describe("errorToAlertDescription — TLS 1.2 classes route before legacy substr
         }));
         expect(errorToAlertDescription(error)).toBe(AlertDescription.HANDSHAKE_FAILURE);
         expect(AlertDescription.HANDSHAKE_FAILURE).toBe(40);
+    });
+
+    // TLS 1.2 ServerHello policy classes (L3c) — same pattern: messages carry
+    // NEITHER "illegal" nor "downgrade" so only the class branch can produce
+    // the pinned alert.
+    it("maps Tls12ProtocolVersionError to PROTOCOL_VERSION (70) — SSL_R_UNSUPPORTED_PROTOCOL", () => {
+        const handshakeError = new Tls12ProtocolVersionError(
+            0x0302,
+            "ServerHello negotiated version 0x0302 — this client supports only TLS 1.2 and TLS 1.3 (BoringSSL SSL_R_UNSUPPORTED_PROTOCOL)",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("server_hello");
+        expect(handshakeError.versionWire).toBe(0x0302);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.PROTOCOL_VERSION);
+        expect(AlertDescription.PROTOCOL_VERSION).toBe(70);
+    });
+
+    it("maps Tls12UnsupportedExtensionError to UNSUPPORTED_EXTENSION (110) — SSL_R_UNEXPECTED_EXTENSION", () => {
+        const handshakeError = new Tls12UnsupportedExtensionError(
+            0x1234,
+            "ServerHello extension type 0x1234 is not acceptable in a TLS 1.2 ServerHello (BoringSSL SSL_R_UNEXPECTED_EXTENSION)",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.extensionTypeWire).toBe(0x1234);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.UNSUPPORTED_EXTENSION);
+        expect(AlertDescription.UNSUPPORTED_EXTENSION).toBe(110);
+    });
+
+    it("maps Tls12ServerHelloDecodeError to DECODE_ERROR (50) — SSL_R_DECODE_ERROR", () => {
+        const handshakeError = new Tls12ServerHelloDecodeError(
+            "ServerHello session_id length 33 exceeds the RFC 5246 §7.4.1.2 maximum of 32",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.DECODE_ERROR);
+    });
+
+    it("maps Tls12IllegalParameterError to ILLEGAL_PARAMETER (47) — do_read_server_hello's SSL_AD_ILLEGAL_PARAMETER branches", () => {
+        const handshakeError = new Tls12IllegalParameterError(
+            "ServerHello cipher suite 0x002f is not one this client supports (BoringSSL SSL_R_WRONG_CIPHER_RETURNED)",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
     });
 });

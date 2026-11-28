@@ -39,7 +39,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -588,11 +588,18 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *
      * - `decrypt_error` (51): Tls12BadSignatureError; TLS 1.3
      *   certificate_verify / finished failures; TlsDecryptError
-     * - `illegal_parameter` (47): Tls12UnsupportedGroupError,
+     * - `illegal_parameter` (47): Tls12IllegalParameterError (TLS 1.2
+     *   ServerHello policy), Tls12UnsupportedGroupError,
      *   Tls12BadEcdhePointError, Tls12WrongSignatureSchemeError; legacy
      *   "downgrade"/"illegal" message markers (TLS 1.3 downgrade sentinel)
+     * - `protocol_version` (70): Tls12ProtocolVersionError — a TLS 1.2
+     *   ServerHello negotiated a version outside this client's set
+     * - `unsupported_extension` (110): Tls12UnsupportedExtensionError — a
+     *   TLS 1.2 ServerHello carried an extension that must not be there
      * - `bad_certificate` (42): certificate chain or hostname validation failure
-     * - `decode_error` (50): malformed TLS 1.2 CertificateRequest
+     * - `decode_error` (50): Tls12ServerHelloDecodeError (malformed TLS 1.2
+     *   ServerHello/extension structure) and malformed TLS 1.2
+     *   CertificateRequest
      * - `handshake_failure` (40): bad cipher suite / version negotiation and
      *   the remaining handshake failures
      * - `internal_error` (80): anything not covered above
@@ -605,22 +612,45 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // TLS 1.2 typed errors route by CLASS, BEFORE the legacy
             // message-substring fallback: BoringSSL picks the alert from the
             // failure reason (SSL_R_* → SSL_AD_*, sent from
-            // ssl/handshake_client.cc do_read_server_key_exchange), and a
-            // substring scan is neither necessary nor sufficient for that —
-            // the class docs in errors.ts carry the per-class citations.
+            // ssl/handshake_client.cc do_read_server_key_exchange and
+            // do_read_server_hello), and a substring scan is neither
+            // necessary nor sufficient for that — the class docs in
+            // errors.ts carry the per-class citations.
             if (cause instanceof Tls12BadSignatureError) {
                 // SSL_R_BAD_SIGNATURE → SSL_AD_DECRYPT_ERROR.
                 return AlertDescription.DECRYPT_ERROR;
             }
+            if (cause instanceof Tls12ProtocolVersionError) {
+                // SSL_R_UNSUPPORTED_PROTOCOL → SSL_AD_PROTOCOL_VERSION
+                // (ssl/handshake_client.cc do_read_server_hello:596-600).
+                return AlertDescription.PROTOCOL_VERSION;
+            }
+            if (cause instanceof Tls12UnsupportedExtensionError) {
+                // SSL_R_UNEXPECTED_EXTENSION → SSL_AD_UNSUPPORTED_EXTENSION
+                // (ssl/extensions.cc ssl_scan_serverhello_tlsext:4143-4159,
+                // forbid_parse_serverhello:480-490).
+                return AlertDescription.UNSUPPORTED_EXTENSION;
+            }
+            if (cause instanceof Tls12ServerHelloDecodeError) {
+                // SSL_R_DECODE_ERROR → SSL_AD_DECODE_ERROR (the ServerHello
+                // grammar reader ssl_parse_server_hello:547-566 and the
+                // extension scanner's duplicate/structure checks,
+                // ssl/extensions.cc:4121-4137).
+                return AlertDescription.DECODE_ERROR;
+            }
             if (
-                cause instanceof Tls12UnsupportedGroupError
+                cause instanceof Tls12IllegalParameterError
+                || cause instanceof Tls12UnsupportedGroupError
                 || cause instanceof Tls12BadEcdhePointError
                 || cause instanceof Tls12WrongSignatureSchemeError
             ) {
-                // SSL_R_WRONG_CURVE / SSL_R_BAD_ECPOINT /
-                // SSL_R_WRONG_SIGNATURE_TYPE → SSL_AD_ILLEGAL_PARAMETER
-                // (tls12_check_peer_sigalg covers the third, for BOTH of its
-                // conjuncts — not-offered and key-incompatible alike).
+                // SSL_R_TLS13_DOWNGRADE / SSL_R_WRONG_CIPHER_RETURNED /
+                // SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM /
+                // SSL_R_SERVER_ECHOED_INVALID_SESSION_ID (do_read_server_hello)
+                // / SSL_R_WRONG_CURVE / SSL_R_BAD_ECPOINT /
+                // SSL_R_WRONG_SIGNATURE_TYPE (tls12_check_peer_sigalg covers
+                // the last, for BOTH of its conjuncts — not-offered and
+                // key-incompatible alike) → SSL_AD_ILLEGAL_PARAMETER.
                 return AlertDescription.ILLEGAL_PARAMETER;
             }
             // Legacy substring markers: the TLS 1.3 downgrade sentinel and the

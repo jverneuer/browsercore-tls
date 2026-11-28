@@ -160,6 +160,10 @@ export const AlertDescription = {
     DECODE_ERROR: 50,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
+    /** The negotiated protocol version is not one this client supports (BoringSSL SSL_AD_PROTOCOL_VERSION, include/openssl/tls1.h TLS1_AD_PROTOCOL_VERSION 70). */
+    PROTOCOL_VERSION: 70,
+    /** The ServerHello carried an extension this client cannot accept (BoringSSL SSL_AD_UNSUPPORTED_EXTENSION, include/openssl/tls1.h TLS1_AD_UNSUPPORTED_EXTENSION 110). */
+    UNSUPPORTED_EXTENSION: 110,
     /** Unexpected exception not covered by a more specific alert. */
     INTERNAL_ERROR: 80,
 } as const;
@@ -427,6 +431,99 @@ export class Tls12WrongSignatureSchemeError extends TlsHandshakeError {
         super("server_key_exchange", { cause });
         this.name = "Tls12WrongSignatureSchemeError";
         this.schemeWire = schemeWire;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TLS 1.2 ServerHello policy errors (programme subset L3c).
+//
+// Four classes, one per BoringSSL alert outcome, so the error-to-alert mapping
+// (src/tls.ts) routes by CLASS identity — the same fail-closed pattern as the
+// ServerKeyExchange classes above. Every class is a subclass of
+// {@link TlsHandshakeError} with phase fixed to "server_hello" (the message
+// whose fields/extensions were rejected) so the phase-based diagnostics keep
+// working; `kind` stays the inherited "TlsHandshakeError".
+// ---------------------------------------------------------------------------
+
+/**
+ * The TLS 1.2 ServerHello negotiated a protocol version this client does not
+ * support. BoringSSL answers `ssl_supports_version` failure with
+ * SSL_R_UNSUPPORTED_PROTOCOL + SSL_AD_PROTOCOL_VERSION
+ * (ssl/handshake_client.cc `do_read_server_hello`: "ssl_send_alert(ssl,
+ * SSL3_AL_FATAL, SSL_AD_PROTOCOL_VERSION)"), so the class identity lets the
+ * error-to-alert mapping send protocol_version (70) by TYPE.
+ */
+export class Tls12ProtocolVersionError extends TlsHandshakeError {
+    /** The rejected 16-bit negotiated version (wire form). */
+    public readonly versionWire: number;
+
+    constructor(versionWire: number, message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("server_hello", { cause });
+        this.name = "Tls12ProtocolVersionError";
+        this.versionWire = versionWire;
+    }
+}
+
+/**
+ * The TLS 1.2 ServerHello (or one of its extensions) was malformed: a
+ * truncated field, an over-length vector, a malformed extension body, or a
+ * duplicate extension. Every branch of BoringSSL's ServerHello reader and its
+ * TLS 1.2 extension scanner answers with SSL_R_DECODE_ERROR +
+ * SSL_AD_DECODE_ERROR (ssl/handshake_client.cc `ssl_parse_server_hello`;
+ * ssl/extensions.cc `ssl_scan_serverhello_tlsext` →
+ * `tls1_check_duplicate_extensions` and the per-handler default alert), so
+ * the error-to-alert mapping sends decode_error (50) by TYPE.
+ */
+export class Tls12ServerHelloDecodeError extends TlsHandshakeError {
+    constructor(message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("server_hello", { cause });
+        this.name = "Tls12ServerHelloDecodeError";
+    }
+}
+
+/**
+ * The TLS 1.2 ServerHello carried an extension this client cannot accept:
+ * a type it does not know, one it never sent, or one reserved to TLS 1.3
+ * ServerHellos. BoringSSL answers all three with SSL_R_UNEXPECTED_EXTENSION +
+ * SSL_AD_UNSUPPORTED_EXTENSION (ssl/extensions.cc
+ * `ssl_scan_serverhello_tlsext`: unknown type 4143-4148, never-sent 4153-4159;
+ * `forbid_parse_serverhello` 480-490), so the error-to-alert mapping sends
+ * unsupported_extension (110) by TYPE.
+ */
+export class Tls12UnsupportedExtensionError extends TlsHandshakeError {
+    /** The rejected 16-bit extension type. */
+    public readonly extensionTypeWire: number;
+
+    constructor(extensionTypeWire: number, message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("server_hello", { cause });
+        this.name = "Tls12UnsupportedExtensionError";
+        this.extensionTypeWire = extensionTypeWire;
+    }
+}
+
+/**
+ * A TLS 1.2 ServerHello field carried an illegal or unacceptable value: a
+ * downgrade sentinel in ServerHello.random, a cipher suite outside what this
+ * client offered, a non-zero compression method, a session-id echo without a
+ * offered session, an ALPN protocol outside the advertised list, an
+ * ec_point_formats list without the mandatory uncompressed format, or a
+ * duplicated supported_versions extension. BoringSSL answers every one of
+ * these with SSL_AD_ILLEGAL_PARAMETER from the same function
+ * (ssl/handshake_client.cc `do_read_server_hello`: SSL_R_TLS13_DOWNGRADE,
+ * SSL_R_WRONG_CIPHER_RETURNED, SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM,
+ * SSL_R_SERVER_ECHOED_INVALID_SESSION_ID; ssl/extensions.cc ext_alpn
+ * SSL_R_INVALID_ALPN_PROTOCOL and ext_ec_point's missing-uncompressed check;
+ * ssl/handshake.cc `ssl_parse_extensions` SSL_R_DUPLICATE_EXTENSION), so the
+ * error-to-alert mapping sends illegal_parameter (47) by TYPE.
+ */
+export class Tls12IllegalParameterError extends TlsHandshakeError {
+    constructor(message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("server_hello", { cause });
+        this.name = "Tls12IllegalParameterError";
     }
 }
 

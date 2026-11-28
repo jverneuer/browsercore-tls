@@ -63,7 +63,7 @@ function malformed(phase: HandshakePhase, message: string): TlsHandshakeError {
  * parse. This is the structural analogue of BoringSSL's CBS reads, each of
  * which fails the handshake with DECODE_ERROR when it cannot fill the field.
  */
-interface MessageBodyReader {
+export interface MessageBodyReader {
     /** Read one byte. */
     readonly readByte: () => number;
     /** Read a 16-bit big-endian unsigned integer. */
@@ -82,12 +82,29 @@ interface MessageBodyReader {
     readonly expectEnd: (message: string) => void;
 }
 
-function bodyReader(phase: HandshakePhase, body: Uint8Array): MessageBodyReader {
+/**
+ * Shared wire-reader for TLS 1.2 handshake-message bodies. Exported for the
+ * sibling src/tls12 parsers (server-hello.ts builds on the same fail-closed
+ * truncation behaviour) — still an internal building block: NOT re-exported
+ * from the package barrel.
+ *
+ * `onMalformed` lets a caller control the ERROR CLASS of truncation/trailing
+ * failures: every default failure is the phase's plain TlsHandshakeError (the
+ * messages.ts convention), while a message whose BoringSSL reader answers
+ * decode_error can supply its dedicated class so the alert mapping routes by
+ * type (ssl/handshake_client.cc ssl_parse_server_hello: SSL_R_DECODE_ERROR +
+ * SSL_AD_DECODE_ERROR for every truncated ServerHello field).
+ */
+export function bodyReader(
+    phase: HandshakePhase,
+    body: Uint8Array,
+    onMalformed: (message: string) => Error = malformed.bind(undefined, phase),
+): MessageBodyReader {
     let o = 0;
     const readByte = (): number => {
         const b = body[o];
         if (b === undefined) {
-            throw malformed(phase, `message truncated: needed 1 byte at offset ${o}, body has ${body.length}`);
+            throw onMalformed(`message truncated: needed 1 byte at offset ${o}, body has ${body.length}`);
         }
         o += 1;
         return b;
@@ -101,8 +118,7 @@ function bodyReader(phase: HandshakePhase, body: Uint8Array): MessageBodyReader 
     };
     const take = (length: number, field: string): Uint8Array => {
         if (o + length > body.length) {
-            throw malformed(
-                phase,
+            throw onMalformed(
                 `message truncated: ${field} declares ${length} bytes but only ${body.length - o} remain at offset ${o}`,
             );
         }
@@ -112,7 +128,7 @@ function bodyReader(phase: HandshakePhase, body: Uint8Array): MessageBodyReader 
     };
     const expectEnd = (message: string): void => {
         if (o !== body.length) {
-            throw malformed(phase, `${message}: ${body.length - o} trailing bytes after the final field`);
+            throw onMalformed(`${message}: ${body.length - o} trailing bytes after the final field`);
         }
     };
     return {
