@@ -44,7 +44,18 @@ export type HandshakePhase =
     | "certificate_verify"
     | "finished"
     | "client_finished"
-    | "application";
+    | "application"
+    // TLS 1.2 handshake phases (RFC 5246 §7.3). The server_key_exchange,
+    // certificate_request, server_hello_done, client_key_exchange and
+    // new_session_ticket phases exist in TLS 1.3's message space too (except
+    // the last, which TLS 1.3 reuses for its own NewSessionTicket) but are
+    // DISTINCT handshake steps under RFC 5246 that the TLS 1.2 message layer
+    // reports at this granularity, matching the TLS 1.3 phases above.
+    | "server_key_exchange"
+    | "certificate_request"
+    | "server_hello_done"
+    | "client_key_exchange"
+    | "new_session_ticket";
 
 /** The TLS handshake failed at a specific phase. */
 export class TlsHandshakeError extends Error {
@@ -271,6 +282,47 @@ export class Tls12KeyDerivationError extends Error {
         this.name = "Tls12KeyDerivationError";
         this.hash = hash;
         this.cause = options?.cause;
+    }
+}
+
+/**
+ * The TLS 1.2 ServerKeyExchange named an ECDHE parameter this client does not
+ * support: a curve_type other than named_curve (RFC 4492 §5.4 — the explicit
+ * curve types RFC 8422 §4 deprecates; Chrome/BoringSSL likewise accepts only
+ * `named_curve`: ssl/handshake_client.cc `do_read_server_key_exchange` rejects
+ * `group_type != NAMED_CURVE_TYPE`), or a named group outside the three curves
+ * Chrome's TLS 1.2 ECDHE accepts — x25519, secp256r1, secp384r1 (BoringSSL
+ * ssl/ssl_key_share.cc `DefaultSupportedGroupIds` lists exactly these three
+ * classical ECDHE groups, and `tls1_check_group_id` in ssl/extensions.cc
+ * rejects post-quantum groups below TLS 1.3). BoringSSL answers such a group
+ * with the illegal_parameter alert (SSL_R_WRONG_CURVE, ssl/extensions.cc
+ * `tls1_check_group_id` caller in handshake_client.cc), so the message carries
+ * the substring "illegal" — the marker this package's error-to-alert mapping
+ * uses for illegal_parameter.
+ *
+ * A subclass of {@link TlsHandshakeError} with phase fixed to
+ * "server_key_exchange" (the message whose parameters were rejected) so the
+ * existing phase-based diagnostics and alert mapping keep working; `kind`
+ * stays the inherited "TlsHandshakeError".
+ */
+export class Tls12UnsupportedGroupError extends TlsHandshakeError {
+    /**
+     * The rejected wire value: the 16-bit named-group code when the
+     * ServerECDHParams carried a supported curve_type with an unsupported
+     * group, or the 1-byte curve_type value itself when the type was not
+     * named_curve.
+     */
+    public readonly groupWire: number;
+
+    constructor(groupWire: number, message: string, options?: { cause?: Error }) {
+        // The detail message becomes the cause so TlsHandshakeError renders it
+        // into the standard "TLS handshake failed during server_key_exchange: …"
+        // message AND programmatic access to `.cause.message` stays uniform
+        // with every other handshake-phase error (TlsCertificateError pattern).
+        const cause = options?.cause ?? new Error(message);
+        super("server_key_exchange", { cause });
+        this.name = "Tls12UnsupportedGroupError";
+        this.groupWire = groupWire;
     }
 }
 
