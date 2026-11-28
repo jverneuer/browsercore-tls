@@ -17,9 +17,7 @@ import { ExtensionType, findExtension, parseExtensions } from "../extensions/ext
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord, readContentType } from "../record/record.js";
 import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
-import { parseSubjectPublicKeyInfo, peerHandshakeSignatureSchemeAcceptable } from "../certificates/key-algorithms.js";
-import { SIGNATURE_SCHEME_CODES } from "../iana/signature-schemes.js";
-import { transcriptHash } from "./key-exchange.js";
+import { certificateVerifySchemeAcceptable, transcriptHash } from "./key-exchange.js";
 import { readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, xorNonce } from "./record-layer.js";
 
 /** Extract the negotiated certificate-compression algorithm (RFC 8879) from EncryptedExtensions, if any. */
@@ -375,8 +373,9 @@ export function certificateVerifySignedContent(transcriptHashValue: Uint8Array):
  *     BoringSSL answers a malformed body with SSL_R_DECODE_ERROR +
  *     SSL_AD_DECODE_ERROR and sends the decode_error alert.
  * (b) SCHEME ACCEPTABILITY — the scheme must pass
- *     {@link peerHandshakeSignatureSchemeAcceptable} for context
- *     "certificate-verify": one this client OFFERED in its
+ *     {@link certificateVerifySchemeAcceptable} (the shared
+ *     peerHandshakeSignatureSchemeAcceptable rule for context
+ *     "certificate-verify"): one this client OFFERED in its
  *     signature_algorithms extension AND consistent with the END-ENTITY
  *     certificate's key (key type; the RSA-PSS modulus-size floor; TLS 1.3's
  *     ECDSA curve match). BoringSSL is tls12_check_peer_sigalg
@@ -466,12 +465,10 @@ export function verifyCertificateVerify(
     // branch of ssl_pkey_supports_algorithm), and every rsa_pss_* scheme the
     // modulus-size floor. Plan item T3: without this gate a server could sign
     // CertificateVerify with a scheme its certificate key cannot lawfully use.
-    const peerKey = parseSubjectPublicKeyInfo(leafSpki);
-    if (!peerHandshakeSignatureSchemeAcceptable({ peerKey, scheme, context: "certificate-verify", offeredSchemes })) {
-        const rejectedWire = SIGNATURE_SCHEME_CODES[scheme] ?? schemeWire;
+    if (!certificateVerifySchemeAcceptable(leafSpki, scheme, offeredSchemes)) {
         throw new Tls13WrongSignatureSchemeError(
-            rejectedWire,
-            `CertificateVerify signature scheme ${scheme} (0x${rejectedWire.toString(16).padStart(4, "0")}) is not acceptable for the certificate key in context "certificate-verify" (not offered by this client, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg via tls13_process_certificate_verify)`,
+            schemeWire,
+            `CertificateVerify signature scheme ${scheme} (0x${schemeWire.toString(16).padStart(4, "0")}) is not acceptable for the certificate key in context "certificate-verify" (not offered by this client, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg via tls13_process_certificate_verify)`,
         );
     }
 
