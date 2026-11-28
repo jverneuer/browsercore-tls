@@ -91,6 +91,7 @@ export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificates/cer
 export type {
     Certificate,
     CertificateChain,
+    CertificateExtension,
     CertificatePath,
     CertificatePathFailureReason,
     ParsedCertificate,

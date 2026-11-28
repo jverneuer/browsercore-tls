@@ -207,12 +207,16 @@ describe("parseExtensionsBlock", () => {
         expect(extensions[0]!.oid).toBe("2.5.29.19");
     });
 
-    it("stops scanning at an entry that is not a SEQUENCE", () => {
-        // SEQUENCE OF { INTEGER } — the lone entry is not an Extension SEQUENCE,
-        // so the block yields zero extensions rather than throwing.
+    it("throws when an entry is not a SEQUENCE", () => {
+        // SEQUENCE OF { INTEGER } — every entry of an Extensions block must be
+        // an Extension SEQUENCE (RFC 5280 §4.1.2.9); BoringSSL's ParseExtension
+        // fails its ReadSequence and rejects the certificate. The parser used
+        // to stop scanning silently, which accepted certificates Chrome
+        // rejects.
         const block = wrapSequence(wrapTag(0x02, new Uint8Array([0x01])));
-        const extensions = parseExtensionsBlock(block, 0, block.length);
-        expect(extensions).toEqual([]);
+        expect(() => parseExtensionsBlock(block, 0, block.length)).toThrow(
+            /expected Extension SEQUENCE inside extensions block/,
+        );
     });
 
     it("throws when the extnValue is not an OCTET STRING", () => {

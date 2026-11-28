@@ -3,14 +3,17 @@
  *
  * These decode the higher-level X.509 structures a TLS server cert actually
  * carries: the subject/issuer DistinguishedNames (RFC 2253), the SAN
- * extension (the source of truth for hostname validation), KeyUsage, and
- * BasicConstraints (the cA flag that separates leaf from CA certs). They sit on
- * top of the raw DER primitives in `der.ts` but are agnostic to validation
- * policy — they only turn bytes into structured fields.
+ * extension (the source of truth for hostname validation), KeyUsage,
+ * BasicConstraints (the cA flag that separates leaf from CA certs), and the
+ * extendedKeyUsage OID list (RFC 5280 §4.2.1.12). They sit on top of the raw
+ * DER primitives in `der.ts`; structural decisions (which critical extension
+ * may be consumed, whether an EKU list authorizes server auth) live in
+ * extension-policy.ts — this layer only turns bytes into structured fields.
  */
 
 import { readTlv, peekTag, parseOid } from "./der.js";
 import { TlsHandshakeError } from "../errors.js";
+import type { CertificateExtension } from "./certificate-path.js";
 
 /**
  * Parse the subject Name and return a readable DN string (RFC 2253-ish).
@@ -85,13 +88,33 @@ export function parseCommonName(buf: Uint8Array, start: number, _end: number): s
 }
 
 /**
- * Parse the extensions block (SEQUENCE OF Extension) between `start` and `end`.
- * Each extension is SEQUENCE { extnID OID, critical BOOLEAN?, extnValue OCTET STRING }.
+ * Parse the extensions block (SEQUENCE OF Extension, RFC 5280 §4.1.2.9) between
+ * `start` and `end` into the ordered extension inventory:
+ * `{ oid, critical, value }` per extension, where `critical` defaults to FALSE
+ * (RFC 5280 §4.2: "critical BOOLEAN DEFAULT FALSE") and `value` is the CONTENTS
+ * of the extnValue OCTET STRING.
+ *
+ * Structural faults throw the typed certificate-phase error, mirroring
+ * BoringSSL's ParseExtensions/ParseExtension (pki/parse_certificate.cc), whose
+ * failure rejects the whole certificate:
+ *
+ *   - the block must be a SEQUENCE containing at least one extension ("The
+ *     Extensions SEQUENCE must contains at least 1 element (otherwise it
+ *     should have been omitted)" — RFC 5280 §4.1.2.9 makes the whole block
+ *     OPTIONAL, so an empty one is an encoding fault);
+ *   - each entry must be a SEQUENCE whose extnID is an OBJECT IDENTIFIER;
+ *   - the critical BOOLEAN, when present, must be a single 0xFF byte:
+ *     BoringSSL `der::ParseBool` (X.690 §11.1) accepts only 0x00/0xFF, and
+ *     `ParseExtension` then rejects FALSE — "DER-encoding requires DEFAULT
+ *     values be omitted" (X.690 §11.5 via RFC 5280's DER mandate);
+ *   - extnValue must be an OCTET STRING with no trailing data inside the
+ *     Extension element ("The Extension type does not have an extension
+ *     point (everything goes in extnValue)" — HasMore check);
+ *   - an OID must not appear twice ("RFC 5280 says that an extension should
+ *     not appear more than once" — the duplicate insert fails in
+ *     ParseExtensions).
  */
-export function parseExtensionsBlock(buf: Uint8Array, start: number, _end: number): readonly {
-    readonly oid: string;
-    readonly value: Uint8Array;
-}[] {
+export function parseExtensionsBlock(buf: Uint8Array, start: number, _end: number): readonly CertificateExtension[] {
     void _end;
     const seq = readTlv(buf, start);
     if (seq.tag !== 0x30) {
@@ -99,20 +122,50 @@ export function parseExtensionsBlock(buf: Uint8Array, start: number, _end: numbe
             cause: new Error(`expected extensions SEQUENCE, got tag 0x${seq.tag.toString(16)}`),
         });
     }
-    const extensions: { readonly oid: string; readonly value: Uint8Array }[] = [];
+    if (seq.valueStart >= seq.end) {
+        throw new TlsHandshakeError("certificate", {
+            cause: new Error("empty extensions SEQUENCE — RFC 5280 §4.1.2.9 requires at least one extension when the block is present"),
+        });
+    }
+    const extensions: CertificateExtension[] = [];
+    const seenOids = new Set<string>();
     let o = seq.valueStart;
     while (o < seq.end) {
         const ext = readTlv(buf, o);
         if (ext.tag !== 0x30) {
-            break;
+            throw new TlsHandshakeError("certificate", {
+                cause: new Error(`expected Extension SEQUENCE inside extensions block, got tag 0x${ext.tag.toString(16)}`),
+            });
         }
         let p = ext.valueStart;
         const oidTlv = readTlv(buf, p);
+        if (oidTlv.tag !== 0x06) {
+            throw new TlsHandshakeError("certificate", {
+                cause: new Error(`expected extnID OBJECT IDENTIFIER, got tag 0x${oidTlv.tag.toString(16)}`),
+            });
+        }
         const oid = parseOid(buf, oidTlv.valueStart, oidTlv.end);
         p = oidTlv.end;
-        // Optional critical BOOLEAN.
+        // Optional critical BOOLEAN — DER TRUE is exactly one 0xFF byte
+        // (X.690 §11.1); FALSE (or any non-canonical byte) is rejected because
+        // DEFAULT values must be omitted in DER (X.690 §11.5), which is
+        // BoringSSL ParseExtension's `if (!out->critical) { return false; }`.
+        let critical = false;
         if (peekTag(buf, p) === 0x01) {
-            p = readTlv(buf, p).end;
+            const criticalTlv = readTlv(buf, p);
+            const contentLength = criticalTlv.end - criticalTlv.valueStart;
+            const contentByte = contentLength === 1 ? buf[criticalTlv.valueStart] : undefined;
+            if (contentByte !== 0xff) {
+                throw new TlsHandshakeError("certificate", {
+                    cause: new Error(
+                        `critical BOOLEAN must be a single 0xFF byte in DER (got ${contentLength} byte(s), ` +
+                            `value ${contentByte === undefined ? "absent" : `0x${contentByte.toString(16)}`}) — ` +
+                            "DEFAULT FALSE must be omitted, never encoded",
+                    ),
+                });
+            }
+            critical = true;
+            p = criticalTlv.end;
         }
         const valueTlv = readTlv(buf, p);
         if (valueTlv.tag !== 0x04) {
@@ -120,11 +173,62 @@ export function parseExtensionsBlock(buf: Uint8Array, start: number, _end: numbe
                 cause: new Error(`expected extnValue OCTET STRING, got tag 0x${valueTlv.tag.toString(16)}`),
             });
         }
+        if (valueTlv.end !== ext.end) {
+            // The Extension type has no extension point — trailing data after
+            // extnValue is a structural fault (BoringSSL's HasMore check).
+            throw new TlsHandshakeError("certificate", {
+                cause: new Error(
+                    `unexpected trailing data after extnValue of extension ${oid} ` +
+                        `(${ext.end - valueTlv.end} byte(s))`,
+                ),
+            });
+        }
+        if (seenOids.has(oid)) {
+            throw new TlsHandshakeError("certificate", {
+                cause: new Error(`duplicate extension OID ${oid} — RFC 5280 §4.2 forbids more than one instance of an extension`),
+            });
+        }
+        seenOids.add(oid);
         // The extnValue OCTET STRING *contains* the DER-encoded extension value.
-        extensions.push({ oid, value: buf.subarray(valueTlv.valueStart, valueTlv.end) });
+        extensions.push({ oid, critical, value: buf.subarray(valueTlv.valueStart, valueTlv.end) });
         o = ext.end;
     }
     return extensions;
+}
+
+/**
+ * Parse the extendedKeyUsage extension value (already unwrapped from its OCTET
+ * STRING): SEQUENCE OF KeyPurposeId, i.e. a SEQUENCE whose every element is an
+ * OBJECT IDENTIFIER (RFC 5280 §4.2.1.12). Returns the OIDs in dotted form,
+ * in order; an empty SEQUENCE is valid DER and yields an empty list (the
+ * SERVER_AUTH policy then rejects the certificate — "present but permitting
+ * nothing").
+ *
+ * A malformed value throws the typed certificate-phase error: BoringSSL parses
+ * the EKU at certificate-parse time and a failed `ParseEKUExtension` rejects
+ * the whole certificate (parsed_certificate.cc: `if (!ParseEKUExtension(...))
+ * { errors->AddError(kFailedParsingEku); return nullptr; }`).
+ */
+export function parseExtendedKeyUsage(value: Uint8Array): readonly string[] {
+    const seq = readTlv(value, 0);
+    if (seq.tag !== 0x30) {
+        throw new TlsHandshakeError("certificate", {
+            cause: new Error(`expected extendedKeyUsage SEQUENCE, got tag 0x${seq.tag.toString(16)}`),
+        });
+    }
+    const oids: string[] = [];
+    let o = seq.valueStart;
+    while (o < seq.end) {
+        const oidTlv = readTlv(value, o);
+        if (oidTlv.tag !== 0x06) {
+            throw new TlsHandshakeError("certificate", {
+                cause: new Error(`expected KeyPurposeId OBJECT IDENTIFIER in extendedKeyUsage, got tag 0x${oidTlv.tag.toString(16)}`),
+            });
+        }
+        oids.push(parseOid(value, oidTlv.valueStart, oidTlv.end));
+        o = oidTlv.end;
+    }
+    return Object.freeze(oids);
 }
 
 /**

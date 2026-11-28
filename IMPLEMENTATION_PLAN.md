@@ -131,10 +131,12 @@ graceful close. Missing: `handshake_failure` (40), `bad_certificate` (42), `decr
 | Path building (multi-intermediate) | ✅ | RFC 5280 §6 | `certificates/certificate-path.ts` (depth-first search with backtracking over candidates: out-of-order/extra/root-omitted entries, cross-signed variants in any order, cycle-safe, 8-intermediate cap) | — | — |
 | BasicConstraints/keyUsage issuer checks | ✅ | RFC 5280 §6.1.3 | `certificates/certificate-path.ts` (`checkPathCaConstraints`) | — | — |
 | pathLenConstraint enforcement | ✅ | RFC 5280 §4.2.1.9 | `certificates/certificate-path.ts` (`checkPathLengthConstraints`) | — | — |
+| Unrecognized critical extensions rejected | ✅ | RFC 5280 §4.2 | `certificates/extension-policy.ts` + `certificates/certificate-path.ts` (`checkPathCriticalExtensions`; BoringSSL `VerifyNoUnconsumedCriticalExtensions` set at Chromium 140's pinned revision; trust anchor exempt; trust-anchors-supplied mode only) | — | — |
+| extendedKeyUsage enforcement (SERVER_AUTH) | ✅ | RFC 5280 §4.2.1.12 | `certificates/certificate-path.ts` (`checkPathServerAuthEku`) + `certificates/extension-policy.ts` (BoringSSL `VerifyExtendedKeyUsage` `KeyPurpose::SERVER_AUTH`, the policy Chromium 140's cert_verify_proc_builtin runs; present EKU needs serverAuth/anyEKU; absent accepted; anchor exempt) | — | — |
 | OCSP stapling | ❌ | RFC 6066 §8 | — | P3 | M |
 | CRL checking | ❌ | RFC 5280 | — | P4 | M |
 | Certificate Transparency | ❌ | RFC 6962 | — | P4 | M |
-| Name constraints checking | ❌ | RFC 5280 §4.2.1.10 | — | P4 | M |
+| Name constraints checking | ❌ | RFC 5280 §4.2.1.10 | — (a CRITICAL nameConstraints certificate is rejected via `unsupported-critical-extension` until this lands — RFC 5280 §4.2) | P4 | M |
 
 **✅ Path building (resolved):** `buildCertificatePath` (certificates/certificate-path.ts)
 builds the RFC 5280 §6.1 path from the leaf with a depth-first search that BACKTRACKS over

@@ -40,6 +40,53 @@
 #   unrelated-ca/              a standalone CA whose subject DN matches
 #                              nothing else — the "wrong anchor" fixture
 #
+# Extension-policy fixtures (tests/certificate-extension-policy.test.ts —
+# unrecognized critical extensions are rejected, extendedKeyUsage is enforced
+# exactly as Chromium 140 / BoringSSL pki enforce it):
+#
+#   unknown-critical/          root + an intermediate carrying a critical
+#                              UNKNOWN OID (1.2.3.4.5.6.7.8) + leaves: the
+#                              leaf variant rejects at index 0, the
+#                              intermediate variant at index 1, and the same
+#                              OID NON-critical is accepted. openssl verify
+#                              rejects the critical variants too (error 34
+#                              unhandled critical extension — agreement).
+#   recognized-critical/<f>/   one pair per OID family BoringSSL handles when
+#                              critical (basicConstraints, keyUsage,
+#                              extendedKeyUsage, subjectAltName,
+#                              certificatePolicies-with-CPS-qualifier,
+#                              policyMappings, policyConstraints,
+#                              inhibitAnyPolicy, MSApplicationPolicies+EKU) —
+#                              every chain must VERIFY (Chrome accepts). The
+#                              MSApplicationPolicies one is the exception:
+#                              openssl does not know that OID (error 34) while
+#                              Chrome ignores it when an EKU extension is
+#                              present — the script does not openssl-verify it.
+#   nameconstraints-critical/  leaf with critical nameConstraints (permitted
+#                              DNS:example.com, matching its SAN): openssl
+#                              PROCESSES name constraints and accepts; this
+#                              verifier rejects per RFC 5280 §4.2 until the
+#                              name-constraints subset lands. The acceptance
+#                              by openssl is asserted to document the
+#                              divergence.
+#   eku/                       root → intermediate (NO EKU) → leaf in six EKU
+#                              variants (serverAuth [ok], anyExtendedKeyUsage
+#                              [ok], serverAuth+clientAuth [ok], clientAuth
+#                              only [Chrome rejects], EMPTY sequence [Chrome
+#                              rejects], absent [ok]) + an intermediate with
+#                              clientAuth-only EKU above a serverAuth leaf
+#                              [Chrome rejects at index 1]. Plain `openssl
+#                              verify` checks no purpose, so it accepts every
+#                              variant — the script verifies the STRUCTURE
+#                              (that openssl can build each chain) but the
+#                              accept/reject decision is Chrome's EKU policy.
+#   anchor-critical/           root carrying a critical UNKNOWN OID above a
+#                              standard intermediate + leaf — the anchor-in-
+#                              issuer-position exemption (Chrome checks no
+#                              critical extensions on a trust anchor;
+#                              openssl does and rejects — divergence, not
+#                              openssl-verified)
+#
 # WHY the PSS post-processing step: OpenSSL 3.6's certificate signing paths
 # (`req -x509`, `x509 -req`) always encode the DEFAULT PSS parameters
 # (saltLength 20) into the certificate's AlgorithmIdentifier, silently
@@ -118,6 +165,160 @@ PATHLEN0_CA_EXT="[ v3_ca_pathlen0 ]
 basicConstraints = critical, CA:TRUE, pathlen:0
 keyUsage = critical, keyCertSign, cRLSign
 subjectKeyIdentifier = hash
+"
+
+# Extension-policy ext-file (extension-policy fixtures; see the header block).
+# Every leaf section is COMPLETE (the base leaf set plus the variant), because
+# extfile sections cannot inherit and a repeated OID would trip the
+# duplicate-extension rejection. UNKNOWN_CRIT_OID 1.2.3.4.5.6.7.8 sits in a
+# private arc no verifier processes; `DER:0500` is a NULL extnValue, `DER:3000`
+# an EMPTY SEQUENCE (the empty EKU), `DER:300A300806062A030405060708` a
+# SEQUENCE OF one PolicyInformation { OID 1.2.3.4.5.6.7.8 } for the raw
+# MSApplicationPolicies extension (openssl has no native section for it).
+POLICY_EXT_CNF="[ v3_leaf_unknown_crit ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+1.2.3.4.5.6.7.8 = critical, DER:0500
+
+[ v3_leaf_unknown_noncrit ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+1.2.3.4.5.6.7.8 = DER:0500
+
+[ v3_recog_basic-constraints ]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+
+[ v3_recog_key-usage ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+
+[ v3_recog_ext-key-usage ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = critical, serverAuth
+subjectAltName = DNS:example.com
+
+[ v3_recog_subject-alt-name ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = critical, DNS:example.com
+
+[ v3_recog_certificate-policies ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+certificatePolicies = critical, @recog_pol
+
+[ recog_pol ]
+policyIdentifier = 1.2.3.4.5.6.7.8
+CPS.1 = https://cps.example/policy
+
+[ v3_recog_policy-mappings ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+policyMappings = critical, @recog_polmap
+
+[ recog_polmap ]
+1.2.3.4.5.6.7.8 = 2.4.6.8.10.12.14.16
+
+[ v3_recog_policy-constraints ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+policyConstraints = critical, requireExplicitPolicy:0
+
+[ v3_recog_inhibit-any-policy ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+inhibitAnyPolicy = critical, 0
+
+[ v3_recog_ms-application-policies ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+1.3.6.1.4.1.311.21.10 = critical, DER:300A300806062A030405060708
+
+[ v3_leaf_nc_crit ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+nameConstraints = critical, permitted;DNS:example.com
+
+[ v3_eku_leaf ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+
+[ v3_eku_leaf-anyeku ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = anyExtendedKeyUsage
+subjectAltName = DNS:example.com
+
+[ v3_eku_leaf-serverauth-clientauth ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth, clientAuth
+subjectAltName = DNS:example.com
+
+[ v3_eku_leaf-clientauth ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = clientAuth
+subjectAltName = DNS:example.com
+
+[ v3_eku_leaf-empty ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = DER:3000
+subjectAltName = DNS:example.com
+
+[ v3_eku_leaf-noeku ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+subjectAltName = DNS:example.com
+
+[ v3_int_clientauth ]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+extendedKeyUsage = clientAuth
+"
+
+# The unknown-critical intermediate: a normal constrained CA plus the critical
+# unknown OID.
+UNKNOWN_CRIT_INT_CNF="[ v3_int_unknown_crit ]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+1.2.3.4.5.6.7.8 = critical, DER:0500
+"
+
+# The anchor-critical root: a normal CA plus the critical unknown OID.
+ANCHOR_CRIT_CA_CNF="[ v3_ca_unknown_crit ]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+1.2.3.4.5.6.7.8 = critical, DER:0500
 "
 
 write_ext_files() {
@@ -711,6 +912,246 @@ gen_long_chain() {
     echo "generated long-chain"
 }
 
+# The extension-policy ext-file (see the header block): every leaf variant is a
+# FULL section (no section inheritance in extfiles — and a family must never
+# duplicate an OID the base leaf already carries, which would trip the
+# duplicate-OID rejection). UNKNOWN_CRIT_OID is a private-branch OID under
+# 1.2.3 (example arcs from RFC 5280's §Appendix) that no verifier processes;
+# DER:0500 is a NULL extnValue, DER:3000 an EMPTY SEQUENCE (the empty EKU).
+write_policy_ext_files() {
+    printf '%s' "$POLICY_EXT_CNF" > "$DIR/.policy-ext.cnf"
+    printf '%s' "$UNKNOWN_CRIT_INT_CNF" > "$DIR/.unknown-crit-int.cnf"
+    printf '%s' "$ANCHOR_CRIT_CA_CNF" > "$DIR/.anchor-crit-ca.cnf"
+}
+
+# gen_unknown_critical — the unrecognized-critical-extension fixtures: a clean
+# root; a leaf whose extension set adds critical 1.2.3.4.5.6.7.8 (reject at
+# index 0); the same leaf extension set with the OID NON-critical (accept); an
+# intermediate carrying the critical unknown OID with a clean leaf under it
+# (reject at index 1). openssl verify must REJECT both critical variants
+# (error 34, unhandled critical extension) and ACCEPT the non-critical one —
+# asserted here so a generator mistake cannot silently flip the polarity.
+gen_unknown_critical() {
+    local out="$DIR/unknown-critical"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=unknown-crit-root.example" -days "$DAYS" -set_serial 1000 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    # Leaf variant: critical unknown OID.
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1001 \
+        -days "$DAYS" -extfile "$DIR/.policy-ext.cnf" -extensions v3_leaf_unknown_crit \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    # Non-critical variant of the SAME OID (fresh key, own serial).
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-noncritical-key.pem" -out "$out/leaf-noncritical.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf-noncritical.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1002 \
+        -days "$DAYS" -extfile "$DIR/.policy-ext.cnf" -extensions v3_leaf_unknown_noncrit \
+        -out "$out/leaf-noncritical.pem" -sha256 >/dev/null 2>&1
+    # Intermediate variant: critical unknown OID on the issuer, clean leaf below.
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=unknown-crit-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1003 \
+        -days "$DAYS" -extfile "$DIR/.unknown-crit-int.cnf" -extensions v3_int_unknown_crit \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-under-int-key.pem" -out "$out/leaf-under-int.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf-under-int.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 1004 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf-under-int.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr" "$out/leaf-noncritical.csr" "$out/intermediate.csr" "$out/leaf-under-int.csr"
+    # openssl AGREES with the rejection of both critical variants and the
+    # acceptance of the non-critical one — assert all three polarities.
+    if "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1; then
+        echo "error: unknown-critical/leaf.pem verifies but must NOT (critical unknown OID)" >&2
+        exit 1
+    fi
+    if ! "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf-noncritical.pem" >/dev/null 2>&1; then
+        echo "error: unknown-critical/leaf-noncritical.pem does not verify (same OID non-critical must pass)" >&2
+        exit 1
+    fi
+    if "$OPENSSL" verify -CAfile "$out/ca.pem" \
+        -untrusted "$out/intermediate.pem" \
+        "$out/leaf-under-int.pem" >/dev/null 2>&1; then
+        echo "error: unknown-critical intermediate chain verifies but must NOT" >&2
+        exit 1
+    fi
+    echo "generated unknown-critical"
+}
+
+# gen_recognized_critical <name> <section> <openssl-verdict> — one pair per OID
+# family BoringSSL handles when critical (see RECOGNIZED_CRITICAL_EXTENSION_OIDS
+# and the conditional certificatePolicies / MSApplicationPolicies cases). The
+# leaf carries the FULL standard leaf set with the family's extension marked
+# critical. The third argument pins openssl's verdict: "pass" for the eight
+# families openssl knows (Chrome accepts every one of these critical), "fail"
+# for ms-application-policies — the documented exception where openssl does not
+# know the OID (error 34, unhandled critical extension) while Chrome ignores it
+# when an EKU extension is present. Asserting BOTH verdicts turns a generator
+# mistake (or an openssl behavior change) into a loud failure instead of a
+# silently flipped polarity.
+gen_recognized_critical() {
+    local name="$1" section="$2" expect_verify="$3"
+    local out="$DIR/recognized-critical/$name"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=$name-root.example" -days "$DAYS" -set_serial 1010 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1011 \
+        -days "$DAYS" -extfile "$DIR/.policy-ext.cnf" -extensions "$section" \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr"
+    if [ "$expect_verify" = "pass" ]; then
+        "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1
+    else
+        if "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1; then
+            echo "error: recognized-critical/$name verifies but must NOT with openssl (expected unhandled-critical divergence)" >&2
+            exit 1
+        fi
+    fi
+    echo "generated recognized-critical/$name"
+}
+
+# gen_nameconstraints_critical — a leaf with CRITICAL nameConstraints whose
+# permitted subtree covers its own SAN (permitted;DNS:example.com). openssl
+# PROCESSES name constraints and accepts (asserted — that acceptance documents
+# the divergence); this verifier does NOT process name constraints yet, and
+# RFC 5280 §4.2 requires rejecting an unprocessed critical extension, so the
+# TLS-side outcome is `unsupported-critical-extension` until the
+# name-constraints subset lands.
+gen_nameconstraints_critical() {
+    local out="$DIR/nameconstraints-critical"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=nc-crit-root.example" -days "$DAYS" -set_serial 1020 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1021 \
+        -days "$DAYS" -extfile "$DIR/.policy-ext.cnf" -extensions v3_leaf_nc_crit \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr"
+    if ! "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1; then
+        echo "error: nameconstraints-critical/leaf.pem must verify with openssl (openssl processes name constraints; the fixture's constraint covers its own SAN)" >&2
+        exit 1
+    fi
+    echo "generated nameconstraints-critical"
+}
+
+# gen_eku — the extendedKeyUsage fixtures. ONE root → intermediate (NO EKU on
+# the intermediate — itself the "intermediate without EKU → ok" fixture) with
+# SIX leaf variants signed from the same CSR key, plus a second intermediate
+# with clientAuth-only EKU above a serverAuth leaf. Plain `openssl verify`
+# checks no purpose, so it accepts every variant (asserted per chain to prove
+# the fixtures are structurally sound); the accept/reject POLARITY the tests
+# assert is Chrome's SERVER_AUTH EKU policy, not openssl's.
+gen_eku() {
+    local out="$DIR/eku"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=eku-root.example" -days "$DAYS" -set_serial 1030 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=eku-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1031 \
+        -days "$DAYS" -extfile "$DIR/.chain-int-ext.cnf" -extensions v3_chain_int \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/intermediate.csr"
+    # One leaf key, six extension variants (each variant is a fresh certificate
+    # with its own serial; the parsed EKU OID list is what differs).
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    local serial=1040 variant
+    for variant in leaf leaf-anyeku leaf-serverauth-clientauth leaf-clientauth leaf-empty leaf-noeku; do
+        "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+            -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial "$serial" \
+            -days "$DAYS" -extfile "$DIR/.policy-ext.cnf" -extensions "v3_eku_$variant" \
+            -out "$out/$variant.pem" -sha256 >/dev/null 2>&1
+        serial=$((serial + 1))
+        "$OPENSSL" verify -CAfile "$out/ca.pem" \
+            -untrusted "$out/intermediate.pem" "$out/$variant.pem" >/dev/null 2>&1
+    done
+    rm -f "$out/leaf.csr"
+    # The clientAuth-only INTERMEDIATE above a serverAuth leaf: Chrome's
+    # VerifyExtendedKeyUsage adds kEkuLacksServerAuth for every path
+    # certificate carrying an EKU without serverAuth/anyEKU — intermediates
+    # included — so the chain rejects at index 1.
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/int-clientauth-key.pem" -out "$out/int-clientauth.csr" \
+        -subj "/CN=eku-int-clientauth.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/int-clientauth.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1050 \
+        -days "$DAYS" -extfile "$DIR/.policy-ext.cnf" -extensions v3_int_clientauth \
+        -out "$out/int-clientauth.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/int-clientauth-leaf-key.pem" -out "$out/int-clientauth-leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/int-clientauth-leaf.csr" \
+        -CA "$out/int-clientauth.pem" -CAkey "$out/int-clientauth-key.pem" -set_serial 1051 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/int-clientauth-leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/int-clientauth.csr" "$out/int-clientauth-leaf.csr"
+    "$OPENSSL" verify -CAfile "$out/ca.pem" \
+        -untrusted "$out/int-clientauth.pem" "$out/int-clientauth-leaf.pem" >/dev/null 2>&1
+    echo "generated eku"
+}
+
+# gen_anchor_critical — a trust anchor carrying a critical UNKNOWN OID above a
+# standard intermediate + leaf. Chrome checks NO critical extensions on a
+# trust anchor in issuer position ("Don't do any other checks for root
+# certificates" in BoringSSL's verification loop), so this chain verifies;
+# openssl DOES police the root (error 34 at depth 1) and rejects — the
+# deliberate divergence is documented here by NOT openssl-verifying the chain.
+# The same root doubles as the pinned-position exemption material: parsed as
+# BOTH chain and anchor it matches by identity (subject DN + SPKI bytes), and
+# the critical extension must still be exempt.
+gen_anchor_critical() {
+    local out="$DIR/anchor-critical"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=anchor-critical-root.example" -days "$DAYS" -set_serial 1060 \
+        -config "$DIR/.anchor-crit-ca.cnf" -extensions v3_ca_unknown_crit -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=anchor-critical-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1061 \
+        -days "$DAYS" -extfile "$DIR/.chain-int-ext.cnf" -extensions v3_chain_int \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 1062 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/intermediate.csr" "$out/leaf.csr"
+    echo "generated anchor-critical"
+}
+
 # gen_unrelated_ca — a standalone CA whose subject DN matches nothing else in
 # the fixture tree: the "wrong anchor" and "cycle/no-issuer" anchor material.
 gen_unrelated_ca() {
@@ -725,7 +1166,8 @@ gen_unrelated_ca() {
 
 main() {
     write_ext_files
-    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf"' EXIT
+    write_policy_ext_files
+    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf"' EXIT
 
     gen_pair rsa-pkcs1-sha256 "rsa:2048" "-sha256" "rsa:2048" "-sha256"
     gen_pair rsa-pkcs1-sha384 "rsa:2048" "-sha384" "rsa:2048" "-sha384"
@@ -793,6 +1235,24 @@ main() {
     gen_backtrack
     gen_long_chain
     gen_unrelated_ca
+
+    # Extension-policy fixtures (see the header block for the shapes).
+    gen_unknown_critical
+    # Every recognized-critical family passes openssl verify EXCEPT
+    # ms-application-policies (the documented openssl divergence — see
+    # gen_recognized_critical); the verdict is pinned per family.
+    gen_recognized_critical basic-constraints v3_recog_basic-constraints pass
+    gen_recognized_critical key-usage v3_recog_key-usage pass
+    gen_recognized_critical ext-key-usage v3_recog_ext-key-usage pass
+    gen_recognized_critical subject-alt-name v3_recog_subject-alt-name pass
+    gen_recognized_critical certificate-policies v3_recog_certificate-policies pass
+    gen_recognized_critical policy-mappings v3_recog_policy-mappings pass
+    gen_recognized_critical policy-constraints v3_recog_policy-constraints pass
+    gen_recognized_critical inhibit-any-policy v3_recog_inhibit-any-policy pass
+    gen_recognized_critical ms-application-policies v3_recog_ms-application-policies fail
+    gen_nameconstraints_critical
+    gen_eku
+    gen_anchor_critical
 
     # OpenSSL itself must accept every generated chain.
     for pair in rsa-pkcs1-sha256 rsa-pkcs1-sha384 rsa-pkcs1-sha512 \

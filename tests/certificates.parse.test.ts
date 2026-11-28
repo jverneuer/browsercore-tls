@@ -421,15 +421,17 @@ describe("extensions block parser errors", () => {
         expect(() => parseCertificate(der)).toThrow(/expected extensions SEQUENCE/);
     });
 
-    it("skips an extension entry that is not a SEQUENCE", () => {
-        // SEQUENCE OF { INTEGER } — entry is not a SEQUENCE. The parser is lenient
-        // here: it stops scanning extensions rather than throwing, so the cert parses
-        // and falls back to the CN (no valid SANs were extracted).
+    it("throws when an extension entry is not a SEQUENCE", () => {
+        // SEQUENCE OF { INTEGER } — an extension entry that is not itself a
+        // SEQUENCE is a structural fault, not a scan stop: BoringSSL's
+        // ParseExtensions reads each element and ParseExtension's ReadSequence
+        // fails, rejecting the whole certificate (RFC 5280 §4.1.2.9 requires
+        // every entry of Extensions to be an Extension SEQUENCE). The parser
+        // used to stop scanning silently, which accepted certificates Chrome
+        // rejects.
         const tail = tailWith(wrapSequence(wrapInteger(new Uint8Array([0x00]))));
         const { der } = makeCertWithTail("example.com", tail);
-        const cert = parseCertificate(der);
-        expect(cert.subjectAltNames).toEqual([]);
-        expect(cert.commonName).toBe("example.com");
+        expect(() => parseCertificate(der)).toThrow(/expected Extension SEQUENCE inside extensions block/);
     });
 
     it("throws when the extnValue is not an OCTET STRING", () => {

@@ -39,24 +39,34 @@ import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT, parsePathLenConstraint } f
 import {
     buildCertificatePath,
     type CertificateChain,
+    type CertificateExtension,
     type ParsedCertificate,
     type TrustAnchor,
 } from "./certificate-path.js";
 import {
     parseBasicConstraints,
     parseCommonName,
+    parseExtendedKeyUsage,
     parseExtensionsBlock,
     parseKeyUsage,
     parseName,
     parseSubjectAltNames,
 } from "./cert-extensions.js";
+import {
+    BASIC_CONSTRAINTS_OID,
+    EXTENDED_KEY_USAGE_OID,
+    KEY_USAGE_OID,
+    SUBJECT_ALT_NAME_OID,
+} from "./extension-policy.js";
 
 export type { Certificate };
 
 // The chain/anchor types live in the path module (its dependency-leaf position
 // lets certificates.ts import them one-way, no cycle); re-exported so the
 // historical import path (certificates.js) stays the single public surface.
-export type { CertificateChain, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
+// CertificateExtension is re-exported because ParsedCertificate.extensions is
+// part of the public parsed-certificate shape.
+export type { CertificateChain, CertificateExtension, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
 export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificate-path.js";
 
 /**
@@ -179,30 +189,48 @@ export function parseCertificateDetails(buf: Uint8Array): ParsedCertificate {
     // keyCertSign when the extension is there at all.
     let keyUsagePresent = false;
     let keyUsageKeyCertSign = false;
+    // extendedKeyUsage PRESENCE is tracked separately from its OID list for
+    // the same reason: an EMPTY EKU sequence is "present, permitting nothing"
+    // and fails the SERVER_AUTH rule, while an absent extension is accepted
+    // (Chrome's kEkuNotPresent warning only).
+    let extendedKeyUsagePresent = false;
+    let extendedKeyUsage: readonly string[] = [];
     let isCa = false;
     let pathLenConstraint: number | null = null;
     let commonName: string | undefined;
+    // The full ordered extension inventory — every extension with its critical
+    // flag and raw extnValue contents — is what the critical-extension policy
+    // iterates on the built path (RFC 5280 §4.2 via BoringSSL
+    // VerifyNoUnconsumedCriticalExtensions).
+    let extensionInventory: readonly CertificateExtension[] = [];
 
     while (o < tbs.end) {
         const tag = peekTag(buf, o);
         if (tag === 0xa3) {
             // extensions [3] EXPLICIT: a SEQUENCE OF Extension inside a [3] wrapper.
             const extWrapper = readTlv(buf, o);
-            const extensions = parseExtensionsBlock(buf, extWrapper.valueStart, extWrapper.end);
-            for (const ext of extensions) {
+            extensionInventory = parseExtensionsBlock(buf, extWrapper.valueStart, extWrapper.end);
+            for (const ext of extensionInventory) {
                 switch (ext.oid) {
-                    case "2.5.29.17":
+                    case SUBJECT_ALT_NAME_OID:
                         subjectAltNames = parseSubjectAltNames(ext.value);
                         break;
-                    case "2.5.29.15":
+                    case KEY_USAGE_OID:
                         keyUsagePresent = true;
                         ({ digitalSignature: keyUsageDigitalSignature, keyEncipherment: keyUsageKeyEncipherment } =
                             parseKeyUsage(ext.value));
                         keyUsageKeyCertSign = hasKeyUsageBit(ext.value, KEY_USAGE_KEY_CERT_SIGN_BIT);
                         break;
-                    case "2.5.29.19":
+                    case BASIC_CONSTRAINTS_OID:
                         isCa = parseBasicConstraints(ext.value);
                         pathLenConstraint = parsePathLenConstraint(ext.value);
+                        break;
+                    case EXTENDED_KEY_USAGE_OID:
+                        // SEQUENCE OF KeyPurposeId; a malformed value throws
+                        // here (BoringSSL kFailedParsingEku rejects the
+                        // certificate at parse time the same way).
+                        extendedKeyUsagePresent = true;
+                        extendedKeyUsage = parseExtendedKeyUsage(ext.value);
                         break;
                     default:
                         break;
@@ -246,6 +274,9 @@ export function parseCertificateDetails(buf: Uint8Array): ParsedCertificate {
         keyUsageKeyEncipherment,
         keyUsagePresent,
         keyUsageKeyCertSign,
+        extensions: extensionInventory,
+        extendedKeyUsagePresent,
+        extendedKeyUsage,
         signatureAlgorithm,
         selfSigned,
         signatureValue,

@@ -86,7 +86,23 @@ export type CertificateFailureReason =
     /** An intermediate carries keyUsage but without the keyCertSign bit. */
     | "missing-key-cert-sign"
     /** A pathLenConstraint on an issuer is exceeded by the path below it. */
-    | "path-too-long";
+    | "path-too-long"
+    /**
+     * A path certificate (leaf or intermediate) carries a CRITICAL extension
+     * this verifier does not handle (RFC 5280 §4.2; BoringSSL
+     * `VerifyNoUnconsumedCriticalExtensions`). The message names the OID and
+     * the certificate. The trust anchor is exempt.
+     */
+    | "unsupported-critical-extension"
+    /**
+     * A path certificate (leaf or intermediate) carries an extendedKeyUsage
+     * extension that contains neither id-kp-serverAuth (1.3.6.1.5.5.7.3.1)
+     * nor anyExtendedKeyUsage (2.5.29.37.0) — BoringSSL
+     * `VerifyExtendedKeyUsage` KeyPurpose::SERVER_AUTH ("Legacy compatible",
+     * kEkuLacksServerAuth), the policy Chromium 140 enforces. A missing EKU
+     * EXTENSION is accepted; the message names the certificate.
+     */
+    | "missing-server-auth-eku";
 
 /**
  * Certificate validation failed for a specific, typed reason (RFC 5280 §6.1
