@@ -13,6 +13,8 @@ directory: `ca.pem` / `ca-key.pem` (self-signed root) and `leaf.pem` /
 | `ecdsa-p256` / `ecdsa-p384` / `ecdsa-p521` | ecdsa-with-SHA256/384/512 | `ecdsa_secp256r1_sha256` / `ecdsa_secp384r1_sha384` / `ecdsa_secp521r1_sha512` |
 | `ed25519` | id-Ed25519 (parameters absent) | `ed25519` |
 | `sha1` | sha1WithRSAEncryption | rejected (`sha1`) — the CA is self-signed and exempt from policy; the leaf is not |
+| `md5` | md5WithRSAEncryption | rejected (`md5`) |
+| `ecdsa-sha1` | ecdsa-with-SHA1 (OID 1.2.840.10045.4.1) | rejected (`sha1`) |
 
 Regenerate with:
 

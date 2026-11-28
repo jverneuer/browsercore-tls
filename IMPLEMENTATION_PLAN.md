@@ -189,7 +189,7 @@ never checked.
 | x448 key exchange | ❌ | `connection/key-exchange.ts:75-79` | P4 | M |
 | FFDHE groups | ❌ | `connection/key-exchange.ts:76-79` | P4 | M |
 | Post-quantum hybrid (Kyber/MLKEM) | 🔶 | Advertised only (`types.ts:87-88`) | P4 | L |
-| ECDSA signature verification | ✅ | `certificates/signature-algorithm.ts` | — | — |
+| ECDSA signature verification | ✅ | mapping `certificates/signature-algorithm.ts`; verification via `CryptoProvider.verifySignature` | — | — |
 | RSA-PSS verification | ✅ | `certificates/signature-algorithm.ts` + `test-helpers.ts` `verifySignature` | — | — |
 | RSA-PKCS1 verification | ✅ | `test-helpers.ts` `verifySignature` | — | — |
 | Ed25519 verification | ✅ | `certificates/signature-algorithm.ts` + `test-helpers.ts` (null-digest verify) | — | — |

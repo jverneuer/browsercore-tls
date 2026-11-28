@@ -99,6 +99,12 @@ function readAlgorithmIdentifier(buf: Uint8Array, start: number): AlgorithmIdent
     if (oidTlv.end >= seq.end) {
         return { oid };
     }
+    // DELIBERATELY LENIENT: only the FIRST element after the OID is captured
+    // and any further trailing elements inside the AlgorithmIdentifier are
+    // ignored (strict DER/X.690 would reject them). BoringSSL and OpenSSL are
+    // equally lenient, real encoders never emit trailing junk, and refusing
+    // here would break chains those verifiers accept — the parser must accept
+    // what Chrome accepts.
     return { oid, parameters: readTlv(buf, oidTlv.end) };
 }
 
@@ -110,8 +116,15 @@ function isNullParameters(tlv: Tlv | undefined): boolean {
 /**
  * Read a DER INTEGER used inside RSA-PSS parameters (saltLength, trailerField).
  * Returns null on anything non-conforming (wrong tag, empty content, negative,
- * or longer than 4 bytes): a bad PSS parameter is an algorithm rejection
- * ("pss-parameters"), never a certificate that fails to parse.
+ * longer than 4 bytes, or a NON-MINIMAL encoding): a bad PSS parameter is an
+ * algorithm rejection ("pss-parameters"), never a certificate that fails to
+ * parse.
+ *
+ * Non-minimal means the content carries a padding octet DER does not require:
+ * a leading 0x00 is legal only when the next byte's high bit is set (keeping
+ * the value positive), and a leading 0xFF only in the mirrored negative case.
+ * BoringSSL rejects non-minimal encodings the same way — a saltLength of
+ * `02 02 00 20` is not a valid encoding of 32.
  */
 function readPssInteger(buf: Uint8Array, tlv: Tlv): number | null {
     if (tlv.tag !== 0x02) {
@@ -122,7 +135,20 @@ function readPssInteger(buf: Uint8Array, tlv: Tlv): number | null {
         return null;
     }
     const first = buf[tlv.valueStart];
-    if (first === undefined || first >= 0x80) {
+    if (first === undefined) {
+        return null;
+    }
+    if (length > 1) {
+        const second = buf[tlv.valueStart + 1] ?? 0;
+        if (
+            (first === 0x00 && (second & 0x80) === 0) ||
+            (first === 0xff && (second & 0x80) !== 0)
+        ) {
+            // Redundant padding octet — non-minimal DER (BoringSSL rejects it).
+            return null;
+        }
+    }
+    if (first >= 0x80) {
         // Negative INTEGER (high bit set, no padding byte) — non-conforming here.
         return null;
     }
@@ -168,6 +194,10 @@ function mgf1DigestOidOf(buf: Uint8Array, maskGen: AlgorithmIdentifier): string 
     if (params === undefined || params.tag !== 0x30) {
         return undefined;
     }
+    // DELIBERATELY LENIENT: only the leading digest OID is read; anything
+    // trailing inside the MGF1 parameters is ignored (strict DER would reject
+    // it). BoringSSL/OpenSSL are lenient here too and no real encoder emits
+    // trailing elements — matching their behaviour keeps valid chains working.
     const oidTlv = readTlv(buf, params.valueStart);
     if (oidTlv.tag !== 0x06) {
         return undefined;

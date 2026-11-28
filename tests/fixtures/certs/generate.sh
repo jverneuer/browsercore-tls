@@ -251,10 +251,19 @@ main() {
     # self-signed and therefore exempt — exactly the old-root case.
     gen_pair sha1 "rsa:2048" "-sha1" "rsa:2048" "-sha1"
 
+    # md5WithRSAEncryption pair: rejected with reason "md5" (policy), giving
+    # the rejection a real-openssl fixture instead of only hand-built DER.
+    gen_pair md5 "rsa:2048" "-md5" "rsa:2048" "-md5"
+
+    # ecdsa-with-SHA1 pair: rejected with reason "sha1" (policy) — the ECDSA
+    # SHA-1 OID (1.2.840.10045.4.1), distinct from sha1WithRSAEncryption.
+    gen_pair ecdsa-sha1 "ec -pkeyopt ec_paramgen_curve:P-256" "-sha1" \
+        "ec -pkeyopt ec_paramgen_curve:P-256" "-sha1"
+
     # OpenSSL itself must accept every generated chain.
     for pair in rsa-pkcs1-sha256 rsa-pkcs1-sha384 rsa-pkcs1-sha512 \
         rsa-pss-sha256 rsa-pss-sha384 rsa-pss-sha512 \
-        ecdsa-p256 ecdsa-p384 ecdsa-p521 ed25519 sha1; do
+        ecdsa-p256 ecdsa-p384 ecdsa-p521 ed25519 sha1 md5 ecdsa-sha1; do
         verify_pair "$pair"
         echo "verified $pair"
     done

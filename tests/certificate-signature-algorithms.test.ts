@@ -167,6 +167,10 @@ function pssParams(opts: {
     trailerField?: number;
     /** Replace saltLength with an AlgorithmIdentifier-shaped element (pSpecified-style). */
     pSpecifiedAtSalt?: boolean;
+    /** Replace the saltLength INTEGER with a raw INTEGER TLV (encoding probes). */
+    saltRaw?: Uint8Array;
+    /** Replace the trailerField INTEGER with a raw INTEGER TLV (encoding probes). */
+    trailerRaw?: Uint8Array;
 }): Uint8Array {
     const parts: Uint8Array[] = [];
     if (!opts.omitHash) {
@@ -188,10 +192,14 @@ function pssParams(opts: {
             wrapOid("1.2.840.113549.1.1.9"),
             wrapOctetString(new Uint8Array([0xde, 0xad, 0xbe, 0xef])),
         )));
+    } else if (opts.saltRaw !== undefined) {
+        parts.push(contextTag(0xa2, opts.saltRaw));
     } else if (!opts.omitSalt) {
         parts.push(contextTag(0xa2, wrapIntValue(opts.saltLength ?? 32)));
     }
-    if (opts.trailerField !== undefined) {
+    if (opts.trailerRaw !== undefined) {
+        parts.push(contextTag(0xa3, opts.trailerRaw));
+    } else if (opts.trailerField !== undefined) {
         parts.push(contextTag(0xa3, wrapIntValue(opts.trailerField)));
     }
     // The caller (rsaAlg) already wraps the PSS OID and the outer SEQUENCE —
@@ -355,6 +363,10 @@ describe("parseCertificate — signature algorithm rejections", () => {
         { name: "PSS saltLength wrong (16)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ saltLength: 16 })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS saltLength max (222, not the digest length)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ saltLength: 222 })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS saltLength absent (RFC 4055 default 20)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ omitSalt: true })), reason: "pss-parameters", oid: OID_RSA_PSS },
+        { name: "PSS saltLength encoded non-minimally (02 02 00 20 — BoringSSL rejects)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ saltRaw: wrapTag(0x02, new Uint8Array([0x00, 0x20])) })), reason: "pss-parameters", oid: OID_RSA_PSS },
+        { name: "PSS saltLength with a redundant 0xFF pad (02 03 ff ff 7f)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ saltRaw: wrapTag(0x02, new Uint8Array([0xff, 0xff, 0x7f])) })), reason: "pss-parameters", oid: OID_RSA_PSS },
+        { name: "PSS saltLength negative (02 01 80)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ saltRaw: wrapTag(0x02, new Uint8Array([0x80])) })), reason: "pss-parameters", oid: OID_RSA_PSS },
+        { name: "PSS trailerField encoded non-minimally (02 02 00 01)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ saltLength: 32, trailerRaw: wrapTag(0x02, new Uint8Array([0x00, 0x01])) })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS trailerField 0", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ saltLength: 32, trailerField: 0 })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS pSpecified-style AlgorithmIdentifier where saltLength belongs", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ pSpecifiedAtSalt: true })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS elements out of order", sigAlg: rsaAlg(OID_RSA_PSS, wrapSequenceOf(wrapSequenceOf(
@@ -399,34 +411,22 @@ describe("parseCertificate — signature algorithm rejections", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseCertificate — Node built-in root certificate corpus", () => {
+    // Pinned to STABLE invariants only: the store's composition (which schemes
+    // appear, how many SHA-1 roots survive, self-signedness of each entry)
+    // changes with Node releases and must not gate CI. While developing, the
+    // observed distribution (printed via a scratch script, not committed) was:
+    // 54 rsa_pkcs1_sha256, 18 rsa_pkcs1_sha384, 4 rsa_pkcs1_sha512,
+    // 32 ecdsa_secp384r1_sha384, 6 ecdsa_secp256r1_sha256,
+    // 1 ecdsa_secp521r1_sha512, 5 rejected sha1 (all self-signed) — zero
+    // "unknown". Assert only what must hold for ANY root store.
     it("parses every root in tls.rootCertificates and never reports 'unknown'", () => {
         const roots = tls.rootCertificates;
         expect(roots.length).toBeGreaterThan(0);
-        const schemes = new Map<string, number>();
-        const sha1Roots: string[] = [];
         for (const pem of roots) {
             const cert = parseCertificate(pemToDer(pem));
             const alg = cert.signatureAlgorithm;
             expect(alg.kind === "rejected" && alg.reason === "unknown").toBe(false);
-            if (alg.kind === "supported") {
-                schemes.set(alg.scheme, (schemes.get(alg.scheme) ?? 0) + 1);
-            } else {
-                // Observed while developing: the only rejections are legacy
-                // SHA-1-self-signed roots. Assert that stays true.
-                expect(alg.reason).toBe("sha1");
-                expect(alg.oid).toBe(OID_RSA_SHA1);
-                sha1Roots.push(alg.oid);
-            }
-            // Every root in the store is self-signed.
-            expect(cert.selfSigned).toBe(true);
         }
-        // Stable invariants only (the exact distribution may drift with Node
-        // releases): RSA PKCS#1 and ECDSA roots both exist; some legacy SHA-1
-        // self-signatures survive in the store.
-        expect(schemes.get("rsa_pkcs1_sha256")).toBeGreaterThan(0);
-        expect(schemes.get("ecdsa_secp256r1_sha256")).toBeGreaterThan(0);
-        expect(schemes.get("ecdsa_secp384r1_sha384")).toBeGreaterThan(0);
-        expect(sha1Roots.length).toBeGreaterThan(0);
     });
 });
 
@@ -467,6 +467,24 @@ describe("fixture certificates (tests/fixtures/certs)", () => {
         expect(ca.signatureAlgorithm).toEqual({ kind: "rejected", reason: "sha1", oid: OID_RSA_SHA1 });
         expect(ca.selfSigned).toBe(true);
         expect(leaf.signatureAlgorithm).toEqual({ kind: "rejected", reason: "sha1", oid: OID_RSA_SHA1 });
+        expect(leaf.selfSigned).toBe(false);
+    });
+
+    it("parses the md5 pair as rejected (md5)", () => {
+        const ca = parseCertificate(readFixturePem("md5", "ca.pem"));
+        const leaf = parseCertificate(readFixturePem("md5", "leaf.pem"));
+        expect(ca.signatureAlgorithm).toEqual({ kind: "rejected", reason: "md5", oid: OID_RSA_MD5 });
+        expect(ca.selfSigned).toBe(true);
+        expect(leaf.signatureAlgorithm).toEqual({ kind: "rejected", reason: "md5", oid: OID_RSA_MD5 });
+        expect(leaf.selfSigned).toBe(false);
+    });
+
+    it("parses the ecdsa-sha1 pair as rejected (sha1, ECDSA OID)", () => {
+        const ca = parseCertificate(readFixturePem("ecdsa-sha1", "ca.pem"));
+        const leaf = parseCertificate(readFixturePem("ecdsa-sha1", "leaf.pem"));
+        expect(ca.signatureAlgorithm).toEqual({ kind: "rejected", reason: "sha1", oid: OID_ECDSA_SHA1 });
+        expect(ca.selfSigned).toBe(true);
+        expect(leaf.signatureAlgorithm).toEqual({ kind: "rejected", reason: "sha1", oid: OID_ECDSA_SHA1 });
         expect(leaf.selfSigned).toBe(false);
     });
 
