@@ -19,7 +19,11 @@
  *     ("rfc822Name is not ASCII" etc.);
  *   - an iPAddress whose octet length is not 4/16 (SAN) or 8/32 with a valid
  *     CIDR netmask (constraints) — "Failed parsing iPAddress";
- *   - a directoryName whose content is not exactly one SEQUENCE.
+ *   - a directoryName whose content does not BEGIN with a readable Name
+ *     SEQUENCE. Trailing bytes after that SEQUENCE are IGNORED, exactly like
+ *     BoringSSL: ParseGeneralName checks `parser.HasMore()` on the outer
+ *     parser, which ReadTagAndValue already consumed (general_names.cc
+ *     152-157), so junk inside the [4] TLV after the Name never rejects.
  *
  * Only the name forms BoringSSL's name-constraint engine actually uses are
  * retained (rfc822/dNS/directoryName/iPAddress — name_constraints.cc
@@ -127,10 +131,16 @@ export function parseGeneralName(
             // Name is a CHOICE { rdnSequence RDNSequence }, "therefore the
             // SEQUENCE tag is explicit. Remove it, since the name matching
             // functions expect only the value portion" (general_names.cc).
+            // BoringSSL then checks `parser.HasMore()` on the OUTER parser —
+            // the one ReadTagAndValue already consumed — so it is always
+            // false: bytes after the Name SEQUENCE inside the [4] TLV are
+            // silently ignored (general_names.cc:152-157; parser.cc
+            // ReadTagAndValue = PeekTagAndValue + Advance). Only a missing or
+            // non-SEQUENCE Name is the fault.
             const name = readTlv(buf, tlv.valueStart);
-            if (name.tag !== 0x30 || name.end !== tlv.end) {
+            if (name.tag !== 0x30) {
                 throw new TlsHandshakeError("certificate", {
-                    cause: new Error(`${oid}: directoryName must be exactly one SEQUENCE (Name) element`),
+                    cause: new Error(`${oid}: directoryName must carry a Name SEQUENCE element`),
                 });
             }
             // Keep the RDNSequence VALUE (without the outer SEQUENCE tag) —

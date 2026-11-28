@@ -204,10 +204,17 @@ describe("authorityInfoAccess value parity (kFailedParsingAia)", () => {
         expect(() => parseCertificateDetails(cert)).toThrow(/not ASCII/);
     });
 
-    it("rejects an unknown GeneralName location tag (kUnknownGeneralNameType)", () => {
-        const bad = wrapSequence(wrapOid("1.3.6.1.5.5.7.48.1"), wrapTag(0x89, new Uint8Array([0x00])));
-        const cert = makeCert([extension(AUTHORITY_INFO_ACCESS_OID, aia(bad), true)]);
-        expect(() => parseCertificateDetails(cert)).toThrow(/unknown GeneralName/);
+    it("accepts an accessLocation of ANY well-formed tag (ReadRawTLV — not just the nine GeneralName arms)", () => {
+        // ParseAuthorityInfoAccess reads the location with ReadRawTLV
+        // (parse_certificate.cc:813) and ParseAuthorityInfoAccessURIs only
+        // inspects [6] — an unknown tag such as [9] 0x99 is accepted and
+        // never retained (probe P5: Chrome accepts, the collapsed
+        // GeneralName-arm check rejected).
+        const other = wrapSequence(wrapOid("1.3.6.1.5.5.7.48.1"), wrapTag(0x99, new Uint8Array([0x00])));
+        const constructed = wrapSequence(wrapOid("1.3.6.1.5.5.7.48.2"), wrapTag(0xa4, wrapSequence(wrapTag(0x31, new Uint8Array(0)))));
+        const cert = makeCert([extension(AUTHORITY_INFO_ACCESS_OID, aia(other, constructed), true)]);
+        const parsed = parseCertificateDetails(cert);
+        expect(parsed.extensions.some((e) => e.oid === AUTHORITY_INFO_ACCESS_OID)).toBe(true);
     });
 
     it("rejects an AccessDescription whose accessMethod is not an OID", () => {

@@ -984,12 +984,28 @@ describe("name-match — the RFC 5280 §7.1 DN comparators (verify_name_match.cc
 // ---------------------------------------------------------------------------
 
 describe("general-names helpers", () => {
-    it("rejects a directoryName whose content is not exactly one SEQUENCE", () => {
-        // general_names.cc: `if (!name_parser.ReadTag(CBS_ASN1_SEQUENCE,
-        // &name_value) || parser.HasMore()) { return false; }`.
-        const two = concatBytes(wrapSequence(wrapTag(0x31, new Uint8Array(0))), wrapSequence(wrapTag(0x31, new Uint8Array(0))));
-        const san = wrapSequence(wrapTag(0xa4, two));
-        expect(() => parseGeneralNames(san, "2.5.29.17")).toThrow(/exactly one SEQUENCE/);
+    it("accepts a directoryName with trailing junk after the Name SEQUENCE (BoringSSL ignores the tail)", () => {
+        // general_names.cc:152-157 checks `parser.HasMore()` on the OUTER
+        // parser — the one ReadTagAndValue already fully consumed
+        // (parser.cc:61-67) — so bytes after the Name SEQUENCE inside the [4]
+        // TLV are silently ignored (probe P3: Chrome accepts
+        // `[4] SEQ(RDN) 02 01 01`).
+        const rdn = wrapTag(0x31, wrapSequence(wrapTag(0x06, encodeOid("2.5.4.3")), wrapTag(0x0c, new TextEncoder().encode("example.com"))));
+        const name = wrapSequence(rdn);
+        const junk = concatBytes(name, wrapInteger(new Uint8Array([0x01])));
+        const san = wrapSequence(wrapTag(0xa4, junk));
+        const names = parseGeneralNames(san, "2.5.29.17");
+        // The retained RDNSequence is the Name SEQUENCE's value, tail dropped.
+        expect(names.directoryNames).toHaveLength(1);
+        expect(Array.from(names.directoryNames[0] ?? new Uint8Array())).toEqual(Array.from(rdn));
+    });
+
+    it("rejects a directoryName whose content does not begin with a SEQUENCE", () => {
+        // The fault BoringSSL keeps: `!name_parser.ReadTag(CBS_ASN1_SEQUENCE,
+        // &name_value)` — the [4] value must START with the Name SEQUENCE.
+        const notASequence = wrapInteger(new Uint8Array([0x01]));
+        const san = wrapSequence(wrapTag(0xa4, notASequence));
+        expect(() => parseGeneralNames(san, "2.5.29.17")).toThrow(/Name SEQUENCE/);
     });
 
     it("isValidNetmask: all-zero mask is valid, non-contiguous bytes are not", () => {

@@ -21,7 +21,10 @@
  *
  *   - authorityInfoAccess — ParseAuthorityInfoAccessURIs: SEQUENCE SIZE
  *     (1..MAX) OF AccessDescription { accessMethod OID, accessLocation
- *     GeneralName }, nothing trailing; a URI accessLocation must be ASCII.
+ *     GeneralName }, nothing trailing. The accessLocation is read with
+ *     ReadRawTLV — ANY well-formed TLV tag is accepted (parse_certificate.cc
+ *     813); only a uniformResourceIdentifier [6] location gets the ASCII
+ *     check (:886-891), and other tags are simply never retained.
  *   - certificatePolicies — ParseCertificatePoliciesExtensionOids with
  *     fail_parsing_unknown_qualifier_oids = FALSE (the parse-time call):
  *     structure must be exact (≥1 PolicyInformation, each { policyIdentifier
@@ -135,10 +138,11 @@ export const AD_CA_ISSUERS_OID = "1.3.6.1.5.5.7.48.2";
 /**
  * ParseAuthorityInfoAccessURIs twin: SEQUENCE SIZE (1..MAX) OF
  * AccessDescription { accessMethod OBJECT IDENTIFIER, accessLocation
- * GeneralName } — each AccessDescription exactly two elements; a
- * uniformResourceIdentifier [6] location must be ASCII; other GeneralName
- * forms parse structurally (their GeneralName tag must be one of the nine
- * CHOICE arms — anything else is the kUnknownGeneralNameType fault).
+ * GeneralName } — each AccessDescription exactly two elements; the
+ * accessLocation is read with ReadRawTLV, so ANY well-formed TLV tag is
+ * accepted (parse_certificate.cc:813 — ParseAuthorityInfoAccess retains the
+ * raw TLV and ParseAuthorityInfoAccessURIs only inspects it when the tag is
+ * uniformResourceIdentifier [6], which must be ASCII, :886-891).
  */
 export function parseAuthorityInfoAccess(value: Uint8Array, oid: string): void {
     const seq = readTlv(value, 0);
@@ -169,22 +173,17 @@ export function parseAuthorityInfoAccess(value: Uint8Array, oid: string): void {
             // { return false; }` — the CHOICE leaves no room for more elements.
             malformed(oid, "AccessDescription has trailing data after accessLocation");
         }
-        // The accessLocation is a GeneralName: validate the structural rule
-        // (ASCII for the IA5String forms; unknown tags are the
-        // kUnknownGeneralNameType fault) without retaining the value — AIA
-        // fetching is out of scope, only the parse parity is in it.
+        // The accessLocation must be ONE well-formed TLV of ANY tag
+        // (ReadRawTLV); the value is never retained — only [6] gets a
+        // content check (ASCII), everything else is skipped silently by
+        // ParseAuthorityInfoAccessURIs. AIA fetching is out of scope, only
+        // the parse parity is in it.
         if (location.tag === 0x86) {
             for (const byte of value.subarray(location.valueStart, location.end)) {
                 if (byte > 0x7f) {
                     malformed(oid, "uniformResourceIdentifier accessLocation is not ASCII (kURINotAscii)");
                 }
             }
-        } else if (
-            location.tag !== 0xa0 && location.tag !== 0x81 && location.tag !== 0x82 &&
-            location.tag !== 0xa3 && location.tag !== 0xa4 && location.tag !== 0xa5 &&
-            location.tag !== 0x87 && location.tag !== 0x88
-        ) {
-            malformed(oid, `unknown GeneralName accessLocation tag 0x${location.tag.toString(16)} (kUnknownGeneralNameType)`);
         }
         o = accessDescription.end;
     }
