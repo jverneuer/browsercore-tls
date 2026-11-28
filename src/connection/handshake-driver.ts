@@ -41,6 +41,7 @@ import type {
     CipherSuite,
     ClientHelloConfig,
     KeyPair,
+    SignatureScheme,
     TrafficSecrets,
 } from "../types.js";
 // Import from the individual submodules (not the ./index.js barrel) to avoid a
@@ -326,7 +327,7 @@ export async function runHandshake(
     ctx.hsTrafficReady = true;
 
     // 6. Consume the server's encrypted flight.
-    await consumeServerFlight(ctx, serverName, trustAnchors, now);
+    await consumeServerFlight(ctx, serverName, trustAnchors, now, profile.signatureAlgorithms);
 
     // 7. Derive application traffic secrets from the full transcript.
     ctx.currentPhase = "client_finished";
@@ -379,6 +380,8 @@ async function consumeServerFlight(
     serverName: string,
     trustAnchors: readonly Uint8Array[],
     now: number,
+    /** The profile's signature_algorithms offer — feeds the CertificateVerify scheme gate (T3). */
+    offeredSchemes: readonly SignatureScheme[],
 ): Promise<void> {
     let phase: HandshakePhase = recordServerHello({ phase: "client_hello_sent" }, ctx.serverHello);
 
@@ -503,6 +506,7 @@ async function consumeServerFlight(
         ctx.transcript,
         ctx.hash,
         ctx.crypto,
+        offeredSchemes,
     );
     ctx.transcript.push(message.whole);
     ctx.onDebug?.("consumeServerFlight: CertificateVerify signature verified OK");

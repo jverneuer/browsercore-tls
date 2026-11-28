@@ -39,7 +39,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -590,8 +590,10 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *   certificate_verify / finished failures; TlsDecryptError
      * - `illegal_parameter` (47): Tls12IllegalParameterError (TLS 1.2
      *   ServerHello policy), Tls12UnsupportedGroupError,
-     *   Tls12BadEcdhePointError, Tls12WrongSignatureSchemeError; legacy
-     *   "downgrade"/"illegal" message markers (TLS 1.3 downgrade sentinel)
+     *   Tls12BadEcdhePointError, Tls12WrongSignatureSchemeError,
+     *   Tls13WrongSignatureSchemeError (TLS 1.3 CertificateVerify scheme vs
+     *   certificate key); legacy "downgrade"/"illegal" message markers
+     *   (TLS 1.3 downgrade sentinel)
      * - `protocol_version` (70): Tls12ProtocolVersionError — a TLS 1.2
      *   ServerHello negotiated a version outside this client's set
      * - `unsupported_extension` (110): Tls12UnsupportedExtensionError — a
@@ -646,6 +648,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 || cause instanceof Tls12UnsupportedGroupError
                 || cause instanceof Tls12BadEcdhePointError
                 || cause instanceof Tls12WrongSignatureSchemeError
+                || cause instanceof Tls13WrongSignatureSchemeError
             ) {
                 // SSL_R_TLS13_DOWNGRADE / SSL_R_WRONG_CIPHER_RETURNED /
                 // SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM /
@@ -653,7 +656,11 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // / SSL_R_WRONG_CURVE / SSL_R_BAD_ECPOINT /
                 // SSL_R_WRONG_SIGNATURE_TYPE (tls12_check_peer_sigalg covers
                 // the last, for BOTH of its conjuncts — not-offered and
-                // key-incompatible alike) → SSL_AD_ILLEGAL_PARAMETER.
+                // key-incompatible alike — in the TLS 1.2 ServerKeyExchange
+                // path and identically in the TLS 1.3 CertificateVerify path,
+                // where tls13_process_certificate_verify sends the returned
+                // alert verbatim, ssl/tls13_both.cc:347-352)
+                // → SSL_AD_ILLEGAL_PARAMETER.
                 return AlertDescription.ILLEGAL_PARAMETER;
             }
             // Legacy substring markers: the TLS 1.3 downgrade sentinel and the

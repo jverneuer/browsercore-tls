@@ -568,6 +568,63 @@ export class Tls13ServerHelloLegacyVersionError extends TlsHandshakeError {
     }
 }
 
+/**
+ * The TLS 1.3 CertificateVerify's signature scheme failed the
+ * offered-list / certificate-key compatibility gate. BoringSSL's TLS 1.3
+ * client runs `tls12_check_peer_sigalg` on the CertificateVerify scheme
+ * (tls13_process_certificate_verify, ssl/tls13_both.cc:347-352: `if
+ * (!tls12_check_peer_sigalg(hs, &alert, signature_algorithm,
+ * hs->peer_pubkey.get())) ssl_send_alert(ssl, SSL3_AL_FATAL, alert)`), which
+ * makes ONE conjunct of the two checks this package separates for the message
+ * text but rejects identically:
+ *
+ * ```
+ * // The peer must have selected an algorithm that is consistent with its public
+ * // key, the TLS version, and what we advertised.
+ * Span<const uint16_t> sigalgs = tls12_get_verify_sigalgs(hs);
+ * if (std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end() ||
+ *     !ssl_pkey_supports_algorithm(hs->ssl, pkey, sigalg, is_verify=true)) {
+ *   OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);
+ *   *out_alert = SSL_AD_ILLEGAL_PARAMETER;
+ * ```
+ * (ssl/extensions.cc tls12_check_peer_sigalg:340-361.) The second operand —
+ * ssl_pkey_supports_algorithm (ssl/ssl_privkey.cc:107-166) — is where the
+ * key rules live, applied to the END-ENTITY certificate's public key: the
+ * scheme's key TYPE must equal the key's (EVP_PKEY_id vs alg->pkey_type), the
+ * RSASSA-PSS modulus-size floor (`EVP_PKEY_size(pkey) < 2 * EVP_MD_size + 2`
+ * — 1024-bit RSA is too small for rsa_pss_rsae_sha512), and — TLS 1.3 only —
+ * the table's tls13_ok flag (rsa_pkcs1_* are certificate-only) plus the ECDSA
+ * curve match (`EVP_PKEY_get_ec_curve_nid(pkey) != alg->curve` → e.g. a
+ * P-384 key cannot sign ecdsa_secp256r1_sha256). The same gate re-runs inside
+ * ssl_public_key_verify → setup_ctx (ssl/ssl_privkey.cc:265-283) before the
+ * actual signature verification, so the scheme/key rule always precedes
+ * SSL_R_BAD_SIGNATURE.
+ *
+ * This class covers BOTH conjuncts (not offered by this client, or
+ * incompatible with the certificate key) because BoringSSL answers them with
+ * ONE alert. WHY a dedicated class: the error-to-alert mapping routes by class
+ * identity BEFORE the legacy message-substring fallback, so this error sends
+ * illegal_parameter (47) by TYPE — its message deliberately carries neither
+ * the "illegal" nor the "downgrade" substring. A subclass of
+ * {@link TlsHandshakeError} with phase fixed to "certificate_verify" (the
+ * message whose scheme was rejected).
+ */
+export class Tls13WrongSignatureSchemeError extends TlsHandshakeError {
+    /** The rejected 16-bit signature scheme wire code. */
+    public readonly schemeWire: number;
+
+    constructor(schemeWire: number, message: string, options?: { cause?: Error }) {
+        // The detail message becomes the cause so TlsHandshakeError renders it
+        // into the standard "TLS handshake failed during certificate_verify:
+        // …" message AND programmatic access to `.cause.message` stays uniform
+        // with every other handshake-phase error (TlsCertificateError pattern).
+        const cause = options?.cause ?? new Error(message);
+        super("certificate_verify", { cause });
+        this.name = "Tls13WrongSignatureSchemeError";
+        this.schemeWire = schemeWire;
+    }
+}
+
 export function ensureTlsError(e: unknown): TlsError {
     if (e instanceof TlsError) {
         return e;

@@ -11,12 +11,14 @@
 
 import type { CryptoProvider, HashId } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
-import type { TrafficSecrets } from "../types.js";
-import { TlsHandshakeError } from "../errors.js";
+import type { SignatureScheme, TrafficSecrets } from "../types.js";
+import { Tls13WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord, readContentType } from "../record/record.js";
 import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
+import { parseSubjectPublicKeyInfo, peerHandshakeSignatureSchemeAcceptable } from "../certificates/key-algorithms.js";
+import { SIGNATURE_SCHEME_CODES } from "../iana/signature-schemes.js";
 import { transcriptHash } from "./key-exchange.js";
 import { readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, xorNonce } from "./record-layer.js";
 
@@ -288,14 +290,17 @@ export async function validateCertificateChain(
 }
 
 /**
- * Map a 2-byte IANA signature-scheme wire code to its canonical name.
+ * Map a 2-byte IANA signature-scheme wire code to its canonical
+ * {@link SignatureScheme} name.
  *
  * Mirrors the entries in `SIGNATURE_SCHEME_CODES` (src/iana/signature-schemes.ts)
  * but as a focused switch so this module stays under its dependency-count budget.
  * The values are IANA registry constants, not magic strings — adding a new
  * scheme to the registry requires updating BOTH this switch and the IANA table.
+ * The return type is the package union (not bare `string`) so the mapped scheme
+ * can feed the typed scheme/key compatibility gate directly.
  */
-function wireToSignatureSchemeName(wire: number): string | undefined {
+function wireToSignatureSchemeName(wire: number): SignatureScheme | undefined {
     switch (wire) {
         case 0x0403: return "ecdsa_secp256r1_sha256";
         case 0x0503: return "ecdsa_secp384r1_sha384";
@@ -363,29 +368,52 @@ export function certificateVerifySignedContent(transcriptHashValue: Uint8Array):
  * holds the private key corresponding to the leaf certificate's public key by
  * checking the signature over the transcript hash.
  *
+ * The checks run in BoringSSL's order (tls13_process_certificate_verify,
+ * ssl/tls13_both.cc:334-372):
+ *
+ * (a) GRAMMAR — `signature_scheme(2) || signature_length(2) || signature(N)`;
+ *     BoringSSL answers a malformed body with SSL_R_DECODE_ERROR +
+ *     SSL_AD_DECODE_ERROR and sends the decode_error alert.
+ * (b) SCHEME ACCEPTABILITY — the scheme must pass
+ *     {@link peerHandshakeSignatureSchemeAcceptable} for context
+ *     "certificate-verify": one this client OFFERED in its
+ *     signature_algorithms extension AND consistent with the END-ENTITY
+ *     certificate's key (key type; the RSA-PSS modulus-size floor; TLS 1.3's
+ *     ECDSA curve match). BoringSSL is tls12_check_peer_sigalg
+ *     (ssl/extensions.cc:340-361) → ssl_pkey_supports_algorithm
+ *     (ssl/ssl_privkey.cc:107-166), re-checked by setup_ctx inside
+ *     ssl_public_key_verify (:265-283) before any signature runs; failure is
+ *     SSL_R_WRONG_SIGNATURE_TYPE + SSL_AD_ILLEGAL_PARAMETER, thrown here as
+ *     {@link Tls13WrongSignatureSchemeError} so the alert mapping sends
+ *     illegal_parameter by class.
+ * (c) SIGNATURE — `provider.verifySignature(...)` over
+ *     64×0x20 || "TLS 1.3, server CertificateVerify" || 0x00 ||
+ *     Transcript-Hash(ClientHello..Certificate). BoringSSL answers a bad
+ *     signature with SSL_R_BAD_SIGNATURE + SSL_AD_DECRYPT_ERROR, which the
+ *     phase-based alert routing already produces for the bare
+ *     {@link TlsHandshakeError}.
+ *
  * This closes the MITM vulnerability where a forged CertificateVerify with a
- * dummy signature was silently accepted. After this check, the client is
+ * dummy signature was silently accepted. After these checks, the client is
  * cryptographically assured that the server owns the leaf certificate's
  * private key.
  *
- * The CertificateVerify body layout is:
- * ```
- * signature_scheme(2) || signature_length(2) || signature(N)
- * ```
- *
  * Throws {@link TlsHandshakeError} with phase "certificate_verify" on any
- * parsing error or signature mismatch.
+ * parsing error, scheme/key mismatch, or signature mismatch.
  *
- * @param body          The CertificateVerify handshake message body (after the
+ * @param body           The CertificateVerify handshake message body (after the
  *                       4-byte handshake header).
- * @param leafSpki      The leaf certificate's SubjectPublicKeyInfo (DER), as
+ * @param leafSpki       The leaf certificate's SubjectPublicKeyInfo (DER), as
  *                       extracted by {@link parseCertificate}.
- * @param transcript    The transcript up to and including Certificate — NOT
+ * @param transcript     The transcript up to and including Certificate — NOT
  *                       including CertificateVerify. The signed content covers
  *                       Transcript-Hash(ClientHello..Certificate) per §4.4.3.
- * @param hash          The negotiated cipher's hash (SHA-256 or SHA-384).
- * @param provider      The injected crypto provider (Platform injection — never
+ * @param hash           The negotiated cipher's hash (SHA-256 or SHA-384).
+ * @param provider       The injected crypto provider (Platform injection — never
  *                       node:crypto directly) for hashing + signature verification.
+ * @param offeredSchemes The schemes THIS CLIENT offered in its ClientHello
+ *                       signature_algorithms extension (the profile's list) —
+ *                       conjunct 1 of BoringSSL's tls12_check_peer_sigalg.
  */
 export function verifyCertificateVerify(
     body: Uint8Array,
@@ -393,8 +421,9 @@ export function verifyCertificateVerify(
     transcript: readonly Uint8Array[],
     hash: HashId,
     provider: CryptoProvider,
+    offeredSchemes: readonly SignatureScheme[],
 ): void {
-    // Parse: signature_scheme(2) || signature_length(2) || signature(N).
+    // (a) Parse: signature_scheme(2) || signature_length(2) || signature(N).
     if (body.length < 4) {
         throw new TlsHandshakeError("certificate_verify", {
             cause: new Error("CertificateVerify body too short for scheme + length fields"),
@@ -427,7 +456,26 @@ export function verifyCertificateVerify(
         });
     }
 
-    // Construct the signed content and verify against the leaf cert's public key.
+    // (b) Offered-list + key/scheme compatibility (tls12_check_peer_sigalg,
+    // called from tls13_process_certificate_verify BEFORE any signature runs —
+    // ssl/tls13_both.cc:347-352). The scheme must be one this client offered
+    // AND consistent with the leaf certificate's key for the
+    // "certificate-verify" context: RSA keys take only the rsa_pss_rsae_*
+    // schemes (rsa_pkcs1_* are certificate-only in TLS 1.3, kSignatureAlgorithms
+    // tls13_ok=false), EC keys the curve-matched ecdsa_* scheme (the TLS 1.3
+    // branch of ssl_pkey_supports_algorithm), and every rsa_pss_* scheme the
+    // modulus-size floor. Plan item T3: without this gate a server could sign
+    // CertificateVerify with a scheme its certificate key cannot lawfully use.
+    const peerKey = parseSubjectPublicKeyInfo(leafSpki);
+    if (!peerHandshakeSignatureSchemeAcceptable({ peerKey, scheme, context: "certificate-verify", offeredSchemes })) {
+        const rejectedWire = SIGNATURE_SCHEME_CODES[scheme] ?? schemeWire;
+        throw new Tls13WrongSignatureSchemeError(
+            rejectedWire,
+            `CertificateVerify signature scheme ${scheme} (0x${rejectedWire.toString(16).padStart(4, "0")}) is not acceptable for the certificate key in context "certificate-verify" (not offered by this client, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg via tls13_process_certificate_verify)`,
+        );
+    }
+
+    // (c) Construct the signed content and verify against the leaf cert's public key.
     const transcriptHashValue = transcriptHash(transcript, hash, provider);
     const signedContent = certificateVerifySignedContent(transcriptHashValue);
     const valid = provider.verifySignature(scheme, leafSpki, signature, signedContent);

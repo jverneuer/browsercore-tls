@@ -10,7 +10,7 @@ import { describe, it, expect } from "vitest";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
 const crypto = createTestCryptoProvider();
-import { generateKeyPairSync, createSign } from "node:crypto";
+import { generateKeyPairSync, createSign, constants } from "node:crypto";
 import {
     parseAlpnFromEncryptedExtensions,
     parseCertificateMessage,
@@ -24,7 +24,8 @@ import {
 import { xorNonce } from "../src/connection/record-layer.js";
 import { ContentType, encryptRecord, serializeRecordHeader } from "../src/record/record.js";
 import { ExtensionType } from "../src/extensions/extensions.js";
-import { TlsHandshakeError, TlsDecryptError } from "../src/errors.js";
+import { Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError } from "../src/errors.js";
+import type { SignatureScheme } from "../src/types.js";
 import { FakeTransport } from "./fake-transport.js";
 
 // ---------------------------------------------------------------------------
@@ -381,11 +382,31 @@ describe("verifyCertificateVerify", () => {
         };
     }
 
-    /** Build a CertificateVerify body: scheme(2) || sig_len(2) || sig. */
-    function buildCertVerifyBody(signature: Uint8Array): Uint8Array {
+    /** Generate a fresh RSA key pair of the given modulus size (SPKI + pkcs8 PEM). */
+    function makeRsaKey(modulusBits: 1024 | 2048): { spki: Uint8Array; privateKeyPem: string } {
+        const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+            modulusLength: modulusBits,
+            publicKeyEncoding: { type: "spki", format: "der" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        return { spki: new Uint8Array(publicKey), privateKeyPem: privateKey };
+    }
+
+    /** Generate a fresh EC key on the given curve (SPKI + pkcs8 PEM). */
+    function makeEcKey(curve: "P-256" | "P-384"): { spki: Uint8Array; privateKeyPem: string } {
+        const { publicKey, privateKey } = generateKeyPairSync("ec", {
+            namedCurve: curve,
+            publicKeyEncoding: { type: "spki", format: "der" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        return { spki: new Uint8Array(publicKey), privateKeyPem: privateKey };
+    }
+
+    /** Build a CertificateVerify body for `scheme`: scheme(2) || sig_len(2) || sig. */
+    function buildCertVerifyBody(schemeWire: number, signature: Uint8Array): Uint8Array {
         const body = new Uint8Array(4 + signature.length);
-        body[0] = 0x04; // ecdsa_secp256r1_sha256 high byte
-        body[1] = 0x03; // ecdsa_secp256r1_sha256 low byte
+        body[0] = (schemeWire >> 8) & 0xff;
+        body[1] = schemeWire & 0xff;
         body[2] = (signature.length >> 8) & 0xff;
         body[3] = signature.length & 0xff;
         body.set(signature, 4);
@@ -397,10 +418,95 @@ describe("verifyCertificateVerify", () => {
         const signer = createSign("SHA256");
         signer.update(Buffer.from(ctx.signedContent));
         const signature = new Uint8Array(signer.sign({ key: ctx.privateKeyPem, dsaEncoding: "der" }));
-        const body = buildCertVerifyBody(signature);
+        const body = buildCertVerifyBody(0x0403, signature); // ecdsa_secp256r1_sha256
 
-        // Should not throw — the signature matches the leaf cert's public key.
-        expect(() => verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto)).not.toThrow();
+        // Should not throw — the scheme is offered and matches the P-256 key,
+        // and the signature verifies.
+        expect(() =>
+            verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto, ["ecdsa_secp256r1_sha256"]),
+        ).not.toThrow();
+    });
+
+    it("accepts a valid RSA PSS signature (rsa_pss_rsae_sha256) with a 2048-bit RSA certificate key", () => {
+        const rsa = makeRsaKey(2048);
+        const transcript = [new Uint8Array([7, 8, 9])];
+        const signedContent = certificateVerifySignedContent(crypto.sha256(concatBytes(...transcript)));
+        const signer = createSign("sha256");
+        signer.update(Buffer.from(signedContent));
+        const signature = new Uint8Array(signer.sign({
+            key: rsa.privateKeyPem,
+            padding: constants.RSA_PKCS1_PSS_PADDING,
+            saltLength: 32,
+        }));
+        const body = buildCertVerifyBody(0x0804, signature); // rsa_pss_rsae_sha256
+        expect(() =>
+            verifyCertificateVerify(body, rsa.spki, transcript, "SHA-256", crypto, ["rsa_pss_rsae_sha256"]),
+        ).not.toThrow();
+    });
+
+    it("rejects rsa_pss_rsae_* used with an ECDSA certificate key (key-type mismatch → illegal_parameter class)", () => {
+        const ctx = setupCertVerify("SHA-256");
+        const body = buildCertVerifyBody(0x0804, new Uint8Array([0x00])); // rsa_pss_rsae_sha256
+        try {
+            verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto, ["rsa_pss_rsae_sha256"]);
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(Tls13WrongSignatureSchemeError);
+            const err = e as Tls13WrongSignatureSchemeError;
+            expect(err.phase).toBe("certificate_verify");
+            expect(err.schemeWire).toBe(0x0804);
+            expect(err.cause?.message).toMatch(/certificate-verify/);
+            expect(err.cause?.message).toMatch(/SSL_R_WRONG_SIGNATURE_TYPE/);
+        }
+    });
+
+    it("rejects ecdsa_secp256r1_sha256 used with a P-384 certificate key (TLS 1.3 curve match, ssl_pkey_supports_algorithm)", () => {
+        const p384 = makeEcKey("P-384");
+        const body = buildCertVerifyBody(0x0403, new Uint8Array([0x00])); // ecdsa_secp256r1_sha256
+        try {
+            verifyCertificateVerify(body, p384.spki, [], "SHA-256", crypto, ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384"]);
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(Tls13WrongSignatureSchemeError);
+            expect((e as Tls13WrongSignatureSchemeError).schemeWire).toBe(0x0403);
+        }
+    });
+
+    it("rejects ecdsa_secp384r1_sha384 used with an RSA certificate key (key-type mismatch)", () => {
+        const rsa = makeRsaKey(2048);
+        const body = buildCertVerifyBody(0x0503, new Uint8Array([0x00])); // ecdsa_secp384r1_sha384
+        expect(() =>
+            verifyCertificateVerify(body, rsa.spki, [], "SHA-256", crypto, ["ecdsa_secp384r1_sha384"]),
+        ).toThrow(Tls13WrongSignatureSchemeError);
+    });
+
+    it("rejects rsa_pss_rsae_sha512 with a 1024-bit RSA key (PSS modulus-size floor: 128 < 2*64+2)", () => {
+        const rsa1024 = makeRsaKey(1024);
+        const body = buildCertVerifyBody(0x0806, new Uint8Array([0x00])); // rsa_pss_rsae_sha512
+        try {
+            verifyCertificateVerify(body, rsa1024.spki, [], "SHA-256", crypto, ["rsa_pss_rsae_sha512"]);
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(Tls13WrongSignatureSchemeError);
+            expect((e as Tls13WrongSignatureSchemeError).schemeWire).toBe(0x0806);
+            expect((e as Tls13WrongSignatureSchemeError).cause?.message).toMatch(/not acceptable for the certificate key/);
+        }
+    });
+
+    it("rejects a scheme the client did not offer, even for a compatible key (offered-list conjunct)", () => {
+        const ctx = setupCertVerify("SHA-256"); // P-256 key
+        const body = buildCertVerifyBody(0x0403, new Uint8Array([0x00])); // ecdsa_secp256r1_sha256
+        const offered: readonly SignatureScheme[] = ["rsa_pss_rsae_sha256", "ecdsa_secp384r1_sha384"];
+        expect(() => verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto, offered))
+            .toThrow(Tls13WrongSignatureSchemeError);
+    });
+
+    it("rejects rsa_pkcs1_sha384 for CertificateVerify even when offered (certificate-only scheme, BoringSSL tls13_ok=false)", () => {
+        const rsa = makeRsaKey(2048);
+        const body = buildCertVerifyBody(0x0501, new Uint8Array([0x00])); // rsa_pkcs1_sha384
+        expect(() =>
+            verifyCertificateVerify(body, rsa.spki, [], "SHA-256", crypto, ["rsa_pkcs1_sha384"]),
+        ).toThrow(Tls13WrongSignatureSchemeError);
     });
 
     it("rejects a tampered signature with a certificate_verify TlsHandshakeError", () => {
@@ -411,11 +517,13 @@ describe("verifyCertificateVerify", () => {
 
         // Corrupt the last byte (still valid DER, wrong value → verify returns false).
         signature[signature.length - 1]! ^= 0xff;
-        const body = buildCertVerifyBody(signature);
+        const body = buildCertVerifyBody(0x0403, signature);
 
-        expect(() => verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto)).toThrow(TlsHandshakeError);
+        expect(() =>
+            verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto, ["ecdsa_secp256r1_sha256"]),
+        ).toThrow(TlsHandshakeError);
         try {
-            verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto);
+            verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto, ["ecdsa_secp256r1_sha256"]);
         } catch (e) {
             const err = e as TlsHandshakeError;
             expect(err.phase).toBe("certificate_verify");
@@ -433,18 +541,20 @@ describe("verifyCertificateVerify", () => {
         const signer = createSign("SHA256");
         signer.update(Buffer.from(ctx.signedContent));
         const signature = new Uint8Array(signer.sign({ key: other.privateKey, dsaEncoding: "der" }));
-        const body = buildCertVerifyBody(signature);
+        const body = buildCertVerifyBody(0x0403, signature);
 
-        expect(() => verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto)).toThrow(TlsHandshakeError);
+        expect(() =>
+            verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto, ["ecdsa_secp256r1_sha256"]),
+        ).toThrow(TlsHandshakeError);
     });
 
     it("rejects an unsupported signature scheme wire code", () => {
         const spki = new Uint8Array(91).fill(0x00);
         // scheme = 0xFFFF (unallocated), sig_len = 1, sig = [0x00].
         const body = new Uint8Array([0xff, 0xff, 0x00, 0x01, 0x00]);
-        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto)).toThrow(TlsHandshakeError);
+        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow(TlsHandshakeError);
         try {
-            verifyCertificateVerify(body, spki, [], "SHA-256", crypto);
+            verifyCertificateVerify(body, spki, [], "SHA-256", crypto, []);
         } catch (e) {
             expect((e as TlsHandshakeError).cause?.message).toMatch(/unsupported signature scheme/);
         }
@@ -452,19 +562,21 @@ describe("verifyCertificateVerify", () => {
 
     it("rejects a body shorter than 4 bytes", () => {
         const spki = new Uint8Array(91).fill(0x00);
-        expect(() => verifyCertificateVerify(new Uint8Array(2), spki, [], "SHA-256", crypto)).toThrow(TlsHandshakeError);
+        expect(() => verifyCertificateVerify(new Uint8Array(2), spki, [], "SHA-256", crypto, [])).toThrow(TlsHandshakeError);
     });
 
     it("rejects when the declared signature length exceeds the remaining body", () => {
         const spki = new Uint8Array(91).fill(0x00);
         // scheme = ecdsa_secp256r1_sha256, sig_len = 255, no signature bytes.
         const body = new Uint8Array([0x04, 0x03, 0x00, 0xff]);
-        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto)).toThrow(TlsHandshakeError);
+        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow(TlsHandshakeError);
     });
 
     // Exhaustive coverage of every wireToSignatureSchemeName case arm. Each
     // scheme code is a separate branch in v8 coverage; testing them all prevents
-    // a coverage drop when the switch is extended.
+    // a coverage drop when the switch is extended. The wire code is mapped by
+    // the switch; with a garbage SPKI the SPKI parse (or the T3 scheme/key gate
+    // when the SPKI parses) rejects before the provider is ever reached.
     it.each([
         ["ecdsa_secp256r1_sha256", 0x0403],
         ["ecdsa_secp384r1_sha384", 0x0503],
@@ -478,15 +590,10 @@ describe("verifyCertificateVerify", () => {
         ["rsa_pkcs1_sha512", 0x0601],
         ["rsa_pkcs1_sha1", 0x0201],
         ["ed25519", 0x0807],
-    ] as const)("rejects scheme %s (0x%s) with an UnsupportedAlgorithmError from the provider", (_name, wire) => {
+    ] as const)("rejects scheme %s (0x%s) before signature verification", (_name, wire) => {
         const spki = new Uint8Array(91).fill(0x00);
-        // Build a body with this scheme code and a dummy 1-byte signature.
-        // The provider will throw UnsupportedAlgorithmError for schemes it
-        // doesn't support (everything except ecdsa_secp256r1_sha256 and the
-        // RSA variants). For the supported schemes, the dummy signature will
-        // fail verification. Either way, the scheme code is exercised.
         const body = new Uint8Array([wire >> 8, wire & 0xff, 0x00, 0x01, 0x00]);
-        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto)).toThrow();
+        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow();
     });
 });
 

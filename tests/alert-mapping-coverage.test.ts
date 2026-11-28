@@ -17,8 +17,10 @@
  *   the L3c ServerHello classes Tls12ProtocolVersionError → PROTOCOL_VERSION,
  *   Tls12UnsupportedExtensionError → UNSUPPORTED_EXTENSION,
  *   Tls12ServerHelloDecodeError → DECODE_ERROR, Tls12IllegalParameterError →
- *   ILLEGAL_PARAMETER) — pinned with substring-free messages so disabling the
- *   class branch fails
+ *   ILLEGAL_PARAMETER; the TLS 1.3 classes Tls13ServerHelloLegacyVersionError →
+ *   DECODE_ERROR and Tls13WrongSignatureSchemeError (CertificateVerify scheme
+ *   vs certificate key, plan item T3) → ILLEGAL_PARAMETER) — pinned with
+ *   substring-free messages so disabling the class branch fails
  * - errorToAlertDescription: TlsHandshakeError phase "certificate_request" → DECODE_ERROR
  * - handleKeyUpdate: body.length === 0 → throws TlsHandshakeError
  */
@@ -35,6 +37,7 @@ import {
     Tls12UnsupportedGroupError,
     Tls12WrongSignatureSchemeError,
     Tls13ServerHelloLegacyVersionError,
+    Tls13WrongSignatureSchemeError,
     TlsError,
     TlsHandshakeError,
     TlsDecryptError,
@@ -176,6 +179,19 @@ describe("errorToAlertDescription — TLS 1.2 classes route before legacy substr
         expect(handshakeError.phase).toBe("server_key_exchange");
         expect(handshakeError.schemeWire).toBe(0x0401);
         expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
+    });
+
+    it("maps Tls13WrongSignatureSchemeError to ILLEGAL_PARAMETER (47) — tls13_process_certificate_verify sends tls12_check_peer_sigalg's alert", () => {
+        const handshakeError = new Tls13WrongSignatureSchemeError(
+            0x0804,
+            'CertificateVerify signature scheme rsa_pss_rsae_sha256 (0x0804) is not acceptable for the certificate key in context "certificate-verify" (not offered by this client, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg via tls13_process_certificate_verify)',
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("certificate_verify");
+        expect(handshakeError.schemeWire).toBe(0x0804);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
+        expect(AlertDescription.ILLEGAL_PARAMETER).toBe(47);
     });
 
     it("maps a certificate_request-phase failure to DECODE_ERROR (50) — BoringSSL do_read_certificate_request", () => {
