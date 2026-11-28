@@ -424,6 +424,22 @@ describe("build → truncate → compute → patch round trip", () => {
         const empty: PskIdentity = { ...pskIdentity(), ticket: new Uint8Array(0) };
         expect(() => buildPskExtensionBody(empty)).toThrow(TlsPskError);
     });
+
+    it("bounds the ticket by the u16 pre_shared_key body, not the ticket range", () => {
+        // The body is 11 + ticket.length + binderLen bytes under a u16 length
+        // prefix, so the max ticket is 0xffff - 11 - binderLen (65492 for
+        // SHA-256, 65476 for SHA-384) even though RFC 8446 §4.6.1 permits
+        // tickets up to 2^16-1 bytes. One byte more would overflow the
+        // prefix and go on the wire as a corrupt pre_shared_key.
+        const sha256Boundary: PskIdentity = { ...pskIdentity(), ticket: new Uint8Array(65_492) };
+        expect(buildPskExtensionBody(sha256Boundary)).toHaveLength(0xffff);
+        const sha256Over: PskIdentity = { ...pskIdentity(), ticket: new Uint8Array(65_493) };
+        expect(() => buildPskExtensionBody(sha256Over)).toThrow(TlsPskError);
+        const sha384Boundary: PskIdentity = { ...pskIdentity(), hash: "SHA-384", ticket: new Uint8Array(65_476) };
+        expect(buildPskExtensionBody(sha384Boundary)).toHaveLength(0xffff);
+        const sha384Over: PskIdentity = { ...pskIdentity(), hash: "SHA-384", ticket: new Uint8Array(65_477) };
+        expect(() => buildPskExtensionBody(sha384Over)).toThrow(TlsPskError);
+    });
 });
 
 // ---------------------------------------------------------------------------

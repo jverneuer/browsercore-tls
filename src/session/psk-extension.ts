@@ -42,12 +42,22 @@ export type { PskIdentity } from "../types.js";
  * by one zero-placeholder binder `{ u8 len=hashLen, hashLen zero bytes }`.
  */
 export function buildPskExtensionBody(psk: PskIdentity): Uint8Array {
-    // ticket<1..2^16-1> — the u16 length prefix would silently wrap on an
-    // oversize ticket, so fail loudly instead of encoding a corrupt identity.
-    if (psk.ticket.length === 0 || psk.ticket.length > 0xffff) {
+    // ticket<1..2^16-1> — an empty ticket is not a legal identity.
+    if (psk.ticket.length === 0) {
         throw new TlsPskError(`PSK ticket length ${psk.ticket.length} outside 1..65535`);
     }
     const binderLen = hashLengthFor(psk.hash);
+    // The extension BODY is 11 + ticket.length + binderLen bytes under a u16
+    // length prefix, so the real ticket bound is 0xffff - 11 - binderLen
+    // (65492 for SHA-256, 65476 for SHA-384) — not the ticket range itself
+    // (RFC 8446 §4.6.1 permits tickets up to 2^16-1 bytes). A longer ticket
+    // would overflow the prefix and go on the wire as a corrupt
+    // pre_shared_key, so fail loudly instead.
+    if (psk.ticket.length > 0xffff - 11 - binderLen) {
+        throw new TlsPskError(
+            `PSK ticket length ${psk.ticket.length} exceeds the u16 pre_shared_key body (max ${0xffff - 11 - binderLen} for ${psk.hash})`,
+        );
+    }
     const identityLen = 2 + psk.ticket.length + 4; // ticket<16> header + ticket + u32 age
     const bindersLen = 1 + binderLen; // binder<8..255> header + zero placeholder
     const bodyLen = 2 + identityLen + 2 + bindersLen; // identities<16> + binders<16>
