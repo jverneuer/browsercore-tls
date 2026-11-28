@@ -12,6 +12,34 @@
 #   ed25519                    id-Ed25519 (parameters absent)
 #   sha1                       sha1WithRSAEncryption pair (rejection-policy fixture)
 #
+# Path-building fixtures (tests/certificate-path.test.ts,
+# tests/certificate-chain-validation.test.ts) add, on top of the pairs:
+#
+#   <supported-family>/        the pair's CA → intermediate → chain-leaf (the
+#                              chain-leaf has SAN DNS:example.com; the chain
+#                              shares the pair's self-signed root), one such
+#                              chain per supported signature family
+#   cross-signed/              a sub-root with the SAME subject DN and key in
+#                              two certificates (self-signed + cross-signed by
+#                              the anchor root), an intermediate and a leaf —
+#                              the path must pick the cross-signed variant
+#   no-ca-intermediate/        intermediate WITHOUT basicConstraints → not-a-ca
+#   no-keycertsign/            intermediate with cA=TRUE but keyUsage without
+#                              the keyCertSign bit → missing-key-cert-sign
+#   pathlen-violated/          root with pathlen:0 above a real intermediate
+#                              → path-too-long (openssl must also reject it)
+#   expired-intermediate/      root and leaf valid, intermediate expired
+#   cycle/                     two CAs that signed EACH OTHER (real mutual
+#                              signatures) plus a leaf — path building must
+#                              terminate with no-issuer, never loop
+#   pinned/                    self-signed server certificate (SAN
+#                              DNS:example.com) usable both as chain and as
+#                              its own trust anchor
+#   long-chain/                root + 9 intermediates + leaf → exceeds the
+#                              8-intermediate path limit
+#   unrelated-ca/              a standalone CA whose subject DN matches
+#                              nothing else — the "wrong anchor" fixture
+#
 # WHY the PSS post-processing step: OpenSSL 3.6's certificate signing paths
 # (`req -x509`, `x509 -req`) always encode the DEFAULT PSS parameters
 # (saltLength 20) into the certificate's AlgorithmIdentifier, silently
@@ -44,6 +72,9 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 CA_SUBJ="/CN=fixture-ca.example"
 LEAF_SUBJ="/CN=example.com"
 DAYS=36500 # 100 years — fixtures must never expire mid-test-run
+# Chain intermediates use their own subject (distinct from the pair CA and the
+# leaves) so a test that mixes directories never collides on issuer DN.
+CHAIN_INT_SUBJ="/CN=fixture-chain-int.example"
 
 # Leaf extensions: server-auth leaf with a SAN (hostname-match target).
 LEAF_EXT="[ v3_leaf ]
@@ -60,9 +91,42 @@ keyUsage = critical, keyCertSign, cRLSign
 subjectKeyIdentifier = hash
 "
 
+# Chain intermediate extensions: a CA allowed to issue exactly one more level.
+CHAIN_INT_EXT="[ v3_chain_int ]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+"
+
+# Intermediate WITHOUT basicConstraints: the RFC 5280 §6.1.3 (k) failure —
+# keyUsage (with keyCertSign) is present so the missing piece is cA alone.
+NO_CA_INT_EXT="[ v3_no_ca_int ]
+keyUsage = critical, digitalSignature, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+"
+
+# Intermediate with cA=TRUE but keyUsage WITHOUT the keyCertSign bit: the
+# RFC 5280 §4.2.1.3/§6.1 issuer-authorization failure.
+NO_KCS_INT_EXT="[ v3_no_kcs_int ]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, digitalSignature, cRLSign
+subjectKeyIdentifier = hash
+"
+
+# Root with pathlen:0 — no intermediate may follow it in any valid path.
+PATHLEN0_CA_EXT="[ v3_ca_pathlen0 ]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+"
+
 write_ext_files() {
     printf '%s' "$LEAF_EXT" > "$DIR/.leaf-ext.cnf"
     printf '%s' "$CA_EXT" > "$DIR/.ca-ext.cnf"
+    printf '%s' "$CHAIN_INT_EXT" > "$DIR/.chain-int-ext.cnf"
+    printf '%s' "$NO_CA_INT_EXT" > "$DIR/.no-ca-int-ext.cnf"
+    printf '%s' "$NO_KCS_INT_EXT" > "$DIR/.no-kcs-int-ext.cnf"
+    printf '%s' "$PATHLEN0_CA_EXT" > "$DIR/.pathlen0-ca-ext.cnf"
 }
 
 # gen_pair <name> <ca-key-args> <ca-sign-digest-args> <leaf-csr-key-args> <leaf-sign-digest-args>
@@ -218,9 +282,317 @@ verify_pair() {
     "$OPENSSL" verify -CAfile "$DIR/$name/ca.pem" "$DIR/$name/leaf.pem" >/dev/null 2>&1
 }
 
+# gen_chain <name> <key-args> <sign-args> <pss-hash|-> <pss-salt|->
+#   intermediate → chain-leaf BELOW the pair directory's existing CA, so one
+#   root per family dir anchors both the ca→leaf pair and the three-certificate
+#   ca→intermediate→chain-leaf chain (a separate root here would overwrite the
+#   pair's ca.pem). One key type / signature family throughout (the family the
+#   pair fixtures use for `name`). The intermediate carries pathlen:0 — with
+#   only the chain leaf below it the constraint is SATISFIED, so every "happy
+#   path" chain test also proves pathLen checking does not reject legitimate
+#   two-level chains. MUST run after gen_pair for the same name.
+gen_chain() {
+    local name="$1" key_args="$2" sign_args="$3" pss_hash="$4" pss_salt="$5"
+    local out="$DIR/$name"
+    mkdir -p "$out"
+    # Intermediate issued by the family's existing CA (ca.pem from gen_pair).
+    # shellcheck disable=SC2086
+    "$OPENSSL" req -new -newkey $key_args -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "$CHAIN_INT_SUBJ" >/dev/null 2>&1
+    # shellcheck disable=SC2086
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 301 \
+        -days "$DAYS" -extfile "$DIR/.chain-int-ext.cnf" -extensions v3_chain_int \
+        -out "$out/intermediate.pem" \
+        $sign_args >/dev/null 2>&1
+    # Chain leaf issued by the intermediate (same SAN/leaf shape as the pairs).
+    # shellcheck disable=SC2086
+    "$OPENSSL" req -new -newkey $key_args -nodes \
+        -keyout "$out/chain-leaf-key.pem" -out "$out/chain-leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    # shellcheck disable=SC2086
+    "$OPENSSL" x509 -req -in "$out/chain-leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 302 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/chain-leaf.pem" \
+        $sign_args >/dev/null 2>&1
+    rm -f "$out/intermediate.csr" "$out/chain-leaf.csr"
+    if [ "$pss_hash" != "-" ]; then
+        # Each certificate is re-signed by its OWN issuer's key (see fix_pss).
+        fix_pss "$out/intermediate.pem" "$out/ca-key.pem" "$pss_hash" "$pss_salt"
+        fix_pss "$out/chain-leaf.pem" "$out/intermediate-key.pem" "$pss_hash" "$pss_salt"
+    fi
+    echo "generated chain $name"
+}
+
+verify_chain() {
+    local name="$1"
+    "$OPENSSL" verify -CAfile "$DIR/$name/ca.pem" -untrusted "$DIR/$name/intermediate.pem" \
+        "$DIR/$name/chain-leaf.pem" >/dev/null 2>&1
+}
+
+# gen_cross_signed — the realistic cross-sign shape: one sub-root KEY and
+# subject DN with TWO certificates (self-signed, and cross-signed by the
+# anchor root), an intermediate issued by the sub-root key, and a leaf. Path
+# building must consume BOTH sub-root certificates (the self-signed variant as
+# the intermediate's issuer, the cross-signed variant as its own successor)
+# and anchor at the cross-signing root.
+gen_cross_signed() {
+    local out="$DIR/cross-signed"
+    mkdir -p "$out"
+    local anchor_sub="/CN=cross-anchor.example"
+    local sub_sub="/CN=cross-sub.example"
+    local int_sub="/CN=cross-int.example"
+    # Anchor root.
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/anchor-key.pem" -out "$out/anchor.pem" \
+        -subj "$anchor_sub" -days "$DAYS" -set_serial 400 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    # Sub-root key + CSR, then its TWO certificates (same subject, same key):
+    # the self-signed variant and the anchor-cross-signed variant.
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/subroot-key.pem" -out "$out/subroot.csr" \
+        -subj "$sub_sub" >/dev/null 2>&1
+    "$OPENSSL" req -x509 -key "$out/subroot-key.pem" \
+        -out "$out/subroot-self.pem" \
+        -subj "$sub_sub" -days "$DAYS" -set_serial 401 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/subroot.csr" \
+        -CA "$out/anchor.pem" -CAkey "$out/anchor-key.pem" -set_serial 402 \
+        -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+        -out "$out/subroot-cross.pem" -sha256 >/dev/null 2>&1
+    # Intermediate issued by the SUB-ROOT key, leaf issued by the intermediate.
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "$int_sub" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/subroot-self.pem" -CAkey "$out/subroot-key.pem" -set_serial 403 \
+        -days "$DAYS" -extfile "$DIR/.chain-int-ext.cnf" -extensions v3_chain_int \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 404 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/subroot.csr" "$out/intermediate.csr" "$out/leaf.csr"
+    echo "generated cross-signed"
+}
+
+# gen_mutual_cycle — two CAs that signed EACH OTHER with real signatures (A's
+# certificate is issued by B's key and vice versa) plus a leaf under A. There
+# is no anchor for their DNs, so path building must terminate with no-issuer
+# instead of looping forever.
+gen_mutual_cycle() {
+    local out="$DIR/cycle"
+    mkdir -p "$out"
+    local a_sub="/CN=cycle-a.example"
+    local b_sub="/CN=cycle-b.example"
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/a-key.pem" -out "$out/a.csr" -subj "$a_sub" >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/b-key.pem" -out "$out/b.csr" -subj "$b_sub" >/dev/null 2>&1
+    # Throwaway self-signed B (only used to give A's certificate an issuer).
+    "$OPENSSL" req -x509 -key "$out/b-key.pem" -out "$out/.b-temp.pem" \
+        -subj "$b_sub" -days "$DAYS" -set_serial 500 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    # A issued by B's key; then B issued by A's key (the cycle); leaf under A.
+    "$OPENSSL" x509 -req -in "$out/a.csr" \
+        -CA "$out/.b-temp.pem" -CAkey "$out/b-key.pem" -set_serial 501 \
+        -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+        -out "$out/a.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/b.csr" \
+        -CA "$out/a.pem" -CAkey "$out/a-key.pem" -set_serial 502 \
+        -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+        -out "$out/b.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/a.pem" -CAkey "$out/a-key.pem" -set_serial 503 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/a.csr" "$out/b.csr" "$out/leaf.csr" "$out/.b-temp.pem"
+    echo "generated cycle"
+}
+
+# gen_policy_violation <name> <int-ext-file> — root (normal CA) → intermediate
+# built with a policy-violating extension set → leaf. openssl must still be
+# able to assemble the chain (real signatures); the TLS-side rejection is what
+# the tests assert.
+gen_policy_violation() {
+    local name="$1" ext_file="$2" ext_name="$3"
+    local out="$DIR/$name"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=$name-root.example" -days "$DAYS" -set_serial 600 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=$name-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 601 \
+        -days "$DAYS" -extfile "$ext_file" -extensions "$ext_name" \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 602 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/intermediate.csr" "$out/leaf.csr"
+    echo "generated $name"
+}
+
+# gen_pathlen_violated — root with pathlen:0 above a real intermediate: the
+# fixture the path-too-long test anchors on. The constraint sits on the ROOT
+# (unlike the gen_chain intermediates, where pathlen:0 is satisfied by a
+# leaf-only sub-path). openssl itself must REJECT the chain here — that
+# assertion proves the fixture really violates the constraint (a generator bug
+# would otherwise produce a silently valid chain).
+gen_pathlen_violated() {
+    local out="$DIR/pathlen-violated"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=pathlen-root.example" -days "$DAYS" -set_serial 610 \
+        -config "$DIR/.pathlen0-ca-ext.cnf" -extensions v3_ca_pathlen0 -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=pathlen-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 611 \
+        -days "$DAYS" -extfile "$DIR/.chain-int-ext.cnf" -extensions v3_chain_int \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 612 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/intermediate.csr" "$out/leaf.csr"
+    echo "generated pathlen-violated"
+    if "$OPENSSL" verify -CAfile "$out/ca.pem" \
+        -untrusted "$out/intermediate.pem" \
+        "$out/leaf.pem" >/dev/null 2>&1; then
+        echo "error: pathlen-violated fixture verifies but must NOT (pathlen:0 root above an intermediate)" >&2
+        exit 1
+    fi
+    echo "confirmed pathlen-violated is rejected by openssl"
+}
+
+# gen_expired_intermediate — root and leaf on 100-year validity, intermediate
+# hardcoded to 2020..2021. openssl verify is skipped: no single -attime value
+# is inside all three validity windows, and the fixture exists to be rejected.
+gen_expired_intermediate() {
+    local out="$DIR/expired-intermediate"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=expired-int-root.example" -days "$DAYS" -set_serial 700 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=expired-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 701 \
+        -not_before 20200101000000Z -not_after 20210101000000Z \
+        -extfile "$DIR/.chain-int-ext.cnf" -extensions v3_chain_int \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 702 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/intermediate.csr" "$out/leaf.csr"
+    echo "generated expired-intermediate"
+}
+
+# gen_pinned — a SELF-SIGNED server certificate (SAN DNS:example.com): the
+# pinning fixture. Used as both the server-sent chain and its own trust anchor
+# (must succeed) and under an unrelated anchor (must fail with no-issuer).
+# Signed via `x509 -req -signkey` because the leaf-extension file is an
+# -extfile-style section, which `req -config` does not take.
+gen_pinned() {
+    local out="$DIR/pinned"
+    mkdir -p "$out"
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/cert-key.pem" -out "$out/cert.csr" \
+        -subj "/CN=pinned.example.com" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/cert.csr" \
+        -signkey "$out/cert-key.pem" -set_serial 800 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/cert.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/cert.csr"
+    # openssl must accept the self-signed certificate as its own trust store.
+    "$OPENSSL" verify -CAfile "$out/cert.pem" "$out/cert.pem" >/dev/null 2>&1
+    echo "generated pinned"
+}
+
+# gen_long_chain — root + 9 intermediates + leaf: one MORE level than the
+# 8-intermediate path limit, so the chain is well-formed but too deep.
+gen_long_chain() {
+    local out="$DIR/long-chain"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=long-root.example" -days "$DAYS" -set_serial 900 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    local prev_cert="$out/ca.pem" prev_key="$out/ca-key.pem" i
+    local untrusted=""
+    for i in 1 2 3 4 5 6 7 8 9; do
+        "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+            -keyout "$out/i$i-key.pem" -out "$out/i$i.csr" \
+            -subj "/CN=long-i$i.example" >/dev/null 2>&1
+        # No pathlen on long-chain intermediates (the chain-int ext carries
+        # pathlen:0, valid only above a leaf) — the plain CA ext keeps the
+        # chain well-formed so ONLY the 8-intermediate limit is exceeded.
+        "$OPENSSL" x509 -req -in "$out/i$i.csr" \
+            -CA "$prev_cert" -CAkey "$prev_key" -set_serial $((900 + i)) \
+            -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+            -out "$out/i$i.pem" -sha256 >/dev/null 2>&1
+        untrusted="$untrusted -untrusted $out/i$i.pem"
+        prev_cert="$out/i$i.pem"
+        prev_key="$out/i$i-key.pem"
+        rm -f "$out/i$i.csr"
+    done
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$prev_cert" -CAkey "$prev_key" -set_serial 910 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr"
+    # Each intermediate needs its own -untrusted flag: a single flag binds only
+    # the first path and turns the rest into certificates-to-verify.
+    # shellcheck disable=SC2086
+    "$OPENSSL" verify -CAfile "$out/ca.pem" $untrusted "$out/leaf.pem" >/dev/null 2>&1
+    echo "generated long-chain"
+}
+
+# gen_unrelated_ca — a standalone CA whose subject DN matches nothing else in
+# the fixture tree: the "wrong anchor" and "cycle/no-issuer" anchor material.
+gen_unrelated_ca() {
+    local out="$DIR/unrelated-ca"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=unrelated-ca.example" -days "$DAYS" -set_serial 950 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    echo "generated unrelated-ca"
+}
+
 main() {
     write_ext_files
-    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf"' EXIT
+    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf"' EXIT
 
     gen_pair rsa-pkcs1-sha256 "rsa:2048" "-sha256" "rsa:2048" "-sha256"
     gen_pair rsa-pkcs1-sha384 "rsa:2048" "-sha384" "rsa:2048" "-sha384"
@@ -260,6 +632,32 @@ main() {
     gen_pair ecdsa-sha1 "ec -pkeyopt ec_paramgen_curve:P-256" "-sha1" \
         "ec -pkeyopt ec_paramgen_curve:P-256" "-sha1"
 
+    # Root → intermediate → chain-leaf for every SUPPORTED family: the path
+    # building tests run real three-certificate chains end to end. (The
+    # rejection families sha1/md5/ecdsa-sha1 have no chain variant: their leaf
+    # fails the signature-algorithm policy sweep before any path exists.)
+    gen_chain rsa-pkcs1-sha256 "rsa:2048" "-sha256" "-" "-"
+    gen_chain rsa-pkcs1-sha384 "rsa:2048" "-sha384" "-" "-"
+    gen_chain rsa-pkcs1-sha512 "rsa:2048" "-sha512" "-" "-"
+    gen_chain rsa-pss-sha256 "rsa:2048" "-sha256" sha256 32
+    gen_chain rsa-pss-sha384 "rsa:2048" "-sha384" sha384 48
+    gen_chain rsa-pss-sha512 "rsa:2048" "-sha512" sha512 64
+    gen_chain ecdsa-p256 "ec -pkeyopt ec_paramgen_curve:P-256" "-sha256" "-" "-"
+    gen_chain ecdsa-p384 "ec -pkeyopt ec_paramgen_curve:P-384" "-sha384" "-" "-"
+    gen_chain ecdsa-p521 "ec -pkeyopt ec_paramgen_curve:P-521" "-sha512" "-" "-"
+    gen_chain ed25519 "ed25519" "" "-" "-"
+
+    # Path-building special cases (see the header comment for the shape of each).
+    gen_cross_signed
+    gen_mutual_cycle
+    gen_policy_violation no-ca-intermediate "$DIR/.no-ca-int-ext.cnf" v3_no_ca_int
+    gen_policy_violation no-keycertsign "$DIR/.no-kcs-int-ext.cnf" v3_no_kcs_int
+    gen_pathlen_violated
+    gen_expired_intermediate
+    gen_pinned
+    gen_long_chain
+    gen_unrelated_ca
+
     # OpenSSL itself must accept every generated chain.
     for pair in rsa-pkcs1-sha256 rsa-pkcs1-sha384 rsa-pkcs1-sha512 \
         rsa-pss-sha256 rsa-pss-sha384 rsa-pss-sha512 \
@@ -267,6 +665,23 @@ main() {
         verify_pair "$pair"
         echo "verified $pair"
     done
+    # long-chain is not in this loop: it has no intermediate.pem/chain-leaf.pem
+    # pair and verifies inside gen_long_chain against its own i1..i9 chain.
+    for chain in rsa-pkcs1-sha256 rsa-pkcs1-sha384 rsa-pkcs1-sha512 \
+        rsa-pss-sha256 rsa-pss-sha384 rsa-pss-sha512 \
+        ecdsa-p256 ecdsa-p384 ecdsa-p521 ed25519; do
+        verify_chain "$chain"
+        echo "verified chain $chain"
+    done
+    # The cross-signed fixture must verify through the CROSS variant; the
+    # policy-violating intermediates (no-ca-intermediate, no-keycertsign) are
+    # intentionally not openssl-verified: openssl's verifier does not police
+    # these two conditions the way the TLS path checker must.
+    "$OPENSSL" verify -CAfile "$DIR/cross-signed/anchor.pem" \
+        -untrusted "$DIR/cross-signed/intermediate.pem" \
+        -untrusted "$DIR/cross-signed/subroot-cross.pem" \
+        "$DIR/cross-signed/leaf.pem" >/dev/null 2>&1
+    echo "verified chain cross-signed"
 }
 
 main "$@"

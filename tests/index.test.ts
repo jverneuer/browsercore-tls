@@ -29,9 +29,12 @@ import {
     findExtension,
     wireToNamedGroup,
     parseCertificate,
+    parseCertificateDetails,
     validateHostname,
     verifyChain,
     pemToDer,
+    buildCertificatePath,
+    TlsCertificateError,
     hkdfExpandLabel,
     deriveHandshakeSecrets,
     deriveHandshakeTrafficSecrets,
@@ -61,7 +64,7 @@ import type {
     ServerHelloValidation,
 } from "../src/index.js";
 import type { TlsExtension } from "../src/index.js";
-import type { Certificate, CertificateChain, TrustAnchor } from "../src/index.js";
+import type { Certificate, CertificateChain, TrustAnchor, ParsedCertificate, CertificatePath, CertificatePathFailureReason, CertificateFailureReason } from "../src/index.js";
 import type { HandshakePhase, AlertLevel } from "../src/index.js";
 
 describe("barrel re-exports (values)", () => {
@@ -103,9 +106,20 @@ describe("barrel re-exports (values)", () => {
 
     it("re-exports the certificates API", () => {
         expect(typeof parseCertificate).toBe("function");
+        expect(typeof parseCertificateDetails).toBe("function");
         expect(typeof validateHostname).toBe("function");
         expect(typeof verifyChain).toBe("function");
         expect(typeof pemToDer).toBe("function");
+        expect(typeof buildCertificatePath).toBe("function");
+    });
+
+    it("re-exports the certificate error class", () => {
+        expect(TlsCertificateError).toBeInstanceOf(Function);
+        const err = new TlsCertificateError("no-anchors", "test message");
+        expect(err).toBeInstanceOf(TlsHandshakeError);
+        expect(err.phase).toBe("certificate");
+        expect(err.reason).toBe("no-anchors");
+        expect(err.cause?.message).toBe("test message");
     });
 
     it("re-exports the key-schedule API", () => {
@@ -150,6 +164,10 @@ describe("barrel re-exports (types)", () => {
         types["cert"] = null as unknown as Certificate;
         types["chain"] = null as unknown as CertificateChain;
         types["ta"] = null as unknown as TrustAnchor;
+        types["parsedCert"] = null as unknown as ParsedCertificate;
+        types["certPath"] = null as unknown as CertificatePath;
+        types["certPathReason"] = null as unknown as CertificatePathFailureReason;
+        types["certFailureReason"] = null as unknown as CertificateFailureReason;
         types["hp"] = null as unknown as HandshakePhase;
         types["al"] = null as unknown as AlertLevel;
         expect(Object.keys(types).length).toBeGreaterThan(0);

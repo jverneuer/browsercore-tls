@@ -20,11 +20,12 @@ export type { Clock, CryptoProvider } from "@browsercore/contracts";
 export {
     TlsError,
     TlsHandshakeError,
+    TlsCertificateError,
     TlsDecryptError,
     TlsAlertError,
     ensureTlsError,
 } from "./errors.js";
-export type { HandshakePhase, AlertLevel } from "./errors.js";
+export type { HandshakePhase, AlertLevel, CertificateFailureReason } from "./errors.js";
 
 export {
     type ApplicationData,
@@ -80,14 +81,19 @@ export type { TlsExtension } from "./extensions/extensions.js";
 
 export {
     parseCertificate,
+    parseCertificateDetails,
     pemToDer,
     rejectedAlgorithmMessage,
     validateHostname,
     verifyChain,
 } from "./certificates/certificates.js";
+export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificates/certificate-path.js";
 export type {
     Certificate,
     CertificateChain,
+    CertificatePath,
+    CertificatePathFailureReason,
+    ParsedCertificate,
     RejectedSignatureAlgorithm,
     TrustAnchor,
 } from "./certificates/certificates.js";

@@ -15,14 +15,18 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
 const crypto = createTestCryptoProvider();
 import { generateKeyPairSync, createSign } from "node:crypto";
 import {
     parseCertificate,
+    parseCertificateDetails,
     validateHostname,
     verifyChain,
+    pemToDer,
 } from "../src/certificates/certificates.js";
 import type { Certificate, CertificateChain, TrustAnchor } from "../src/certificates/certificates.js";
 import { TlsHandshakeError } from "../src/errors.js";
@@ -187,10 +191,6 @@ function makeCertWithTail(commonName: string, extraTail: Uint8Array): { der: Uin
     const signature = new Uint8Array(signer.sign({ key: privateKey, dsaEncoding: "der" }));
 
     return { der: encodeCertificate(tbsBytes, signature) };
-}
-
-function makeSelfSignedCert(commonName: string): { der: Uint8Array } {
-    return makeCertWithTail(commonName, new Uint8Array(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -587,41 +587,43 @@ describe("validateHostname edge cases", () => {
 });
 
 // ---------------------------------------------------------------------------
-// verifyChain: intermediate CA + base64Decode non-alphabet branch.
+// verifyChain: intermediate CA enforcement (real chains from the fixtures).
 // ---------------------------------------------------------------------------
 
 describe("verifyChain intermediate-CA enforcement", () => {
+    // Real root → intermediate → leaf chains from tests/fixtures/certs (see its
+    // README); the no-ca-intermediate variant lacks basicConstraints on the
+    // intermediate so the cA decision is the only variable between the pair.
+    const FIXTURES = fileURLToPath(new URL("./fixtures/certs/", import.meta.url));
+    const fixtureDer = (pair: string, file: string): Uint8Array =>
+        pemToDer(readFileSync(`${FIXTURES}${pair}/${file}`, "utf8"));
+    const NOW = Math.floor(Date.UTC(2050, 0, 1) / 1000);
+
     it("rejects a chain whose intermediate is not a CA", async () => {
-        // leaf signed by an intermediate that does NOT set cA=TRUE.
-        const leaf = parseCertificate(makeSelfSignedCert("example.com").der);
-        const intermediate = parseCertificate(makeSelfSignedCert("intermediate.example.com").der);
-        // intermediate.isCa is false (no basicConstraints extension).
-        const chain: CertificateChain = { leaf, intermediates: [intermediate], root: intermediate };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: intermediate.subjectPublicKeyInfo,
-            subject: intermediate.issuer,
+        // Real signatures: the path BUILDS (DN + signature both check out) and
+        // the cA-flag check on the built path is what rejects it.
+        const chain: CertificateChain = {
+            leaf: parseCertificateDetails(fixtureDer("no-ca-intermediate", "leaf.pem")),
+            intermediates: [parseCertificateDetails(fixtureDer("no-ca-intermediate", "intermediate.pem"))],
         };
+        const anchor: TrustAnchor = parseCertificateDetails(fixtureDer("no-ca-intermediate", "ca.pem"));
         await expect(
-            verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
-        ).rejects.toMatchObject({ cause: { message: expect.stringMatching(/missing basicConstraints cA/) } });
+            verifyChain(chain, [anchor], "example.com", NOW, crypto),
+        ).rejects.toMatchObject({
+            reason: "not-a-ca",
+            cause: { message: expect.stringMatching(/missing basicConstraints cA/) },
+        });
     });
 
     it("accepts a chain whose intermediate IS a CA", async () => {
-        // One self-signed CA certificate (cA=TRUE, CN="example.com") used as leaf,
-        // intermediate, and root. Because it is self-signed, its signature verifies
-        // against its own SPKI at every step — so the cA flag is the only variable
-        // between this test and the rejected non-CA case above.
-        const bc = basicConstraintsExt(wrapSequence(wrapTag(0x01, new Uint8Array([0xff]))));
-        const tail = wrapTag(0xa3, wrapSequence(bc));
-        const ca = parseCertificate(makeCertWithTail("example.com", tail).der);
-        expect(ca.isCa).toBe(true);
-        const chain: CertificateChain = { leaf: ca, intermediates: [ca], root: ca };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: ca.subjectPublicKeyInfo,
-            subject: ca.issuer,
+        const chain: CertificateChain = {
+            leaf: parseCertificateDetails(fixtureDer("rsa-pkcs1-sha256", "chain-leaf.pem")),
+            intermediates: [parseCertificateDetails(fixtureDer("rsa-pkcs1-sha256", "intermediate.pem"))],
         };
+        const anchor: TrustAnchor = parseCertificateDetails(fixtureDer("rsa-pkcs1-sha256", "ca.pem"));
+        expect(chain.intermediates[0]!.isCa).toBe(true);
         await expect(
-            verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
+            verifyChain(chain, [anchor], "example.com", NOW, crypto),
         ).resolves.toBeUndefined();
     });
 });

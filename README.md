@@ -68,9 +68,16 @@ await tls.close();
 | `resolveProfile()` | function | Look up a profile by name and fill in serverName |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
+| `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
+| `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long` |
 | `TlsDecryptError` | class | Record decryption / auth failure |
 | `TlsAlertError` | class | TLS alert with level + description |
-| `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields) |
+| `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields; the canonical contract type) |
+| `ParsedCertificate` | interface | tls-internal superset of `Certificate` carrying the subject/issuer DN byte spans, keyUsage presence + keyCertSign bit, and `pathLenConstraint` |
+| `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order (breaking change in 0.4.19: the forced `root` field is gone) |
+| `TrustAnchor` | type alias | A parsed certificate trusted a priori (= `ParsedCertificate`; breaking change in 0.4.19: was `{ subjectPublicKeyInfo, subject }`) |
+| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored` (`no-issuer` / `bad-signature` / `too-long`, naming the certificate) |
+| `buildCertificatePath()` / `parseCertificateDetails()` | functions | The pure RFC 5280 §6.1 path builder; the full internal parse behind `parseCertificate` |
 | `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
 | `Clock` | interface (re-export) | Canonical time source from `@browsercore/contracts`, injected via `TlsOptions.clock` |
 | `systemClock` | const | Default `Clock` over the plain JS globals (`Date.now`, `performance.now`, `setTimeout`) |
@@ -118,6 +125,64 @@ Related diagnostics: the "certificate data may be compressed (RFC 8879)" hint
 in a `Certificate`-message parse failure appears only when the offending entry
 does not start with a DER SEQUENCE tag (0x30); a 0x30-prefixed entry surfaces
 the parser's own error unchanged.
+
+## Certificate chain validation
+
+`parseCertificateMessage` keeps the server-sent list VERBATIM (`leaf` +
+`intermediates` in wire order); there is no forced `root` field, because
+servers almost always omit the root and whether the last entry is a root, an
+intermediate, or an unrelated certificate is decided by path building, never by
+wire position. When trust anchors are supplied (`TlsOptions.trustAnchors`, raw
+DER), `verifyChain` builds the certification path per RFC 5280 §6.1: starting
+at the leaf, the issuer of the current certificate is looked up among the
+trust anchors (preferred — reaching one ends the path) and the remaining
+server-sent certificates. A candidate matches when its subject DN equals the
+current certificate's issuer DN **byte-for-byte** (the same comparison the
+parser uses for `selfSigned`; the DN is only the candidate filter — the
+signature check with the candidate's public key is what actually binds issuer
+to subject) and its key verifies the current certificate's signature over its
+TBSCertificate using the certificate's own `signatureAlgorithm` scheme. Every
+signature verification performed while building IS the chain verification —
+no pair is verified twice. A certificate is never used twice (cycles
+terminate) and at most 8 intermediates are accepted
+(`MAX_PATH_INTERMEDIATES`).
+
+Exactly what is checked, and when:
+
+1. **Hostname** — always, first: SAN DNS names, then the legacy CommonName
+   (RFC 6125). A mismatch fails before anything else, in every mode.
+2. **Signature-algorithm policy** — always: a `rejected` algorithm on a
+   non-self-signed chain certificate fails the handshake (see the previous
+   section). Self-signed certificates are exempt.
+3. **Chain building + signatures** — only when trust anchors are supplied:
+   the path must reach an anchor, with every link cryptographically verified.
+4. **Validity window** — on the built path (leaf + intermediates) at the
+   injected `now`; trust anchors are exempt (RFC 5280 §6.1: an anchor is
+   trusted a priori and is not part of the path).
+5. **Issuer authorization** — on the built path: every intermediate must
+   carry basicConstraints cA=TRUE (RFC 5280 §6.1.3 (k)) and, when it carries
+   a keyUsage extension, the keyCertSign bit (§4.2.1.3). Absence of keyUsage
+   is tolerated; absence of the cA flag is not.
+6. **pathLenConstraint** — on the built path: every issuer (each
+   intermediate, and the anchor as issuer of the top intermediate — RFC 5280
+   §6.1.1 (h) seeds the limit from the anchor) may have at most its
+   `pathLenConstraint` non-self-issued intermediates below it.
+
+Every certificate-phase failure is a `TlsCertificateError` (a
+`TlsHandshakeError` with phase `"certificate"`) carrying a discriminated
+`reason`: `no-anchors` (verifyChain called with an empty anchor list — never a
+vacuous success), `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`,
+`not-a-ca`, `missing-key-cert-sign`, `path-too-long`. The message names the
+offending certificate (wire index + issuer DN) so an operator can identify it
+without re-running the handshake.
+
+Explicit limitations (not implemented, by scope): no revocation checking of
+any kind (no CRL, no OCSP — neither stapled nor fetched), no name constraints
+(RFC 5280 §4.2.1.10), no AIA fetching, no policy constraints or certificate
+policies processing, and no IP-address SAN matching. DN comparison is
+byte-exact: a path whose issuer/subject encodings differ for the same DN
+(rare; real CAs copy the DER bytes) fails with `no-issuer` rather than being
+leniently matched.
 
 ## Dependency graph
 

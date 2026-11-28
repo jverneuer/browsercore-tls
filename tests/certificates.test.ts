@@ -18,12 +18,14 @@ import {
 
 import {
     parseCertificate,
+    parseCertificateDetails,
     validateHostname,
     verifyChain,
     pemToDer,
 } from "../src/certificates/certificates.js";
 import type { Certificate, CertificateChain, TrustAnchor } from "../src/certificates/certificates.js";
-import { TlsHandshakeError } from "../src/errors.js";
+import { TlsError, TlsHandshakeError } from "../src/errors.js";
+import type { CryptoProvider } from "@browsercore/contracts";
 
 /**
  * Build a minimal DER-encoded TBSCertificate for an ECDSA P-256 self-signed
@@ -313,75 +315,102 @@ describe("validateHostname", () => {
 describe("verifyChain", () => {
     it("verifies a self-signed certificate against its own SPKI as trust anchor", async () => {
         const { der } = makeSelfSignedCert("example.com");
-        const leaf = parseCertificate(der);
-        const chain: CertificateChain = {
-            leaf,
-            intermediates: [],
-            root: leaf, // self-signed: the leaf is also the root
-        };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: leaf.subjectPublicKeyInfo,
-            subject: leaf.issuer,
-        };
+        const leaf = parseCertificateDetails(der);
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        // A trust anchor is a parsed certificate (the full ParsedCertificate
+        // form — its SPKI verifies the path top, its subject DN selects it).
+        const anchor: TrustAnchor = parseCertificateDetails(der);
         // Should not throw.
         await verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto);
     });
 
     it("rejects a hostname mismatch", async () => {
         const { der } = makeSelfSignedCert("example.com");
-        const leaf = parseCertificate(der);
-        const chain: CertificateChain = { leaf, intermediates: [], root: leaf };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: leaf.subjectPublicKeyInfo,
-            subject: leaf.issuer,
-        };
+        const leaf = parseCertificateDetails(der);
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        const anchor: TrustAnchor = parseCertificateDetails(der);
         await expect(
             verifyChain(chain, [anchor], "wrong.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
-    it("rejects an expired certificate", async () => {
+    it("rejects an expired certificate with reason expired", async () => {
         const { der } = makeSelfSignedCert("example.com");
-        const leaf = parseCertificate(der);
-        const chain: CertificateChain = { leaf, intermediates: [], root: leaf };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: leaf.subjectPublicKeyInfo,
-            subject: leaf.issuer,
-        };
-        // 2035 is past the 2034 notAfter we encoded. The detail lives in the
-        // `.cause`; the outer message is the generic phase string.
+        const leaf = parseCertificateDetails(der);
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        const anchor: TrustAnchor = parseCertificateDetails(der);
+        // 2035 is past the 2034 notAfter we encoded. The typed reason names
+        // the failure; the detail message names the certificate and window.
         await expect(
             verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2035, 0, 1) / 1000), crypto),
-        ).rejects.toMatchObject({ cause: { message: expect.stringMatching(/not valid/) } });
+        ).rejects.toMatchObject({
+            phase: "certificate",
+            reason: "expired",
+            cause: { message: expect.stringMatching(/expired/) },
+        });
     });
 
-    it("rejects a root that does not match any trust anchor", async () => {
+    it("rejects with no-issuer when the only anchor has a different subject DN", async () => {
         const { der } = makeSelfSignedCert("example.com");
-        const leaf = parseCertificate(der);
-        const chain: CertificateChain = { leaf, intermediates: [], root: leaf };
-        const wrongAnchor: TrustAnchor = {
-            subjectPublicKeyInfo: new Uint8Array(32).fill(0xff),
-            subject: "nobody",
-        };
+        const leaf = parseCertificateDetails(der);
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        // An anchor for an unrelated DN: the leaf's issuer DN matches nothing,
+        // so path building reports no-issuer naming the certificate.
+        const { der: unrelatedDer } = makeSelfSignedCert("other.example");
+        const wrongAnchor: TrustAnchor = parseCertificateDetails(unrelatedDer);
         await expect(
             verifyChain(chain, [wrongAnchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
-        ).rejects.toMatchObject({ cause: { message: expect.stringMatching(/trust anchor/) } });
+        ).rejects.toMatchObject({
+            reason: "no-issuer",
+            cause: { message: expect.stringMatching(/no issuer found for certificate at index 0/) },
+        });
     });
 
-    it("rejects a chain whose signature does not verify", async () => {
+    it("rejects with bad-signature when the anchor DN matches but the key does not", async () => {
+        // Two DISTINCT key pairs carrying the SAME subject DN: the anchor's
+        // DN matches the leaf's issuer DN, but its key cannot verify the
+        // signature — the DN is only the candidate filter.
         const good = makeSelfSignedCert("example.com");
-        const other = makeSelfSignedCert("example.com");
-        const leaf = parseCertificate(good.der);
-        // Use a different cert as the "root" — its SPKI won't verify the leaf's
-        // signature, so verifyChain must reject.
-        const wrongRoot = parseCertificate(other.der);
-        const chain: CertificateChain = { leaf, intermediates: [], root: wrongRoot };
-        const anchor: TrustAnchor = {
-            subjectPublicKeyInfo: wrongRoot.subjectPublicKeyInfo,
-            subject: wrongRoot.issuer,
-        };
+        const decoy = makeSelfSignedCert("example.com");
+        const leaf = parseCertificateDetails(good.der);
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        const anchor: TrustAnchor = parseCertificateDetails(decoy.der);
         await expect(
             verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
-        ).rejects.toMatchObject({ cause: { message: expect.stringMatching(/signature verification failed/) } });
+        ).rejects.toMatchObject({
+            reason: "bad-signature",
+            cause: { message: expect.stringMatching(/signature verification failed/) },
+        });
+    });
+
+    it("wraps a non-Error provider throw into a TlsError (defensive catch)", async () => {
+        const { der } = makeSelfSignedCert("example.com");
+        const chain: CertificateChain = { leaf: parseCertificateDetails(der), intermediates: [] };
+        const anchor: TrustAnchor = parseCertificateDetails(der);
+        // Same sanctioned negative-test pattern as the bogus CipherSuite in
+        // cipher-encoding-regression.test.ts: the injected provider is an
+        // interface boundary — a hostile/broken backend may throw ANY value,
+        // and the catch must wrap non-Errors via ensureTlsError rather than
+        // rejecting with a bare string.
+        const hostile: CryptoProvider = {
+            ...crypto,
+            verifySignature: () => {
+                throw "not an Error object";
+            },
+        };
+        await expect(
+            verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), hostile),
+        ).rejects.toBeInstanceOf(TlsError);
+    });
+
+    it("rejects an empty anchor list with the typed no-anchors error", async () => {
+        const { der } = makeSelfSignedCert("example.com");
+        const chain: CertificateChain = { leaf: parseCertificateDetails(der), intermediates: [] };
+        await expect(
+            verifyChain(chain, [], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
+        ).rejects.toMatchObject({
+            reason: "no-anchors",
+            cause: { message: expect.stringMatching(/no trust anchors supplied/) },
+        });
     });
 });

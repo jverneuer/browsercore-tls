@@ -124,20 +124,25 @@ graceful close. Missing: `handshake_failure` (40), `bad_certificate` (42), `decr
 | Hostname validation (SAN/CN) | ✅ | RFC 6125 | `certificates/hostname.ts` | — | — |
 | Wildcard matching | ✅ | RFC 6125 §6.4.3 | `certificates/hostname.ts:34-48` | — | — |
 | IP address SAN matching | ❌ | RFC 6125 §6.4 | `certificates/hostname.ts` | P3 | S |
-| Chain signature verification | ✅ | RFC 5280 | `certificates/certificates.ts:268-351` | — | — |
-| Trust anchor matching | ✅ | RFC 5280 | `certificates/certificates.ts:328-334` | — | — |
-| Validity period check | ✅ | RFC 5280 | `certificates/certificates.ts:278-284` | — | — |
+| Chain signature verification | ✅ | RFC 5280 | `certificates/certificate-path.ts` (building IS the verification) | — | — |
+| Trust anchor matching | ✅ | RFC 5280 | `certificates/certificate-path.ts` (anchors preferred; all same-DN anchors tried) | — | — |
+| Validity period check | ✅ | RFC 5280 | `certificates/certificate-path.ts` (`checkPathValidityWindow`; anchors exempt per §6.1) | — | — |
 | **CertificateVerify signature** | **🔴** | RFC 8446 §4.4.3 | — | **P0** | M |
-| Path building (multi-intermediate) | 🔶 | RFC 5280 §6 | `certificates/certificates.ts:303-310` | P2 | M |
+| Path building (multi-intermediate) | ✅ | RFC 5280 §6 | `certificates/certificate-path.ts` (pure builder: out-of-order/extra/root-omitted entries, cross-signed anchors, cycle-safe, 8-intermediate cap) | — | — |
+| BasicConstraints/keyUsage issuer checks | ✅ | RFC 5280 §6.1.3 | `certificates/certificate-path.ts` (`checkPathCaConstraints`) | — | — |
+| pathLenConstraint enforcement | ✅ | RFC 5280 §4.2.1.9 | `certificates/certificate-path.ts` (`checkPathLengthConstraints`) | — | — |
 | OCSP stapling | ❌ | RFC 6066 §8 | — | P3 | M |
 | CRL checking | ❌ | RFC 5280 | — | P4 | M |
 | Certificate Transparency | ❌ | RFC 6962 | — | P4 | M |
 | Name constraints checking | ❌ | RFC 5280 §4.2.1.10 | — | P4 | M |
 
-**🔶 Path building:** `verifyChain` assumes the certificates in the server's Certificate
-message are already in the correct order (leaf → intermediate(s) → root). It does not
-attempt to build a path from multiple possible ordering or cross-signed intermediates. This
-works for most real-world chains but fails for unusual configurations.
+**✅ Path building (resolved):** `buildCertificatePath` (certificates/certificate-path.ts)
+builds the RFC 5280 §6.1 path from the leaf: each step finds the issuer among the trust
+anchors (preferred) and the remaining server-sent certificates, requiring byte-equal
+issuer/subject DNs AND a verifying signature. Root-omitted (the normal case), root-included,
+out-of-order, extra-certificate and cross-signed chains all verify; a two-certificate cycle
+terminates (certificates are never reused) and paths over 8 intermediates fail. The former
+positional `root` field on `CertificateChain` is gone — the server-sent list is kept verbatim.
 
 **🔴 CertificateVerify signature:** See §1.1 above — the signature in CertificateVerify is
 never checked.

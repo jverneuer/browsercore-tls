@@ -1,10 +1,37 @@
 # Certificate fixtures — tests/fixtures/certs/
 
-Throwaway CA + leaf certificate pairs used by the certificate signature-algorithm
-tests (`tests/certificate-signature-algorithms.test.ts`). Every pair is one
-directory: `ca.pem` / `ca-key.pem` (self-signed root) and `leaf.pem` /
-`leaf-key.pem` (leaf with SAN `DNS:example.com`, signed by that CA). Validity is
+Throwaway certificates used by the certificate signature-algorithm tests
+(`tests/certificate-signature-algorithms.test.ts`) and the certificate
+path-building tests (`tests/certificate-path.test.ts`,
+`tests/certificate-chain-validation.test.ts`).
+
+Every supported-family directory holds a CA + leaf PAIR and a CA → intermediate
+→ chain-leaf CHAIN sharing that one CA:
+
+- `ca.pem` / `ca-key.pem` — self-signed root
+- `leaf.pem` / `leaf-key.pem` — leaf with SAN `DNS:example.com`, signed by the CA
+- `intermediate.pem` / `intermediate-key.pem` — CA under the root
+  (basicConstraints cA=TRUE, pathlen:0 — satisfied above the chain leaf)
+- `chain-leaf.pem` / `chain-leaf-key.pem` — leaf with SAN `DNS:example.com`,
+  signed by the intermediate
+
+The rejection families (sha1/md5/ecdsa-sha1) have no chain variant: their leaf
+fails the signature-algorithm policy sweep before any path exists. Validity is
 100 years so fixtures never expire mid-run.
+
+Path-building special cases (one directory each, real keys and signatures):
+
+| Directory | Shape | Exercised failure/behaviour |
+| --- | --- | --- |
+| `cross-signed/` | anchor root + a sub-root key with TWO certificates (self-signed and cross-signed by the anchor) + intermediate + leaf | path building consumes both sub-root certificates and anchors at the cross-signing root; without the cross variant → no-issuer |
+| `no-ca-intermediate/` | intermediate WITHOUT basicConstraints (keyUsage present) | `not-a-ca` |
+| `no-keycertsign/` | intermediate with cA=TRUE but keyUsage without keyCertSign | `missing-key-cert-sign` |
+| `pathlen-violated/` | root with pathlen:0 above a real intermediate | `path-too-long` (openssl must also reject it — asserted in the generator) |
+| `expired-intermediate/` | root/leaf 100-year valid, intermediate 2020..2021 | `expired` naming the intermediate |
+| `cycle/` | two CAs that signed EACH OTHER (real mutual signatures) + leaf | path building terminates with `no-issuer`, never loops |
+| `pinned/` | self-signed server certificate with SAN `DNS:example.com` | pinning: chain == anchor succeeds; under another anchor → no-issuer |
+| `long-chain/` | root + 9 intermediates + leaf | exceeds the 8-intermediate limit → `path-too-long` |
+| `unrelated-ca/` | standalone CA matching no other DN | the "wrong anchor" material for no-issuer tests |
 
 | Directory | Signature algorithm | Parsed outcome |
 | --- | --- | --- |
@@ -23,10 +50,12 @@ tests/fixtures/certs/generate.sh
 ```
 
 The script drives `/opt/homebrew/opt/openssl@3/bin/openssl` (override with
-`OPENSSL=...`) and is verified by `openssl verify` at the end. Keys are
-generated fresh on every run — they are throwaway test material, never use them
-anywhere real; re-running only changes the bytes, not the parsed
-signature-algorithm outcomes.
+`OPENSSL=...`) and verifies every pair and chain with `openssl verify` at the
+end — the generator exits non-zero if any chain it believes valid fails, or if
+the pathlen-violated fixture unexpectedly VERIFIES (both are generator-bug
+alarms). Keys are generated fresh on every run — they are throwaway test
+material, never use them anywhere real; re-running only changes the bytes, not
+the parsed signature-algorithm or path-building outcomes.
 
 One implementation note lives in the generator's header comment: OpenSSL 3.6's
 certificate signing commands always encode the DEFAULT PSS parameters

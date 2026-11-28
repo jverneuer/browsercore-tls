@@ -33,7 +33,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { connectTls } from "../src/tls.js";
 import type { ClientHelloConfig } from "../src/types.js";
-import { parseCertificate, validateHostname, verifyChain } from "../src/certificates/certificates.js";
+import { parseCertificate, parseCertificateDetails, validateHostname, verifyChain } from "../src/certificates/certificates.js";
 import { parseCertificateMessage, validateCertificateChain } from "../src/connection/handshake-messages.js";
 import { pemToDer } from "../src/certificates/pem.js";
 import { TlsHandshakeError } from "../src/errors.js";
@@ -492,20 +492,19 @@ describe("fixture certificates (tests/fixtures/certs)", () => {
         // Fixed epoch inside every fixture's 100-year validity window.
         const now = Math.floor(Date.UTC(2030, 0, 1) / 1000);
         for (const { pair } of SUPPORTED_PAIRS) {
-            const ca = parseCertificate(readFixturePem(pair, "ca.pem"));
-            const leaf = parseCertificate(readFixturePem(pair, "leaf.pem"));
-            const chain: CertificateChain = { leaf, intermediates: [], root: ca };
-            const anchor: TrustAnchor = { subjectPublicKeyInfo: ca.subjectPublicKeyInfo, subject: ca.issuer };
+            const leaf = parseCertificateDetails(readFixturePem(pair, "leaf.pem"));
+            const chain: CertificateChain = { leaf, intermediates: [] };
+            // The anchor is the parsed root (TrustAnchor = ParsedCertificate).
+            const anchor: TrustAnchor = parseCertificateDetails(readFixturePem(pair, "ca.pem"));
             await expect(verifyChain(chain, [anchor], "example.com", now, crypto)).resolves.toBeUndefined();
         }
     });
 
     it("verifyChain fails with a typed error for a rejected scheme and never calls the provider", async () => {
         const now = Math.floor(Date.UTC(2030, 0, 1) / 1000);
-        const ca = parseCertificate(readFixturePem("sha1", "ca.pem"));
-        const leaf = parseCertificate(readFixturePem("sha1", "leaf.pem"));
-        const chain: CertificateChain = { leaf, intermediates: [], root: ca };
-        const anchor: TrustAnchor = { subjectPublicKeyInfo: ca.subjectPublicKeyInfo, subject: ca.issuer };
+        const leaf = parseCertificateDetails(readFixturePem("sha1", "leaf.pem"));
+        const chain: CertificateChain = { leaf, intermediates: [] };
+        const anchor: TrustAnchor = parseCertificateDetails(readFixturePem("sha1", "ca.pem"));
         // A provider that explodes if called proves the rejected scheme is
         // refused BEFORE any cryptographic operation.
         const spy: CryptoProvider = {
@@ -553,7 +552,8 @@ describe("validateCertificateChain — signature-algorithm policy", () => {
         const chain = await validateCertificateChain(
             buildCertMessageBody([root]), "fixture-ca.example", [], now, crypto,
         );
-        expect(chain.root.selfSigned).toBe(true);
+        // The chain carries the server-sent list; a lone self-signed root is the leaf.
+        expect(chain.leaf.selfSigned).toBe(true);
     });
 
     it("rejects a non-self-signed intermediate with a SHA-1 signature", async () => {

@@ -10,6 +10,12 @@
  * read and tested in isolation:
  *   - `der.ts`      — DER tag-length-value primitives (no X.509 semantics)
  *   - `cert-extensions.ts` — subject/issuer names, SAN, KeyUsage, BasicConstraints
+ *   - `ca-constraints.ts`  — the path-validation delta: keyCertSign bit,
+ *                     BasicConstraints pathLenConstraint
+ *   - `certificate-path.ts` — the pure RFC 5280 §6.1 path builder and its
+ *                     checks, plus the tls-internal ParsedCertificate /
+ *                     CertificateChain / TrustAnchor types (re-exported here
+ *                     for the stable import path)
  *   - `pem.ts`      — PEM container decoding (the only place that knows about
  *                     the BEGIN/END text wrapper; downstream code sees raw DER)
  */
@@ -20,7 +26,7 @@
 // maintaining a local mirror, and every import site (barrel, tests, consumers)
 // keeps its import path through this module.
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
-import { TlsHandshakeError, ensureTlsError } from "../errors.js";
+import { TlsCertificateError, TlsHandshakeError, ensureTlsError, type CertificateFailureReason } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
 import { validateHostname } from "./hostname.js";
 import {
@@ -29,6 +35,17 @@ import {
     readTlv,
 } from "./der.js";
 import { parseSignatureAlgorithm, type CertificateSignatureAlgorithm } from "./signature-algorithm.js";
+import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT, parsePathLenConstraint } from "./ca-constraints.js";
+import {
+    buildCertificatePath,
+    checkPathCaConstraints,
+    checkPathLengthConstraints,
+    checkPathValidityWindow,
+    describeUnanchored,
+    type CertificateChain,
+    type ParsedCertificate,
+    type TrustAnchor,
+} from "./certificate-path.js";
 import {
     parseBasicConstraints,
     parseCommonName,
@@ -40,33 +57,43 @@ import {
 
 export type { Certificate };
 
-/** An ordered certificate chain: leaf first, intermediates follow, root last. */
-export interface CertificateChain {
-    readonly leaf: Certificate;
-    readonly intermediates: readonly Certificate[];
-    readonly root: Certificate;
-}
+// The chain/anchor types live in the path module (its dependency-leaf position
+// lets certificates.ts import them one-way, no cycle); re-exported so the
+// historical import path (certificates.js) stays the single public surface.
+export type { CertificateChain, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
+export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificate-path.js";
 
-/** A trust anchor: a root certificate we trust a priori. */
-export interface TrustAnchor {
-    readonly subjectPublicKeyInfo: Uint8Array;
-    readonly subject: string;
+/**
+ * Parse a single DER-encoded X.509 certificate (contract-type boundary).
+ *
+ * Thin wrapper over {@link parseCertificateDetails}: consumers see ONLY the
+ * canonical contract `Certificate`; the tls-internal DN byte spans and
+ * path-constraint fields ride along on the same object for path building
+ * (ParsedCertificate extends Certificate, so this is a plain upcast).
+ *
+ * Throws {@link TlsHandshakeError} with phase "certificate" on malformed input.
+ */
+export function parseCertificate(buf: Uint8Array): Certificate {
+    return parseCertificateDetails(buf);
 }
 
 /**
- * Parse a single DER-encoded X.509 certificate.
+ * Parse a single DER-encoded X.509 certificate into the FULL tls-internal
+ * form ({@link ParsedCertificate}).
  *
  * Decodes the outer Certificate SEQUENCE into its TBSCertificate, signature
  * algorithm, and signature value, then extracts the validation-relevant fields.
  * `tbsBytes` is captured as the EXACT DER span of the TBSCertificate so that
- * signature verification over it is byte-correct.
+ * signature verification over it is byte-correct. The subject and issuer Name
+ * DER spans are captured as the candidate-filter key for path building (the
+ * signature check binds issuer to subject; DN equality only filters).
  *
  * Throws {@link TlsHandshakeError} with phase "certificate" on malformed input.
  * A structurally valid certificate is NEVER rejected because of its signature
  * algorithm — an unsupported/rejected algorithm is reported through
  * {@link Certificate.signatureAlgorithm} and policed by the caller.
  */
-export function parseCertificate(buf: Uint8Array): Certificate {
+export function parseCertificateDetails(buf: Uint8Array): ParsedCertificate {
     // Outer Certificate SEQUENCE.
     const cert = readTlv(buf, 0);
     if (cert.tag !== 0x30) {
@@ -105,9 +132,12 @@ export function parseCertificate(buf: Uint8Array): Certificate {
     const signatureAlgorithm = parseSignatureAlgorithm(buf, o);
     o = readTlv(buf, o).end;
 
-    // issuer Name — skip past it but remember the span for the issuer string.
+    // issuer Name — parse the display string and keep the DER span (the path
+    // builder compares issuer↔subject DN BYTES, never the parsed strings,
+    // which collapse encoding differences).
     const issuerTlv = readTlv(buf, o);
     const issuer = parseName(buf, issuerTlv.start, issuerTlv.end);
+    const issuerDn = buf.subarray(issuerTlv.start, issuerTlv.end);
     o = issuerTlv.end;
 
     // validity SEQUENCE { notBefore, notAfter }.
@@ -125,14 +155,12 @@ export function parseCertificate(buf: Uint8Array): Certificate {
     const notAfter = parseTime(buf, notAfterTlv.valueStart, notAfterTlv.end, notAfterTlv.tag);
     o = validity.end;
 
-    // subject Name — the DER span is kept so selfSigned can be decided by
-    // comparing raw subject vs issuer bytes (never the parsed DN strings,
-    // which collapse encoding differences).
+    // subject Name — the DER span is kept for the path builder, and selfSigned
+    // is decided by comparing raw subject vs issuer bytes (never the parsed
+    // DN strings, which collapse encoding differences).
     const subjectTlv = readTlv(buf, o);
-    const selfSigned = constantTimeEqual(
-        buf.subarray(issuerTlv.start, issuerTlv.end),
-        buf.subarray(subjectTlv.start, subjectTlv.end),
-    );
+    const subjectDn = buf.subarray(subjectTlv.start, subjectTlv.end);
+    const selfSigned = constantTimeEqual(issuerDn, subjectDn);
     o = subjectTlv.end;
 
     // subjectPublicKeyInfo — capture the full DER span.
@@ -150,7 +178,13 @@ export function parseCertificate(buf: Uint8Array): Certificate {
     let subjectAltNames: readonly string[] = [];
     let keyUsageDigitalSignature = false;
     let keyUsageKeyEncipherment = false;
+    // keyUsage PRESENCE is tracked separately from its bits: RFC 5280 §4.2.1.3
+    // makes the extension optional, and the path checker only demands
+    // keyCertSign when the extension is there at all.
+    let keyUsagePresent = false;
+    let keyUsageKeyCertSign = false;
     let isCa = false;
+    let pathLenConstraint: number | null = null;
     let commonName: string | undefined;
 
     while (o < tbs.end) {
@@ -165,11 +199,14 @@ export function parseCertificate(buf: Uint8Array): Certificate {
                         subjectAltNames = parseSubjectAltNames(ext.value);
                         break;
                     case "2.5.29.15":
+                        keyUsagePresent = true;
                         ({ digitalSignature: keyUsageDigitalSignature, keyEncipherment: keyUsageKeyEncipherment } =
                             parseKeyUsage(ext.value));
+                        keyUsageKeyCertSign = hasKeyUsageBit(ext.value, KEY_USAGE_KEY_CERT_SIGN_BIT);
                         break;
                     case "2.5.29.19":
                         isCa = parseBasicConstraints(ext.value);
+                        pathLenConstraint = parsePathLenConstraint(ext.value);
                         break;
                     default:
                         break;
@@ -203,26 +240,7 @@ export function parseCertificate(buf: Uint8Array): Certificate {
     // signatureValue is a BIT STRING: first content byte is the "unused bits" count.
     const signatureValue = buf.subarray(sigValueTlv.valueStart + 1, sigValueTlv.end);
 
-    // Under exactOptionalPropertyTypes, an optional `?:` property must be omitted
-    // rather than set to undefined. Only attach `commonName` when we found one.
-    if (commonName !== undefined) {
-        return {
-            tbsBytes,
-            subjectPublicKeyInfo,
-            subjectAltNames: Object.freeze(subjectAltNames),
-            commonName,
-            notBefore,
-            notAfter,
-            keyUsageDigitalSignature,
-            keyUsageKeyEncipherment,
-            signatureAlgorithm,
-            selfSigned,
-            signatureValue,
-            issuer,
-            isCa,
-        };
-    }
-    return {
+    const parsed: ParsedCertificate = {
         tbsBytes,
         subjectPublicKeyInfo,
         subjectAltNames: Object.freeze(subjectAltNames),
@@ -230,12 +248,24 @@ export function parseCertificate(buf: Uint8Array): Certificate {
         notAfter,
         keyUsageDigitalSignature,
         keyUsageKeyEncipherment,
+        keyUsagePresent,
+        keyUsageKeyCertSign,
         signatureAlgorithm,
         selfSigned,
         signatureValue,
         issuer,
         isCa,
+        subjectDn,
+        issuerDn,
+        pathLenConstraint,
     };
+    // Under exactOptionalPropertyTypes, an optional `?:` property must be
+    // omitted rather than set to undefined. Only attach `commonName` when we
+    // found one.
+    if (commonName !== undefined) {
+        return { ...parsed, commonName };
+    }
+    return parsed;
 }
 
 /**
@@ -245,11 +275,22 @@ export function parseCertificate(buf: Uint8Array): Certificate {
 export { validateHostname, matchDnsName } from "./hostname.js";
 
 /**
- * Verify a certificate chain: each cert is signed by the next, the root is in
- * the trust anchors, and the leaf is valid for the hostname and not expired.
+ * Verify a certificate chain against trust anchors (RFC 5280 §6.1).
  *
- * Signature verification is delegated to @browsercore/crypto. Throws
- * {@link TlsHandshakeError} with phase "certificate" on any failure.
+ * The path is BUILT from the leaf: at each step the issuer is found among the
+ * trust anchors (preferred) and the remaining server-sent certificates, with
+ * every candidate's key actually verifying the signature — building IS the
+ * chain verification. The server may omit the root (the normal case), send it,
+ * order intermediates arbitrarily, or add unrelated certificates; none of that
+ * is special-cased. On the built path we then check, in order: hostname,
+ * signature-algorithm policy, validity window, issuer authorization
+ * (basicConstraints/keyCertSign) and pathLenConstraint.
+ *
+ * Failures are typed: {@link TlsCertificateError} carries a discriminated
+ * `reason` ("no-anchors", "no-issuer", "bad-signature", "expired",
+ * "not-yet-valid", "not-a-ca", "missing-key-cert-sign", "path-too-long").
+ *
+ * Signature verification is delegated to @browsercore/crypto.
  */
 export function verifyChain(
     chain: CertificateChain,
@@ -263,81 +304,58 @@ export function verifyChain(
     // promise so callers can await uniformly; the original TlsHandshakeError is
     // propagated as-is (not re-wrapped) so its type reaches the caller.
     try {
-        const certs = [chain.leaf, ...chain.intermediates, chain.root];
-
-        // 1. Validity windows: every cert must currently be valid.
-        for (const cert of certs) {
-            if (now < cert.notBefore || now > cert.notAfter) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(
-                        `certificate ${cert.issuer} not valid at ${now} (valid ${cert.notBefore}..${cert.notAfter})`,
-                    ),
-                });
-            }
-        }
-
-        // 2. basicConstraints CA flags: every intermediate must be a CA. The root
-        //    is authorized by the trust-anchor SPKI match (step 4), not by its own
-        //    basicConstraints, so a self-signed trust anchor need not set cA.
-        for (const cert of chain.intermediates) {
-            if (!cert.isCa) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(`intermediate certificate ${cert.issuer} is missing basicConstraints cA`),
-                });
-            }
-        }
-
-        // 3. For each (subject, issuer) pair, verify the signature. The issuer's
-        //    public key (SPKI) verifies the subject's signature over its TBSCertificate.
-        //    A rejected signature algorithm fails HERE with a typed error rather
-        //    than reaching the provider — verifyChain is exported, so this holds
-        //    even when a caller skips validateCertificateChain's policy sweep.
-        const subjects = [chain.leaf, ...chain.intermediates];
-        const issuers = [...chain.intermediates, chain.root];
-        for (let i = 0; i < subjects.length; i++) {
-            const subject = subjects[i];
-            const issuer = issuers[i];
-            if (subject === undefined || issuer === undefined) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(`certificate chain entry at index ${i} is missing`),
-                });
-            }
-            if (subject.signatureAlgorithm.kind === "rejected") {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(rejectedAlgorithmMessage(i, subject, subject.signatureAlgorithm)),
-                });
-            }
-            const ok = provider.verifySignature(
-                subject.signatureAlgorithm.scheme,
-                issuer.subjectPublicKeyInfo,
-                subject.signatureValue,
-                subject.tbsBytes,
+        // 0. An empty anchor list must never succeed vacuously — there is
+        //    nothing the path could anchor to.
+        if (trustAnchors.length === 0) {
+            throw new TlsCertificateError(
+                "no-anchors",
+                "no trust anchors supplied: the certificate path cannot be anchored",
             );
-            if (!ok) {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(
-                        `signature verification failed: ${subject.issuer} not signed by ${issuer.issuer}`,
-                    ),
-                });
-            }
         }
 
-        // 4. The chain root's SPKI must match one of the trust anchors.
-        const rootTrusted = trustAnchors.some((ta) =>
-            constantTimeEqual(ta.subjectPublicKeyInfo, chain.root.subjectPublicKeyInfo),
-        );
-        if (!rootTrusted) {
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(`root certificate ${chain.root.issuer} does not match any trust anchor`),
-            });
-        }
-
-        // 5. Hostname validation against the leaf.
+        // 1. Hostname validation against the leaf (checked first — it does not
+        //    depend on the path and names the failure the caller cares about).
         if (!validateHostname(chain.leaf, hostname)) {
             throw new TlsHandshakeError("certificate", {
                 cause: new Error(`hostname "${hostname}" does not match leaf certificate`),
             });
         }
+
+        // 2. Signature-algorithm policy for the direct caller (verifyChain is
+        //    exported and must hold the same guarantee as
+        //    validateCertificateChain's sweep without re-running it): a
+        //    rejected algorithm fails with the shared diagnostic BEFORE any
+        //    cryptographic operation. Self-signed certificates are exempt for
+        //    the same reason the sweep exempts them — their signature covers
+        //    nothing the client relies on (trust rests on the anchor match).
+        const sent = [chain.leaf, ...chain.intermediates];
+        for (const [index, cert] of sent.entries()) {
+            if (cert.selfSigned) {
+                continue;
+            }
+            if (cert.signatureAlgorithm.kind === "rejected") {
+                throw new TlsHandshakeError("certificate", {
+                    cause: new Error(rejectedAlgorithmMessage(index, cert, cert.signatureAlgorithm)),
+                });
+            }
+        }
+
+        // 3. Build the path. Every signature verification inside the builder IS
+        //    the chain verification — never verify a pair twice.
+        const built = buildCertificatePath(chain, trustAnchors, provider);
+        if (built.kind === "unanchored") {
+            // The builder's "too-long" surfaces as the certificate-phase
+            // reason "path-too-long"; the other two reasons map one-to-one.
+            const reason: CertificateFailureReason =
+                built.reason === "too-long" ? "path-too-long" : built.reason;
+            throw new TlsCertificateError(reason, describeUnanchored(built));
+        }
+
+        // 4. Checks on the built path, one decision per function. Each names
+        //    the offending certificate (index + issuer DN) via its message.
+        checkPathValidityWindow(built.path, now);
+        checkPathCaConstraints(built.path);
+        checkPathLengthConstraints(built.path, built.anchor);
         return Promise.resolve();
     } catch (cause) {
         // Every throw in the body is a TlsHandshakeError (an Error); keep the
