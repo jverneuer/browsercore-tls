@@ -3,11 +3,11 @@
 [![npm version](https://img.shields.io/npm/v/@browsercore/tls)](https://www.npmjs.com/package/@browsercore/tls)
 [![CI](https://img.shields.io/github/actions/workflow/status/jverneuer/browsercore-tls/ci.yml?label=ci)](https://github.com/jverneuer/browsercore-tls/actions/workflows/ci.yml)
 
-A TLS 1.3 client implemented entirely in TypeScript, with optional TLS 1.2
-fallback (RFC 5246). TLS 1.2 support is gated behind server negotiation: if the
-server selects a TLS 1.2 cipher suite, the handshake driver branches to
-runTls12Handshake(). Requesting a TLS 1.2-only handshake (one that cannot
-negotiate TLS 1.3) is rejected up front with a typed error.
+A TLS 1.3-only client implemented entirely in TypeScript (RFC 8446). There is
+no TLS 1.2 fallback: a profile that cannot negotiate TLS 1.3 is rejected up
+front with a typed `TlsHandshakeError`, and a server that answers with a
+TLS 1.2 cipher suite or a downgrade sentinel aborts the handshake with the
+same typed error.
 
 ## Responsibility
 
@@ -165,7 +165,7 @@ directly and receives the engine via injection, exactly like crypto/transport
 - NewSessionTicket / session resumption / PSK / 0-RTT
 - Mutual TLS (client certificate)
 - Certificate compression
-- Additional key-share groups beyond X25519
+- Key-share groups beyond X25519, secp256r1, secp384r1, and the X25519MLKEM768 hybrid (secp521r1 / x448 / FFDHE fail with a typed error — the crypto backend does not expose them)
 
 ## Development
 
