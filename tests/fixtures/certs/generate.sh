@@ -742,6 +742,13 @@ main() {
     fix_pss "$DIR/rsa-pss-sha512/ca.pem" "$DIR/rsa-pss-sha512/ca-key.pem" sha512 64
     fix_pss "$DIR/rsa-pss-sha512/leaf.pem" "$DIR/rsa-pss-sha512/ca-key.pem" sha512 64
 
+    # 1024-bit RSA pair: "1024-bit RSA is sometimes used for test credentials"
+    # (BoringSSL ssl/ssl_privkey.cc ssl_pkey_supports_algorithm) and is exactly
+    # the size the PSS minimum-key-size rule rejects for SHA-512
+    # (128 < 2*64+2 = 130 bytes) — the real-key fixture for the end-to-end
+    # ServerKeyExchange scheme rejection test.
+    gen_pair rsa-1024 "rsa:1024" "-sha256" "rsa:1024" "-sha256"
+
     gen_pair ecdsa-p256 "ec -pkeyopt ec_paramgen_curve:P-256" "-sha256" \
         "ec -pkeyopt ec_paramgen_curve:P-256" "-sha256"
     gen_pair ecdsa-p384 "ec -pkeyopt ec_paramgen_curve:P-384" "-sha384" \
@@ -796,7 +803,7 @@ main() {
 
     # OpenSSL itself must accept every generated chain.
     for pair in rsa-pkcs1-sha256 rsa-pkcs1-sha384 rsa-pkcs1-sha512 \
-        rsa-pss-sha256 rsa-pss-sha384 rsa-pss-sha512 \
+        rsa-pss-sha256 rsa-pss-sha384 rsa-pss-sha512 rsa-1024 \
         ecdsa-p256 ecdsa-p384 ecdsa-p521 ed25519 sha1 md5 ecdsa-sha1; do
         verify_pair "$pair"
         echo "verified $pair"

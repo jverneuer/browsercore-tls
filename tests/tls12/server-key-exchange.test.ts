@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { createSign, constants as cryptoConstants } from "node:crypto";
 import { parseServerKeyExchange } from "../../src/tls12/messages.js";
 import { verifyServerKeyExchange } from "../../src/tls12/server-key-exchange.js";
-import { Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError } from "../../src/errors.js";
+import { Tls12BadSignatureError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError } from "../../src/errors.js";
 import { SIGNATURE_SCHEME_CODES } from "../../src/iana/signature-schemes.js";
 import type { Tls12AeadCipherSuite } from "../../src/tls12/suites.js";
 import { parseCertificate } from "../../src/certificates/certificates.js";
@@ -443,6 +443,43 @@ describe("verifyServerKeyExchange rejects forged or mismatched input", () => {
             provider,
         });
         expect(thrown).toBeInstanceOf(TlsHandshakeError);
+    });
+
+    it("rejects rsa_pss_rsae_sha512 on a 1024-bit RSA certificate end to end (Tls12WrongSignatureSchemeError)", () => {
+        // The full path for BoringSSL's PSS minimum-key-size rule
+        // (ssl/ssl_privkey.cc ssl_pkey_supports_algorithm: emLen >=
+        // hLen + sLen + 2 — 1024-bit = 128 bytes < 2*64+2 = 130 for SHA-512).
+        // The rule itself is unit-tested at signatureSchemeAllowedForKey
+        // (certificate-key-algorithms.test.ts) and the shared throw site is
+        // class-asserted; this pins the WHOLE path — a real 1024-bit
+        // certificate (tests/fixtures/certs/rsa-1024), an SKE selecting
+        // rsa_pss_rsae_sha512 OFFERED by this client, suite gate (a) passed —
+        // and asserts the rejection class, which is what the alert mapping
+        // routes to illegal_parameter.
+        const rsa1024Cert = parseCertificate(pemToDer(readFixture("rsa-1024", "leaf.pem")));
+        // The signature bytes are never reached: the scheme check (b) fires
+        // before verification (c) — node:crypto could not produce a valid
+        // PSS/SHA-512 signature on a 1024-bit key anyway (no emLen fits).
+        // 128 bytes is the wire length a 1024-bit RSA signature would have.
+        const message = buildServerKeyExchangeMessage("secp256r1", fakePoint("secp256r1"), 0x0806, pattern(128, 0x66));
+        const ske = parseServerKeyExchange(message.subarray(4));
+        const thrown = verifyOrThrow({
+            ske,
+            serverCertificate: rsa1024Cert,
+            negotiatedSuite: ECDHE_RSA_SUITE,
+            clientRandom: CLIENT_RANDOM,
+            serverRandom: SERVER_RANDOM,
+            offeredSchemes: ["rsa_pss_rsae_sha512"],
+            provider,
+        });
+        expect(thrown).toBeInstanceOf(Tls12WrongSignatureSchemeError);
+        const error = thrown as Tls12WrongSignatureSchemeError;
+        expect(error.phase).toBe("server_key_exchange");
+        expect(error.schemeWire).toBe(0x0806);
+        // NOT the bad-signature class: the scheme gate rejected the key/scheme
+        // pair, so the alert mapping must send illegal_parameter, not
+        // decrypt_error.
+        expect(thrown).not.toBeInstanceOf(Tls12BadSignatureError);
     });
 });
 

@@ -152,8 +152,8 @@ export function verifyServerKeyExchange(input: VerifyServerKeyExchangeInput): vo
         // bad ServerKeyExchange signature with SSL_R_BAD_SIGNATURE +
         // SSL_AD_DECRYPT_ERROR (ssl/handshake_client.cc), and the error-to-
         // alert mapping sends decrypt_error for THIS class by type. The
-        // message keeps the "decrypt_error" marker for the substring-based
-        // diagnostics.
+        // "decrypt_error" marker in the message is diagnostics only —
+        // routing is by class.
         throw new Tls12BadSignatureError(
             "decrypt_error: ServerKeyExchange signature does not verify with the certificate public key over client_random || server_random || ServerECDHParams (BoringSSL SSL_R_BAD_SIGNATURE, SSL_AD_DECRYPT_ERROR)",
         );
