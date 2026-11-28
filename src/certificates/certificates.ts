@@ -26,7 +26,7 @@
 // maintaining a local mirror, and every import site (barrel, tests, consumers)
 // keeps its import path through this module.
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
-import { TlsCertificateError, TlsHandshakeError, ensureTlsError, type CertificateFailureReason } from "../errors.js";
+import { TlsCertificateError, TlsHandshakeError, ensureTlsError } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
 import { validateHostname } from "./hostname.js";
 import {
@@ -38,10 +38,6 @@ import { parseSignatureAlgorithm, type CertificateSignatureAlgorithm } from "./s
 import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT, parsePathLenConstraint } from "./ca-constraints.js";
 import {
     buildCertificatePath,
-    checkPathCaConstraints,
-    checkPathLengthConstraints,
-    checkPathValidityWindow,
-    describeUnanchored,
     type CertificateChain,
     type ParsedCertificate,
     type TrustAnchor,
@@ -278,13 +274,20 @@ export { validateHostname, matchDnsName } from "./hostname.js";
  * Verify a certificate chain against trust anchors (RFC 5280 §6.1).
  *
  * The path is BUILT from the leaf: at each step the issuer is found among the
- * trust anchors (preferred) and the remaining server-sent certificates, with
- * every candidate's key actually verifying the signature — building IS the
- * chain verification. The server may omit the root (the normal case), send it,
- * order intermediates arbitrarily, or add unrelated certificates; none of that
- * is special-cased. On the built path we then check, in order: hostname,
- * signature-algorithm policy, validity window, issuer authorization
- * (basicConstraints/keyCertSign) and pathLenConstraint.
+ * trust anchors (preferred) and the remaining server-sent certificates — or a
+ * self-signed certificate matches an anchor by identity (subject DN + SPKI
+ * bytes), which ends the path without any signature verification. Candidates
+ * are searched depth-first with backtracking, and every completed candidate
+ * path is checked (validity window, basicConstraints/keyCertSign,
+ * pathLenConstraint); the first FULLY VALID path wins, so the outcome never
+ * depends on the order the server chose. Building IS the chain verification —
+ * no signature pair is verified twice. The server may omit the root (the
+ * normal case), send it, order intermediates arbitrarily, or add unrelated
+ * certificates; none of that is special-cased.
+ *
+ * Check order: hostname (always, first — the cheap, always-applicable check),
+ * then the no-anchors guard, then the signature-algorithm policy, then the
+ * builder (which runs the path checks per candidate path).
  *
  * Failures are typed: {@link TlsCertificateError} carries a discriminated
  * `reason` ("no-anchors", "no-issuer", "bad-signature", "expired",
@@ -304,7 +307,16 @@ export function verifyChain(
     // promise so callers can await uniformly; the original TlsHandshakeError is
     // propagated as-is (not re-wrapped) so its type reaches the caller.
     try {
-        // 0. An empty anchor list must never succeed vacuously — there is
+        // 1. Hostname validation against the leaf — FIRST: it is the cheap,
+        //    always-applicable check and names the failure the caller cares
+        //    about most.
+        if (!validateHostname(chain.leaf, hostname)) {
+            throw new TlsHandshakeError("certificate", {
+                cause: new Error(`hostname "${hostname}" does not match leaf certificate`),
+            });
+        }
+
+        // 2. An empty anchor list must never succeed vacuously — there is
         //    nothing the path could anchor to.
         if (trustAnchors.length === 0) {
             throw new TlsCertificateError(
@@ -313,15 +325,7 @@ export function verifyChain(
             );
         }
 
-        // 1. Hostname validation against the leaf (checked first — it does not
-        //    depend on the path and names the failure the caller cares about).
-        if (!validateHostname(chain.leaf, hostname)) {
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(`hostname "${hostname}" does not match leaf certificate`),
-            });
-        }
-
-        // 2. Signature-algorithm policy for the direct caller (verifyChain is
+        // 3. Signature-algorithm policy for the direct caller (verifyChain is
         //    exported and must hold the same guarantee as
         //    validateCertificateChain's sweep without re-running it): a
         //    rejected algorithm fails with the shared diagnostic BEFORE any
@@ -340,22 +344,15 @@ export function verifyChain(
             }
         }
 
-        // 3. Build the path. Every signature verification inside the builder IS
-        //    the chain verification — never verify a pair twice.
-        const built = buildCertificatePath(chain, trustAnchors, provider);
+        // 4. Build the path. Every signature verification inside the builder IS
+        //    the chain verification, and the builder validates each completed
+        //    candidate path (validity, CA flags, path length) so backtracking
+        //    can skip routes that would fail a check — the returned path is
+        //    the first fully valid one, never verify a pair twice.
+        const built = buildCertificatePath(chain, trustAnchors, provider, now);
         if (built.kind === "unanchored") {
-            // The builder's "too-long" surfaces as the certificate-phase
-            // reason "path-too-long"; the other two reasons map one-to-one.
-            const reason: CertificateFailureReason =
-                built.reason === "too-long" ? "path-too-long" : built.reason;
-            throw new TlsCertificateError(reason, describeUnanchored(built));
+            throw new TlsCertificateError(built.reason, built.message);
         }
-
-        // 4. Checks on the built path, one decision per function. Each names
-        //    the offending certificate (index + issuer DN) via its message.
-        checkPathValidityWindow(built.path, now);
-        checkPathCaConstraints(built.path);
-        checkPathLengthConstraints(built.path, built.anchor);
         return Promise.resolve();
     } catch (cause) {
         // Every throw in the body is a TlsHandshakeError (an Error); keep the

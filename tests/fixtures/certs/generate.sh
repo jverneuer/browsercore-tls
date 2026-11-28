@@ -520,6 +520,12 @@ gen_expired_intermediate() {
 # (must succeed) and under an unrelated anchor (must fail with no-issuer).
 # Signed via `x509 -req -signkey` because the leaf-extension file is an
 # -extfile-style section, which `req -config` does not take.
+# Also generates:
+#   pinned-sha1/cert.pem — the SAME shape, self-signed WITH SHA-1: the pinned
+#     leaf whose own (rejected) signature algorithm must not matter, because a
+#     certificate that IS the anchor is matched by identity, never verified.
+#   pinned/decoy.pem — a second self-signed certificate with the SAME subject
+#     DN but a DIFFERENT key: the name-collision negative (must NOT anchor).
 gen_pinned() {
     local out="$DIR/pinned"
     mkdir -p "$out"
@@ -533,7 +539,134 @@ gen_pinned() {
     rm -f "$out/cert.csr"
     # openssl must accept the self-signed certificate as its own trust store.
     "$OPENSSL" verify -CAfile "$out/cert.pem" "$out/cert.pem" >/dev/null 2>&1
+    # The name-collision decoy: same subject DN, fresh key, SHA-256 self-sign.
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/decoy-key.pem" -out "$out/decoy.csr" \
+        -subj "/CN=pinned.example.com" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/decoy.csr" \
+        -signkey "$out/decoy-key.pem" -set_serial 801 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/decoy.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/decoy.csr"
     echo "generated pinned"
+}
+
+# gen_pinned_sha1 — the pinned leaf whose SELF-SIGNATURE is SHA-1 (a rejected
+# algorithm). A certificate that IS the anchor is matched by identity (subject
+# DN + SPKI bytes) and never signature-verified, so this must verify as both
+# chain and anchor; the openssl check only proves the fixture is well-formed.
+gen_pinned_sha1() {
+    local out="$DIR/pinned-sha1"
+    mkdir -p "$out"
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/cert-key.pem" -out "$out/cert.csr" \
+        -subj "/CN=pinned-sha1.example.com" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/cert.csr" \
+        -signkey "$out/cert-key.pem" -set_serial 810 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/cert.pem" -sha1 >/dev/null 2>&1
+    rm -f "$out/cert.csr"
+    "$OPENSSL" verify -CAfile "$out/cert.pem" "$out/cert.pem" >/dev/null 2>&1
+    echo "generated pinned-sha1"
+}
+
+# gen_expired_anchor — a trust anchor whose validity ended in 2021 above a
+# fully valid intermediate + leaf: the anchor-expiry exemption fixture. Path
+# checks never inspect the anchor (RFC 5280 §6.1: trusted a priori), so the
+# chain must verify. openssl verify is skipped: no single -attime is inside
+# all three validity windows, and the fixture exists to be accepted despite
+# the anchor's expiry.
+gen_expired_anchor() {
+    local out="$DIR/expired-anchor"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=expired-anchor.example" \
+        -not_before 20200101000000Z -not_after 20210101000000Z \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=expired-anchor-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 820 \
+        -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+        -out "$out/intermediate.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 821 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/intermediate.csr" "$out/leaf.csr"
+    echo "generated expired-anchor"
+}
+
+# gen_backtrack — the order-independence fixture: ONE sub-root key/subject
+# with THREE certificates, an intermediate K issued by the sub-root key, and a
+# leaf under K, anchored at `anchor`:
+#   c-self-plen.pem  self-signed variant WITH pathlen:0 — completing the path
+#                    through it violates the constraint (K sits below it)
+#   c-x-signed.pem   variant signed by unknown CA X (X's certificate is never
+#                    sent) — a genuine dead end: nothing issues X's DN
+#   c-cross.pem      variant cross-signed by `anchor`, no pathlen — the route
+#                    that yields the first FULLY VALID path
+# Path building must backtrack over candidates (anchors first, then wire
+# order) so the outcome does not depend on the order the server chose.
+gen_backtrack() {
+    local out="$DIR/backtrack"
+    mkdir -p "$out"
+    local a_sub="/CN=backtrack-anchor.example"
+    local x_sub="/CN=backtrack-x.example"
+    local c_sub="/CN=backtrack-c.example"
+    local k_sub="/CN=backtrack-k.example"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/anchor-key.pem" -out "$out/anchor.pem" \
+        -subj "$a_sub" -days "$DAYS" -set_serial 830 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    # Throwaway X used only to give c-x-signed its issuer DN.
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/.x-key.pem" -out "$out/.x-temp.pem" \
+        -subj "$x_sub" -days "$DAYS" -set_serial 831 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/c-key.pem" -out "$out/c.csr" \
+        -subj "$c_sub" >/dev/null 2>&1
+    # Variant 1: self-signed with pathlen:0 (the constraint trap).
+    "$OPENSSL" req -x509 -key "$out/c-key.pem" -out "$out/c-self-plen.pem" \
+        -subj "$c_sub" -days "$DAYS" -set_serial 832 \
+        -config "$DIR/.pathlen0-ca-ext.cnf" -extensions v3_ca_pathlen0 -sha256 >/dev/null 2>&1
+    # Variant 2: signed by unknown X (the dead end).
+    "$OPENSSL" x509 -req -in "$out/c.csr" \
+        -CA "$out/.x-temp.pem" -CAkey "$out/.x-key.pem" -set_serial 833 \
+        -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+        -out "$out/c-x-signed.pem" -sha256 >/dev/null 2>&1
+    # Variant 3: cross-signed by the anchor (the valid route).
+    "$OPENSSL" x509 -req -in "$out/c.csr" \
+        -CA "$out/anchor.pem" -CAkey "$out/anchor-key.pem" -set_serial 834 \
+        -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+        -out "$out/c-cross.pem" -sha256 >/dev/null 2>&1
+    # K issued by the sub-root key, leaf issued by K.
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/k-key.pem" -out "$out/k.csr" \
+        -subj "$k_sub" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/k.csr" \
+        -CA "$out/c-self-plen.pem" -CAkey "$out/c-key.pem" -set_serial 835 \
+        -days "$DAYS" -extfile "$DIR/.ca-ext.cnf" -extensions v3_ca \
+        -out "$out/k.pem" -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/k.pem" -CAkey "$out/k-key.pem" -set_serial 836 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/c.csr" "$out/k.csr" "$out/leaf.csr" "$out/.x-key.pem" "$out/.x-temp.pem"
+    # openssl must accept the valid route (K + cross-signed variant).
+    "$OPENSSL" verify -CAfile "$out/anchor.pem" \
+        -untrusted "$out/k.pem" -untrusted "$out/c-cross.pem" \
+        "$out/leaf.pem" >/dev/null 2>&1
+    echo "generated backtrack"
 }
 
 # gen_long_chain — root + 9 intermediates + leaf: one MORE level than the
@@ -655,6 +788,9 @@ main() {
     gen_pathlen_violated
     gen_expired_intermediate
     gen_pinned
+    gen_pinned_sha1
+    gen_expired_anchor
+    gen_backtrack
     gen_long_chain
     gen_unrelated_ca
 

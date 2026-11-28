@@ -29,7 +29,10 @@ Path-building special cases (one directory each, real keys and signatures):
 | `pathlen-violated/` | root with pathlen:0 above a real intermediate | `path-too-long` (openssl must also reject it — asserted in the generator) |
 | `expired-intermediate/` | root/leaf 100-year valid, intermediate 2020..2021 | `expired` naming the intermediate |
 | `cycle/` | two CAs that signed EACH OTHER (real mutual signatures) + leaf | path building terminates with `no-issuer`, never loops |
-| `pinned/` | self-signed server certificate with SAN `DNS:example.com` | pinning: chain == anchor succeeds; under another anchor → no-issuer |
+| `pinned/` | self-signed server certificate with SAN `DNS:example.com`, plus `decoy.pem` (same subject DN, different key) | pinning: chain == anchor succeeds; name collision → no-issuer |
+| `pinned-sha1/` | the pinned shape, self-signed WITH SHA-1 | a certificate that IS the anchor is matched by identity, never signature-verified |
+| `expired-anchor/` | root expired 2020..2021 above a valid intermediate + leaf | anchor expiry is exempt: the chain verifies |
+| `backtrack/` | anchor + ONE sub-root key with THREE certificates (self-signed pathlen:0, signed by unknown X, cross-signed by the anchor) + K + leaf | backtracking: the fully valid path is found in any variant order; dead ends and constraint failures are abandoned |
 | `long-chain/` | root + 9 intermediates + leaf | exceeds the 8-intermediate limit → `path-too-long` |
 | `unrelated-ca/` | standalone CA matching no other DN | the "wrong anchor" material for no-issuer tests |
 
