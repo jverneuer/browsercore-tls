@@ -573,9 +573,12 @@ drives the outcome end to end:
   ticket's PRF hash equal to the selected cipher's (`illegal_parameter`, 47). RFC 8446
   §4.2 lets the ServerHello carry the extension in ANY position (must-be-last
   binds the ClientHello only), so position is not checked. Every violation is
-  the typed `TlsPskSelectionError` carrying that alert; the connection's
-  abort path sends it before closing. An unsolicited `pre_shared_key` inside
-  a HelloRetryRequest aborts the same way.
+  the typed `TlsPskSelectionError` carrying that alert. These failures abort
+  before any handshake traffic key exists, so no alert record goes on the
+  wire — the alert description rides the typed error only (BoringSSL sends
+  the same verdicts as plaintext alerts; sending our alert pre-keys is
+  tracked in tls#96). An unsolicited `pre_shared_key` inside a
+  HelloRetryRequest aborts the same way.
 - No `pre_shared_key` in the ServerHello means the server declined: the full
   handshake proceeds unchanged.
 - On acceptance, the key schedule mixes the ticket PSK as the early secret's
