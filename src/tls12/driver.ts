@@ -217,12 +217,15 @@ function transcriptHash(transcript: readonly Uint8Array[], hash: HashId, provide
     return hash === "SHA-384" ? provider.sha384(blob) : provider.sha256(blob);
 }
 
+/** The two dispositions of a parsed alert fragment: close or abort-with-error. */
+type ParsedAlert = { readonly close: true } | { readonly close: false; readonly error: TlsHandshakeError };
+
 /** Parse a two-byte plaintext alert fragment into the shared close/error shape. */
-function parseAlertFragment(phase: HandshakePhase, fragment: Uint8Array): { close: boolean; error: TlsHandshakeError | undefined } {
+function parseAlertFragment(phase: HandshakePhase, fragment: Uint8Array): ParsedAlert {
     const level = fragment[0];
     const description = fragment[1];
     if (level === 1 && description === 0) {
-        return { close: true, error: undefined };
+        return { close: true };
     }
     const names: Record<number, string> = {
         0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac",
@@ -309,13 +312,13 @@ class PlaintextFlightReader {
                 continue;
             }
             if (record.type === ContentType.ALERT) {
-                const { close, error } = parseAlertFragment(this.phase, record.fragment);
-                if (close) {
+                const parsed = parseAlertFragment(this.phase, record.fragment);
+                if (parsed.close) {
                     throw new TlsHandshakeError(this.phase, {
                         cause: new Error("server sent close_notify during the TLS 1.2 handshake"),
                     });
                 }
-                throw error;
+                throw parsed.error;
             }
             throw new Tls12UnexpectedMessageError(
                 this.phase,
@@ -474,13 +477,13 @@ async function readServerFinished(
         const record = await readProtectedRecord(transport, session, buffer, onDebug);
         buffer = record.readBuffer;
         if (record.type === ContentType.ALERT) {
-            const { close, error } = parseAlertFragment("finished", record.plaintext);
-            if (close) {
+            const parsed = parseAlertFragment("finished", record.plaintext);
+            if (parsed.close) {
                 throw new TlsHandshakeError("finished", {
                     cause: new Error("server sent close_notify instead of its Finished"),
                 });
             }
-            throw error;
+            throw parsed.error;
         }
         if (record.type !== ContentType.HANDSHAKE) {
             throw new Tls12UnexpectedMessageError(
