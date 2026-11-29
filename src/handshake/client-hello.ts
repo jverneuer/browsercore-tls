@@ -28,6 +28,7 @@ import { buildPskExtensionBody } from "../session/psk-extension.js";
 import { HandshakeType } from "./handshake-types.js";
 import { CIPHER_SUITE_CODES } from "../iana/index.js";
 import { computePaddingExtensionBody } from "../record/record-padding.js";
+import { parseIpLiteral } from "../certificates/hostname.js";
 
 /** TLS 1.2 wire version used as legacy_version in TLS 1.3 records/handshakes. */
 const TLS_1_2_WIRE_VERSION = 0x0303;
@@ -411,7 +412,19 @@ function encodeExtensionBody(
 ): Uint8Array | undefined {
     switch (type) {
         case ExtensionType.SERVER_NAME:
-            return encodeServerNameList(config.serverName);
+            // RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted
+            // in 'HostName'"; Chrome sends NO server_name extension for an
+            // IP-literal host (SSLClientSocketImpl::Init,
+            // net/socket/ssl_client_socket_impl.cc:667-676 at tag
+            // 140.0.7339.207 — `HostIsIPAddressNoBrackets` gates
+            // SSL_set_tlsext_host_name off). Returning undefined omits the
+            // extension (the builder skips bodies that are undefined), for
+            // the bracketed IPv6 form too. The name still drives the
+            // certificate identity check — only the WIRE extension is
+            // suppressed.
+            return parseIpLiteral(config.serverName) === undefined
+                ? encodeServerNameList(config.serverName)
+                : undefined;
         case ExtensionType.STATUS_REQUEST:
             return encodeStatusRequest();
         case ExtensionType.SUPPORTED_GROUPS:
