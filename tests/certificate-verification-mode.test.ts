@@ -487,7 +487,11 @@ const MINIMAL_PROFILE: ClientHelloConfig = {
     cipherSuites: ["TLS_AES_128_GCM_SHA256"],
     extensionOrder: [0, 10, 13, 43, 51],
     keyShareGroups: ["x25519"],
-    signatureAlgorithms: ["ecdsa_secp256r1_sha256"],
+    // The sim's fixture leaf is Ed25519 — the offered schemes must include
+    // it or 0.4.26's CertificateVerify scheme gate (BoringSSL
+    // tls12_check_peer_sigalg via tls13_process_certificate_verify) rejects
+    // the flight before the fidelity comparison matters.
+    signatureAlgorithms: ["ecdsa_secp256r1_sha256", "ed25519"],
     supportedVersions: [TLS_1_3],
     serverName: "example.com",
     grease: false,
@@ -516,11 +520,17 @@ class SimTransport extends FakeTransport {
  * chrome/custom runs use a fixture leaf (issued directly by its root) whose
  * anchor is supplied, and every mode completes the handshake.
  */
-const RSA_CHAIN_PROFILE_OK = {
+// The Ed25519 pair: Ed25519 signatures are DETERMINISTIC (RFC 8032), so the
+// sim's CertificateVerify bytes — and therefore the whole transcript and the
+// client Finished — are reproducible run to run (RSA-PSS carries a random
+// salt; rsa_pkcs1_* is not in the TLS 1.3 CertificateVerify scheme set and
+// 0.4.26's gate rejects it). Ed25519 is in the TLS 1.3 scheme set and the
+// profile offers it.
+const ED25519_PROFILE_OK = {
     leafCertificate: {
-        der: fixtureDer("rsa-pkcs1-sha256", "leaf.pem"),
-        privateKeyPem: readFileSync(`${FIXTURES}rsa-pkcs1-sha256/leaf-key.pem`, "utf8"),
-        certificateVerifyScheme: "rsa_pkcs1_sha256" as const,
+        der: fixtureDer("ed25519", "leaf.pem"),
+        privateKeyPem: readFileSync(`${FIXTURES}ed25519/leaf-key.pem`, "utf8"),
+        certificateVerifyScheme: "ed25519" as const,
     },
 };
 
@@ -556,17 +566,17 @@ describe("byte fidelity — no flag changes a client-sent byte", () => {
         const variants: Partial<TlsOptions>[] = [
             {}, // absent mode, no anchors
             { certificateVerification: "none" as const },
-            { certificateVerification: "chrome" as const, trustAnchors: [fixtureDer("rsa-pkcs1-sha256", "ca.pem")] },
-            { certificateVerification: "custom" as const, trustAnchors: [fixtureDer("rsa-pkcs1-sha256", "ca.pem")] },
+            { certificateVerification: "chrome" as const, trustAnchors: [fixtureDer("ed25519", "ca.pem")] },
+            { certificateVerification: "custom" as const, trustAnchors: [fixtureDer("ed25519", "ca.pem")] },
             {
                 certificateVerification: "custom" as const,
-                trustAnchors: [fixtureDer("rsa-pkcs1-sha256", "ca.pem")],
+                trustAnchors: [fixtureDer("ed25519", "ca.pem")],
                 certificatePolicy: { minimumRsaKeyBits: 2048, validityToleranceSeconds: 60, maxIntermediates: 4 },
             },
         ];
         const streams: Uint8Array[][] = [];
         for (const tlsOptions of variants) {
-            const sim = new TlsServerSim(RSA_CHAIN_PROFILE_OK);
+            const sim = new TlsServerSim(ED25519_PROFILE_OK);
             (sim as unknown as { serverKeys: { publicKey: Uint8Array; secretKey: Uint8Array } }).serverKeys =
                 makeDeterministicServerKeys();
             const transport = new SimTransport(sim);
@@ -616,7 +626,7 @@ describe("byte fidelity — no flag changes a client-sent byte", () => {
         });
         expect(conn.state.state).toBe("open");
         const hostileStream = transport.written.map((w) => new Uint8Array(w));
-        const benignSim = new TlsServerSim(RSA_CHAIN_PROFILE_OK);
+        const benignSim = new TlsServerSim(ED25519_PROFILE_OK);
         (benignSim as unknown as { serverKeys: { publicKey: Uint8Array; secretKey: Uint8Array } }).serverKeys =
             makeDeterministicServerKeys();
         const benignTransport = new SimTransport(benignSim);
@@ -626,7 +636,7 @@ describe("byte fidelity — no flag changes a client-sent byte", () => {
             serverName: "example.com",
             profile: MINIMAL_PROFILE,
             certificateVerification: "chrome",
-            trustAnchors: [fixtureDer("rsa-pkcs1-sha256", "ca.pem")],
+            trustAnchors: [fixtureDer("ed25519", "ca.pem")],
             events: createMockEventProvider(),
         });
         expect(benign.state.state).toBe("open");

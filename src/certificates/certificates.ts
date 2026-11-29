@@ -447,6 +447,7 @@ export function verifyChain(
     now: number,
     provider: CryptoProvider,
     policy?: ResolvedCertificatePolicy,
+    handshakeVersion: "tls12" | "tls13" = "tls13",
 ): Promise<void> {
     // Not async: crypto.verifySignature returns a synchronous boolean (awaiting it
     // would be an error). Synchronous throws are caught and returned as a rejected
@@ -517,12 +518,17 @@ export function verifyChain(
         }
 
         if (isMode) {
-            // 3b. Leaf keyUsage digitalSignature (BoringSSL ssl/tls13_both.cc
-            //     :206-213 at the pin: "TLS 1.3 always uses certificate keys
-            //     for signing thus the correct keyUsage is enforced"). A
-            //     MISSING keyUsage extension is unrestricted (RFC 5280) and
-            //     accepted — only present-without-the-bit rejects.
-            if (chain.leaf.keyUsagePresent && !chain.leaf.keyUsageDigitalSignature) {
+            // 3b. Leaf keyUsage digitalSignature — TLS 1.3 ONLY (BoringSSL
+            //     enforces it in the TLS 1.3 certificate handler,
+            //     ssl/tls13_both.cc:206-213 at the pin: "TLS 1.3 always uses
+            //     certificate keys for signing thus the correct keyUsage is
+            //     enforced"; the TLS 1.2 certificate path has no such check,
+            //     and Chromium's verifier is version-agnostic for everything
+            //     else). A MISSING keyUsage extension is unrestricted
+            //     (RFC 5280) and accepted — only present-without-the-bit
+            //     rejects.
+            const leafKeyUsageEnforced = handshakeVersion !== "tls12";
+            if (leafKeyUsageEnforced && chain.leaf.keyUsagePresent && !chain.leaf.keyUsageDigitalSignature) {
                 // Typed alert: BoringSSL sends fatal illegal_parameter (47) for
                 // this fault (ssl/tls13_both.cc:206-213 at the pin), not the
                 // default bad_certificate for certificate-phase failures.
