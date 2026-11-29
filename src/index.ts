@@ -20,12 +20,14 @@ export type { Clock, CryptoProvider } from "@browsercore/contracts";
 export {
     TlsError,
     TlsHandshakeError,
+    TlsHandshakeFramingError,
     TlsCertificateError,
     TlsMalformedExtensionError,
     TlsPskError,
     TlsDecryptError,
     TlsAlertError,
     ensureTlsError,
+    AlertDescription,
 } from "./errors.js";
 export type { HandshakePhase, AlertLevel, CertificateFailureReason } from "./errors.js";
 

@@ -12,13 +12,13 @@
 import type { CryptoProvider, HashId } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
 import type { TrafficSecrets } from "../types.js";
-import { TlsHandshakeError } from "../errors.js";
+import { AlertDescription, TlsHandshakeError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
-import { ContentType, decryptRecord, type encryptRecord, readContentType } from "../record/record.js";
+import { ContentType, decryptRecord, type encryptRecord } from "../record/record.js";
 import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
 import { transcriptHash } from "./key-exchange.js";
-import { readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, xorNonce } from "./record-layer.js";
+import { concat, readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, stripInnerContentType, xorNonce } from "./record-layer.js";
 
 /** Extract the negotiated certificate-compression algorithm (RFC 8879) from EncryptedExtensions, if any. */
 export function parseCertCompressionFromEncryptedExtensions(body: Uint8Array): number | undefined {
@@ -686,6 +686,149 @@ export function buildClientFinishedMessage(
 }
 
 /**
+ * Maximum handshake message length the reassembly buffer accepts, in bytes.
+ *
+ * Mirrors BoringSSL's effective cap for a TLS 1.3 client:
+ * `ssl_max_handshake_message_len` returns max(kMaxMessageLen = 16384,
+ * ssl->max_cert_list = SSL_MAX_CERT_LIST_DEFAULT = 102400) both during the
+ * handshake (a client must accept Certificate chains) and post-handshake (a
+ * client must accept NewSessionTicket) — ssl/handshake.cc:134-167 with
+ * include/openssl/ssl.h:4863. The same limit gates buffering in
+ * `tls_can_accept_handshake_data` (ssl/s3_both.cc:418-436), which rejects with
+ * an illegal_parameter alert beyond `4 + max`.
+ */
+export const MAX_HANDSHAKE_MESSAGE_LEN = 102_400 as const;
+
+/**
+ * Consecutive empty handshake records tolerated while reassembling.
+ *
+ * RFC 8446 §5.1 forbids SENDING zero-length handshake fragments, but BoringSSL
+ * tolerates receiving them: the record layer counts empty records, resets the
+ * count on any non-empty record, and rejects with unexpected_message beyond
+ * kMaxEmptyRecords = 32 (ssl/tls_record.cc:34, enforced at :229-239).
+ */
+export const MAX_EMPTY_HANDSHAKE_RECORDS = 32 as const;
+
+/**
+ * Record-to-message reassembly buffer (RFC 8446 §5.1).
+ *
+ * A handshake message MAY span several TLS records: each decrypted record's
+ * content is appended here, complete messages are split off the front, and a
+ * trailing incomplete message stays buffered until the next record completes
+ * it. BoringSSL runs the same design — every handshake record body is appended
+ * to one hs_buf (ssl/s3_both.cc:451-458, :519-523) and the message parser
+ * reads from the buffer, never from record boundaries (parse_message,
+ * ssl/s3_both.cc:376-402, waits for `4 + len` bytes). The buffer is bounded:
+ * a message whose declared length exceeds {@link MAX_HANDSHAKE_MESSAGE_LEN}
+ * is rejected before its bytes are buffered, so at most 4 + 102400 bytes of
+ * handshake data can ever accumulate (a declared 24-bit length cannot exceed
+ * 2^24 − 1, and everything above the cap is rejected up front).
+ */
+export class HandshakeMessageReassembler {
+    /** Trailing bytes of the message currently spanning a record boundary. */
+    private buffered: Uint8Array = new Uint8Array(0);
+    /**
+     * No-progress records seen since the last non-empty one — BoringSSL's
+     * shared `empty_record_count` (skipped CCS records and zero-length
+     * handshake records both increment it; see {@link noteEmptyRecord}).
+     */
+    private emptyRecordCount = 0;
+
+    /** Bytes of the incomplete trailing message waiting for the next record. */
+    public get bufferedLength(): number {
+        return this.buffered.length;
+    }
+
+    /**
+     * Count one no-progress record against the shared empty-record budget.
+     *
+     * BoringSSL shares ONE `empty_record_count` between change_cipher_spec
+     * records and zero-length records: every skipped CCS increments it
+     * (ssl/tls_record.cc:151-164), every zero-length decrypted record
+     * increments it (ssl/tls_record.cc:229-239), ONLY a decrypted record with
+     * non-empty content resets it (ssl/tls_record.cc:241-243 — the CCS branch
+     * returns before that point, so a CCS never resets the streak), and the
+     * 33rd is rejected with unexpected_message (kMaxEmptyRecords = 32,
+     * ssl/tls_record.cc:34). This bounds a peer that streams no-progress
+     * records forever.
+     *
+     * @param phase  Handshake phase for error attribution.
+     * @throws TlsHandshakeFramingError beyond {@link MAX_EMPTY_HANDSHAKE_RECORDS}
+     *         (unexpected_message, BoringSSL ssl/tls_record.cc:158-162,
+     *         :234-238).
+     */
+    public noteEmptyRecord(phase: HandshakePhase): void {
+        this.emptyRecordCount++;
+        if (this.emptyRecordCount > MAX_EMPTY_HANDSHAKE_RECORDS) {
+            throw new TlsHandshakeFramingError(
+                phase,
+                AlertDescription.UNEXPECTED_MESSAGE,
+                `too many consecutive empty handshake records (limit ${MAX_EMPTY_HANDSHAKE_RECORDS})`,
+            );
+        }
+    }
+
+    /**
+     * Append one decrypted handshake record's content and return every message
+     * that became complete with it. A trailing partial message (header or
+     * body spanning the record boundary) is retained for the next feed call,
+     * so the returned messages always carry exact 4-byte-framed boundaries.
+     *
+     * @param content  The record content after the inner content type byte and
+     *                 zero padding are stripped; empty for a zero-length
+     *                 handshake record.
+     * @param phase    Handshake phase for error attribution.
+     * @throws TlsHandshakeFramingError when a declared length exceeds
+     *         {@link MAX_HANDSHAKE_MESSAGE_LEN} (illegal_parameter, matching
+     *         BoringSSL tls_can_accept_handshake_data, ssl/s3_both.cc:429-433)
+     *         or when more than {@link MAX_EMPTY_HANDSHAKE_RECORDS} consecutive
+     *         no-progress records arrive (unexpected_message, BoringSSL
+     *         ssl/tls_record.cc:229-239).
+     */
+    public feed(content: Uint8Array, phase: HandshakePhase): Uint8Array[] {
+        if (content.length === 0) {
+            this.noteEmptyRecord(phase);
+            return [];
+        }
+        this.emptyRecordCount = 0;
+        const joined = concat(this.buffered, content);
+        const messages: Uint8Array[] = [];
+        let offset = 0;
+        while (offset + 4 <= joined.length) {
+            // 24-bit body length in bytes 1..3 (byte 0 is the handshake type).
+            const b1 = joined[offset + 1];
+            const b2 = joined[offset + 2];
+            const b3 = joined[offset + 3];
+            /* v8 ignore next 5 -- the loop condition guarantees all three bytes exist */
+            if (b1 === undefined || b2 === undefined || b3 === undefined) {
+                throw new TlsHandshakeError("encrypted_extensions", {
+                    cause: new Error("handshake message header bytes missing"),
+                });
+            }
+            const bodyLen = (b1 << 16) | (b2 << 8) | b3;
+            if (bodyLen > MAX_HANDSHAKE_MESSAGE_LEN) {
+                throw new TlsHandshakeFramingError(
+                    phase,
+                    AlertDescription.ILLEGAL_PARAMETER,
+                    `handshake message declares ${bodyLen} body bytes, above the ` +
+                        `${MAX_HANDSHAKE_MESSAGE_LEN}-byte reassembly cap (illegal_parameter)`,
+                );
+            }
+            const totalLen = 4 + bodyLen;
+            if (offset + totalLen > joined.length) {
+                // The message spans a record boundary — keep its bytes buffered
+                // until the next record completes it (RFC 8446 §5.1).
+                break;
+            }
+            messages.push(joined.subarray(offset, offset + totalLen));
+            offset += totalLen;
+        }
+        this.buffered = joined.subarray(offset);
+        return messages;
+    }
+}
+
+/**
  * Split a decrypted record's content into individual handshake messages.
  *
  * RFC 8446 §5.1 permits a server to coalesce multiple handshake messages into a
@@ -696,48 +839,57 @@ export function buildClientFinishedMessage(
  * When the content holds exactly one message (the non-coalesced case), this
  * returns a single-element array containing the original content unchanged.
  *
+ * The content must be COMPLETE — a message that spans a record boundary is
+ * reassembled by {@link HandshakeMessageReassembler} before splitting.
+ *
  * @param content  The full decrypted record content (inner content type byte
  *                 and trailing zero-padding already stripped by the caller).
  */
 export function splitHandshakeMessages(content: Uint8Array): Uint8Array[] {
-    const messages: Uint8Array[] = [];
-    let offset = 0;
-    while (offset < content.length) {
-        if (offset + 4 > content.length) {
-            throw new TlsHandshakeError("encrypted_extensions", {
-                cause: new Error("truncated handshake message header in coalesced record"),
-            });
-        }
-        // 24-bit body length in bytes 1..3 (byte 0 is the handshake type).
-        const b1 = content[offset + 1];
-        const b2 = content[offset + 2];
-        const b3 = content[offset + 3];
-        if (b1 === undefined || b2 === undefined || b3 === undefined) {
-            throw new TlsHandshakeError("encrypted_extensions", {
-                cause: new Error("truncated handshake message header in coalesced record"),
-            });
-        }
-        const bodyLen = (b1 << 16) | (b2 << 8) | b3;
-        const totalLen = 4 + bodyLen;
-        if (offset + totalLen > content.length) {
-            throw new TlsHandshakeError("encrypted_extensions", {
-                cause: new Error("handshake message body exceeds record content boundary"),
-            });
-        }
-        messages.push(content.subarray(offset, offset + totalLen));
-        offset += totalLen;
+    const reassembly = new HandshakeMessageReassembler();
+    const messages = reassembly.feed(content, "encrypted_extensions");
+    if (reassembly.bufferedLength > 0) {
+        throw new TlsHandshakeError("encrypted_extensions", {
+            cause: new Error("handshake message body exceeds record content boundary"),
+        });
     }
     return messages;
 }
 
+/** Result of {@link readEncryptedHandshakeMessage}: one message plus reader state. */
+export interface EncryptedHandshakeMessage {
+    /** The first complete handshake message (4-byte header + body). */
+    whole: Uint8Array;
+    /** The body of {@link whole} (after the 4-byte header). */
+    body: Uint8Array;
+    /** Further complete messages from the same batch of records, in order. */
+    queued: Uint8Array[];
+    /** Transport buffer left after the consumed records. */
+    readBuffer: Uint8Array;
+    /** AEAD sequence number the caller must use for the NEXT record. */
+    nextSeq: number;
+}
+
 /**
- * Read one encrypted handshake message, decrypting and stripping the inner type.
- * Returns the whole handshake message (header + body), the body alone, and the
- * buffer left after consuming the record.
+ * Read one complete encrypted handshake message, reassembling across records.
  *
- * When the record contains multiple coalesced handshake messages (RFC 8446
- * §5.1), `whole` holds the concatenation of all messages and the caller must
- * use {@link splitHandshakeMessages} to separate them.
+ * RFC 8446 §5.1: handshake messages MAY be coalesced into a single record or
+ * fragmented across several records. This reader therefore loops over records
+ * — decrypting each with its own AEAD sequence number, stripping the inner
+ * content type, and feeding the content to {@link reassembly} — until at least
+ * one complete message emerges; the trailing partial message (if any) stays in
+ * the reassembly buffer for the next call. CCS records (middlebox
+ * compatibility) are skipped at any point in the loop without advancing the
+ * sequence number.
+ *
+ * @param readBuffer  Transport bytes not yet consumed by the record framer.
+ * @param seq         AEAD sequence number of the NEXT encrypted record.
+ * @param reassembly  The caller's reassembly buffer (per handshake direction);
+ *                    carries trailing partial messages between calls.
+ * @param phase       Handshake phase for error attribution.
+ * @returns The first complete message, the remaining complete messages, the
+ *          transport buffer left after the consumed records, and the sequence
+ *          number for the next record.
  */
 export async function readEncryptedHandshakeMessage(
     readBuffer: Uint8Array,
@@ -746,57 +898,80 @@ export async function readEncryptedHandshakeMessage(
     traffic: TrafficSecrets,
     seq: number,
     provider: CryptoProvider,
+    reassembly: HandshakeMessageReassembler,
+    phase: HandshakePhase,
     onDebug?: (msg: string) => void,
-): Promise<{ whole: Uint8Array; body: Uint8Array; readBuffer: Uint8Array }> {
-    // RFC 8446 §5: a TLS 1.3 server may send a single change_cipher_spec record
-    // (content type 20) between ServerHello and the encrypted flight for
-    // middlebox compatibility. Clients MUST silently ignore it. CCS records are
-    // unencrypted and pre-handshake, so they do NOT advance the AEAD sequence
-    // number — only the real encrypted record that follows consumes `seq`.
-    let header = await readHeaderBytesFromRecord(readBuffer, transport, onDebug);
-    let record = await readRawRecordFromRecord(header.readBuffer, transport, header, onDebug);
-    while (record.type === ContentType.CHANGE_CIPHER_SPEC) {
-        onDebug?.(`CCS record detected (middlebox compatibility) — skipping, seq not advanced`);
-        // Sequential by necessity: each read consumes a prefix of readBuffer and
-        // returns the remainder, so the next read must wait for it. The loop
-        // continuation (record.type) is also re-evaluated after every read.
+): Promise<EncryptedHandshakeMessage> {
+    let buffer = readBuffer;
+    let nextSeq = seq;
+    // Sequential by necessity: each record consumes a prefix of the buffer and
+    // one AEAD sequence number, and the loop continues only while a fragmented
+    // handshake message is still incomplete (RFC 8446 §5.1).
+    for (;;) {
+        // RFC 8446 §5: a TLS 1.3 server may send change_cipher_spec records
+        // (content type 20) anywhere in the handshake for middlebox
+        // compatibility. Clients MUST silently ignore them. CCS records are
+        // unencrypted, so they do NOT advance the AEAD sequence number — only
+        // the real encrypted record that follows consumes `nextSeq`.
+        // Sequential reads: each consumes a prefix of the buffer and returns
+        // the remainder, so the next read must wait for it.
         // eslint-disable-next-line no-await-in-loop
-        header = await readHeaderBytesFromRecord(record.readBuffer, transport, onDebug);
+        let header = await readHeaderBytesFromRecord(buffer, transport, onDebug, phase);
         // eslint-disable-next-line no-await-in-loop
-        record = await readRawRecordFromRecord(header.readBuffer, transport, header, onDebug);
+        let record = await readRawRecordFromRecord(header.readBuffer, transport, header, onDebug);
+        while (record.type === ContentType.CHANGE_CIPHER_SPEC) {
+            onDebug?.(`CCS record detected (middlebox compatibility) — skipping, seq not advanced`);
+            // Every skipped CCS counts against the same budget as zero-length
+            // handshake records (BoringSSL's shared empty_record_count,
+            // ssl/tls_record.cc:151-164) — without this bound each CCS record
+            // would trigger another transport read with zero progress, forever.
+            reassembly.noteEmptyRecord(phase);
+            // eslint-disable-next-line no-await-in-loop
+            header = await readHeaderBytesFromRecord(record.readBuffer, transport, onDebug, phase);
+            // eslint-disable-next-line no-await-in-loop
+            record = await readRawRecordFromRecord(header.readBuffer, transport, header, onDebug);
+        }
+        if (record.type !== ContentType.APPLICATION_DATA) {
+            // A protected TLS 1.3 record must carry the outer type
+            // application_data; BoringSSL rejects any other outer type with
+            // decode_error (ssl/tls_record.cc:212-218).
+            throw new TlsHandshakeFramingError(
+                phase,
+                AlertDescription.DECODE_ERROR,
+                `expected encrypted APPLICATION_DATA record, got ${record.type}`,
+            );
+        }
+        const nonce = xorNonce(traffic.iv, nextSeq);
+        onDebug?.(`AEAD decrypt: algorithm=${aead}, seq=${nextSeq}, ciphertext_len=${record.fragment.length}`);
+        const plaintext = decryptRecord(record.fragment, traffic.key, nonce, header.raw, aead, provider);
+        const { innerType, content } = stripInnerContentType(plaintext, phase);
+        onDebug?.(`AEAD decrypt: success, plaintext_len=${plaintext.length}, inner_type=${innerType}`);
+        nextSeq++;
+        if (innerType !== ContentType.HANDSHAKE) {
+            // BoringSSL hands the stripped inner type to tls_open_handshake,
+            // which rejects any non-handshake type with unexpected_message
+            // (ssl/s3_both.cc:509-514).
+            throw new TlsHandshakeFramingError(
+                phase,
+                AlertDescription.UNEXPECTED_MESSAGE,
+                `expected inner handshake type, got ${innerType}`,
+            );
+        }
+        const messages = reassembly.feed(content, phase);
+        if (messages.length === 0) {
+            // The message is still incomplete (or the record was empty) — the
+            // next record completes it (RFC 8446 §5.1).
+            buffer = record.readBuffer;
+            continue;
+        }
+        const first = messages.shift();
+        if (first === undefined) {
+            // messages.length was just checked; unreachable but satisfies
+            // noUncheckedIndexedAccess without a non-null assertion.
+            throw new TlsHandshakeError(phase, {
+                cause: new Error("reassembler returned an empty message list"),
+            });
+        }
+        return { whole: first, body: first.subarray(4), queued: messages, readBuffer: record.readBuffer, nextSeq };
     }
-    if (record.type !== ContentType.APPLICATION_DATA) {
-        throw new TlsHandshakeError("encrypted_extensions", {
-            cause: new Error(`expected encrypted APPLICATION_DATA record, got ${record.type}`),
-        });
-    }
-    const nonce = xorNonce(traffic.iv, seq);
-    onDebug?.(`AEAD decrypt: algorithm=${aead}, seq=${seq}, ciphertext_len=${record.fragment.length}`);
-    const plaintext = decryptRecord(record.fragment, traffic.key, nonce, header.raw, aead, provider);
-    onDebug?.(`AEAD decrypt: success, plaintext_len=${plaintext.length}`);
-    // plaintext = content || innerType || optional zero padding. Find the type.
-    let end = plaintext.length;
-    while (end > 0 && plaintext[end - 1] === 0) {
-        end--;
-    }
-    if (end === 0) {
-        throw new TlsHandshakeError("encrypted_extensions", {
-            cause: new Error("encrypted record plaintext is all zero padding"),
-        });
-    }
-    const innerTypeByte = plaintext[end - 1];
-    if (innerTypeByte === undefined) {
-        throw new TlsHandshakeError("encrypted_extensions", {
-            cause: new Error("encrypted handshake plaintext ended before the inner content type byte"),
-        });
-    }
-    const innerType = readContentType(innerTypeByte);
-    const content = plaintext.subarray(0, end - 1);
-    if (innerType !== ContentType.HANDSHAKE) {
-        throw new TlsHandshakeError("encrypted_extensions", {
-            cause: new Error(`expected inner handshake type, got ${innerType}`),
-        });
-    }
-    // `content` is the full handshake message (4-byte header + body).
-    return { whole: content, body: content.subarray(4), readBuffer: record.readBuffer };
 }
