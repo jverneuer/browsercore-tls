@@ -16,6 +16,7 @@ import { AlertDescription } from "../src/errors.js";
 /** The exact key set of AlertDescription — new entries must be pinned here. */
 const EXPECTED_KEYS = [
     "CLOSE_NOTIFY",
+    "BAD_RECORD_MAC",
     "UNEXPECTED_MESSAGE",
     "HANDSHAKE_FAILURE",
     "BAD_CERTIFICATE",
@@ -23,6 +24,8 @@ const EXPECTED_KEYS = [
     "DECODE_ERROR",
     "DECRYPT_ERROR",
     "RECORD_OVERFLOW",
+    "PROTOCOL_VERSION",
+    "NO_RENEGOTIATION",
     "INTERNAL_ERROR",
     "MISSING_EXTENSION",
     "UNKNOWN_PSK_IDENTITY",
@@ -41,6 +44,11 @@ describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin
 
     it("UNEXPECTED_MESSAGE is 10", () => {
         // SSL3_AD_UNEXPECTED_MESSAGE 10 (include/openssl/ssl3.h:179); RFC 8446 §6.2 unexpected_message(10).
+        // TLS 1.2 branch entries: a flight message out of sequence
+        // (ssl/handshake_client.cc do_read_server_key_exchange:1073-1081),
+        // empty-record/warning-alert budget exhaustion (ssl/tls_record.cc:30-46)
+        // and a duplicate ChangeCipherSpec at the Finished position
+        // (SSL_R_UNEXPECTED_RECORD, ssl/s3_both.cc:490-495).
         expect(AlertDescription.UNEXPECTED_MESSAGE).toBe(10);
     });
 
@@ -56,11 +64,16 @@ describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin
 
     it("ILLEGAL_PARAMETER is 47", () => {
         // SSL3_AD_ILLEGAL_PARAMETER 47 (include/openssl/ssl3.h:189); RFC 8446 §6.2 illegal_parameter(47).
+        // TLS 1.2 branch entry: a handshake message above the 102 400-byte
+        // reassembly budget, rejected before buffering
+        // (tls_can_accept_handshake_data, ssl/s3_both.cc:418-436).
         expect(AlertDescription.ILLEGAL_PARAMETER).toBe(47);
     });
 
     it("DECODE_ERROR is 50", () => {
         // TLS1_AD_DECODE_ERROR 50 (include/openssl/tls1.h:32); RFC 8446 §6.2 decode_error(50).
+        // TLS 1.2 branch entry: an alert record that is not exactly 2 bytes
+        // (SSL_R_BAD_ALERT, ssl_process_alert, ssl/tls_record.cc:446-450).
         expect(AlertDescription.DECODE_ERROR).toBe(50);
     });
 
@@ -72,6 +85,25 @@ describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin
     it("RECORD_OVERFLOW is 22", () => {
         // TLS1_AD_RECORD_OVERFLOW 22 (include/openssl/tls1.h:29); RFC 8446 §6.2 record_overflow(22).
         expect(AlertDescription.RECORD_OVERFLOW).toBe(22);
+    });
+
+    it("BAD_RECORD_MAC is 20", () => {
+        // SSL3_AD_BAD_RECORD_MAC 20 (include/openssl/ssl3.h:180); RFC 8446 §6.2 bad_record_mac(20).
+        // TLS 1.2 branch entry: AEAD Open failures answer bad_record_mac
+        // (ssl/tls_record.cc:188-192).
+        expect(AlertDescription.BAD_RECORD_MAC).toBe(20);
+    });
+
+    it("PROTOCOL_VERSION is 70", () => {
+        // TLS1_AD_PROTOCOL_VERSION 70 (include/openssl/tls1.h:35); RFC 8446 §6.2 protocol_version(70).
+        // TLS 1.2 branch entry: ssl_supports_version failure (ssl/handshake_client.cc:596-600).
+        expect(AlertDescription.PROTOCOL_VERSION).toBe(70);
+    });
+
+    it("NO_RENEGOTIATION is 100", () => {
+        // TLS1_AD_NO_RENEGOTIATION 100 (include/openssl/tls1.h:39); RFC 5746 §4.1 no_renegotiation(100).
+        // TLS 1.2 branch entry: a post-handshake HelloRequest (ssl_lib.cc:773-797).
+        expect(AlertDescription.NO_RENEGOTIATION).toBe(100);
     });
 
     it("UNSUPPORTED_EXTENSION is 110", () => {

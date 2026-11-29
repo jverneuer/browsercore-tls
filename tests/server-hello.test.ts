@@ -11,7 +11,7 @@
 
 import { describe, it, expect } from "vitest";
 import { parseServerHello, type ServerHelloValidation } from "../src/handshake/server-hello.js";
-import { TlsHandshakeError } from "../src/errors.js";
+import { Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError } from "../src/errors.js";
 import { ExtensionType } from "../src/extensions/extensions.js";
 import { TLS_1_3 } from "../src/types.js";
 
@@ -38,12 +38,15 @@ function buildServerHelloBody(opts: {
     versionWire?: number;
     /** Override the 32-byte random field (default: 32 bytes of 0x5a). */
     random?: Uint8Array;
+    /** Override the legacy_version field (default 0x0303, the only value RFC 8446 §4.1.3 allows). */
+    legacyVersion?: number;
 } = {}): Uint8Array {
     const random = opts.random ?? new Uint8Array(32).fill(0x5a);
     const sessionId = opts.sessionId ?? new Uint8Array(0);
     const cipherSuite = opts.cipherSuite ?? 0x1301;
     const compression = opts.compression ?? 0x00;
     const versionWire = opts.versionWire ?? TLS_1_3.wire;
+    const legacyVersion = opts.legacyVersion ?? 0x0303;
 
     // supported_versions extension body: a single uint16 — the selected version.
     const svData = new Uint8Array([(versionWire >> 8) & 0xff, versionWire & 0xff]);
@@ -56,8 +59,8 @@ function buildServerHelloBody(opts: {
 
     const body = new Uint8Array(2 + 32 + 1 + sessionId.length + 2 + 1 + 2 + svExt.length);
     let o = 0;
-    body[o++] = 0x03; // legacy_version = TLS 1.2
-    body[o++] = 0x03;
+    body[o++] = (legacyVersion >> 8) & 0xff;
+    body[o++] = legacyVersion & 0xff;
     body.set(random, o);
     o += 32;
     body[o++] = sessionId.length;
@@ -102,15 +105,18 @@ describe("parseServerHello happy path", () => {
 });
 
 describe("parseServerHello truncation guard (expect)", () => {
-    it("throws TlsHandshakeError when the body is truncated before the fixed prefix", () => {
+    it("throws the grammar decode class when the body is truncated before the fixed prefix", () => {
         // The very first expect() guards 2 (version) + 32 (random) + 1 (sid len).
+        // BoringSSL's ServerHello grammar reader answers every truncated CBS
+        // read with SSL_R_DECODE_ERROR + SSL_AD_DECODE_ERROR — decode_error
+        // (50), not the handshake_failure a bare phase error would route to.
         const body = new Uint8Array(2 + 32); // missing the session-id length byte
         try {
             parseServerHello(body, OFFERED);
             expect.unreachable("expected a throw");
         } catch (e) {
-            const err = e as TlsHandshakeError;
-            expect(err).toBeInstanceOf(TlsHandshakeError);
+            const err = e as Tls13ServerHelloDecodeError;
+            expect(err).toBeInstanceOf(Tls13ServerHelloDecodeError);
             expect(err.phase).toBe("server_hello");
             expect(err.cause?.message).toMatch(/truncated/);
         }
@@ -118,7 +124,12 @@ describe("parseServerHello truncation guard (expect)", () => {
 
     it("throws when the session-id length byte claims more bytes than are present", () => {
         // version(2) + random(32) + sid_len=5, but no session-id bytes follow.
+        // legacy_version carries the RFC 8446 §4.1.3 value 0x0303 so the
+        // fixed-prefix grammar guard — not the legacy_version rule — is what
+        // fires.
         const body = new Uint8Array(2 + 32 + 1);
+        body[0] = 0x03;
+        body[1] = 0x03;
         body[2 + 32] = 5;
         try {
             parseServerHello(body, OFFERED);
@@ -127,6 +138,37 @@ describe("parseServerHello truncation guard (expect)", () => {
             const err = e as TlsHandshakeError;
             expect(err.cause?.message).toMatch(/truncated/);
         }
+    });
+});
+
+describe("parseServerHello legacy_version (RFC 8446 §4.1.3, parse_server_hello_tls13:121-131)", () => {
+    it("rejects legacy_version 0x0304 even when supported_versions selects 0x0304 (the shape the tls13-candidate seam hands over)", () => {
+        // BoringSSL's TLS 1.3 re-parse checks the fixed legacy values BEFORE any
+        // extension processing and answers a violation with SSL_R_DECODE_ERROR +
+        // SSL_AD_DECODE_ERROR — a ServerHello that is "0x0304 everywhere" is
+        // malformed, not a TLS 1.3 negotiation.
+        const body = buildServerHelloBody({ legacyVersion: 0x0304, versionWire: TLS_1_3.wire });
+        try {
+            parseServerHello(body, OFFERED);
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(Tls13ServerHelloLegacyVersionError);
+            const err = e as Tls13ServerHelloLegacyVersionError;
+            expect(err.legacyVersionWire).toBe(0x0304);
+            expect(err.phase).toBe("server_hello");
+            expect(err.cause?.message).toMatch(/legacy_version/);
+        }
+    });
+
+    it("rejects any other non-0x0303 legacy_version (0x0302) with the same decode_error class", () => {
+        const body = buildServerHelloBody({ legacyVersion: 0x0302 });
+        expect(() => parseServerHello(body, OFFERED)).toThrow(Tls13ServerHelloLegacyVersionError);
+    });
+
+    it("accepts legacy_version 0x0303 (the RFC 8446 §4.1.3 value every real TLS 1.3 ServerHello carries)", () => {
+        const body = buildServerHelloBody();
+        const parsed = parseServerHello(body, OFFERED);
+        expect(parsed.protocolVersion).toBe(0x0303);
     });
 });
 

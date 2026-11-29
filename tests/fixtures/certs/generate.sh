@@ -1506,6 +1506,10 @@ main() {
     fix_pss "$DIR/rsa-pss-sha384/ca.pem" "$DIR/rsa-pss-sha384/ca-key.pem" sha384 48
     fix_pss "$DIR/rsa-pss-sha384/leaf.pem" "$DIR/rsa-pss-sha384/ca-key.pem" sha384 48
     gen_pair rsa-pss-sha512 "rsa:2048" "-sha512" "rsa:2048" "-sha512"
+    # rsa-1024 — sha256WithRSAEncryption on a 1024-bit RSA key: the real-key
+    # fixture for the PSS minimum-key-size rule (128 < 130 bytes →
+    # rsa_pss_rsae_sha512 rejected). OUR-side recipe restored at the merge.
+    gen_pair rsa-1024 "rsa:1024" "-sha256" "rsa:1024" "-sha256"
     fix_pss "$DIR/rsa-pss-sha512/ca.pem" "$DIR/rsa-pss-sha512/ca-key.pem" sha512 64
     fix_pss "$DIR/rsa-pss-sha512/leaf.pem" "$DIR/rsa-pss-sha512/ca-key.pem" sha512 64
 

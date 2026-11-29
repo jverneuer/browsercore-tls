@@ -9,13 +9,14 @@
  * them together.
  */
 
-import type { CryptoProvider, HashId } from "@browsercore/contracts";
+import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
 import { MLKEM768_CIPHERTEXT_LENGTH, MLKEM768_SECRET_KEY_LENGTH } from "@browsercore/crypto";
 import type { KeyPair } from "../types.js";
 import type { ServerHello } from "../handshake/handshake.js";
 import { TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions, wireToNamedGroup } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
+import { parseSubjectPublicKeyInfo, peerHandshakeSignatureSchemeAcceptable } from "../certificates/key-algorithms.js";
 import { assertNever, constantTimeEqual } from "../utils.js";
 
 /** Compute the (EC)DHE shared secret from the server's selected key share. */
@@ -124,6 +125,31 @@ export function computeSharedSecret(serverHello: ServerHello, keyPairs: readonly
             // All NamedGroup members are handled above — this is unrepresentable.
             return assertNever(exchangeGroup);
     }
+}
+
+/**
+ * The TLS 1.3 CertificateVerify scheme gate: does the leaf
+ * certificate's key support `scheme` for a handshake signature, and did this
+ * client offer it? Thin delegation to the shared rule
+ * ({@link peerHandshakeSignatureSchemeAcceptable}, context
+ * "certificate-verify") hosted here so handshake-messages.ts stays inside the
+ * import-dependency budget — the leaf SPKI is parsed into a PeerKey first
+ * ({@link parseSubjectPublicKeyInfo}). BoringSSL applies the same rule in
+ * tls13_process_certificate_verify (ssl/tls13_both.cc:353-356) via
+ * tls12_check_peer_sigalg → ssl_pkey_supports_algorithm
+ * (ssl/ssl_privkey.cc:107-166), BEFORE any signature verification runs.
+ */
+export function certificateVerifySchemeAcceptable(
+    leafSpki: Uint8Array,
+    scheme: SignatureScheme,
+    offeredSchemes: readonly SignatureScheme[],
+): boolean {
+    return peerHandshakeSignatureSchemeAcceptable({
+        peerKey: parseSubjectPublicKeyInfo(leafSpki),
+        scheme,
+        context: "certificate-verify",
+        offeredSchemes,
+    });
 }
 
 /** Hash the current handshake transcript with the negotiated cipher's hash. */

@@ -18,6 +18,19 @@ import type { CryptoProvider } from "@browsercore/contracts";
 import type { TrafficSecrets } from "../types.js";
 import { AlertDescription, TlsDecryptError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
 import { ContentType, MAX_PLAINTEXT_FRAGMENT, decryptRecord, encryptRecord, parseRecordHeader, readContentType, serializeRecordHeader } from "../record/record.js";
+// Re-exported so the version-specific drivers consume the whole record surface
+// (frame constants + content types + header serializer) from this one module.
+export {
+    CLIENT_HELLO_RECORD_VERSION,
+    cipherSuiteToAead,
+    ContentType,
+    MAX_PLAINTEXT_FRAGMENT,
+    serializeRecordHeader,
+} from "../record/record.js";
+export type { encryptRecord } from "../record/record.js";
+// Note: handshake-driver's record/record constants flow through ../tls12/driver.js
+// re-exports (isTls12AeadCipherSuite etc.) and this module's re-exports — keeping
+// handshake-driver inside the import budget.
 /** AEAD authentication tag length for every cipher we support (bytes). */
 export const AEAD_TAG_LENGTH = 16;
 
@@ -77,10 +90,19 @@ export function xorNonce(iv: Uint8Array, seq: number): Uint8Array {
     return nonce;
 }
 
+/**
+ * The transport surface the record-frame helpers use — a structural slice of
+ * the canonical contracts Transport (declared locally so callers can pass any
+ * transport-shaped object; every full Transport satisfies it).
+ */
+export interface RecordTransport {
+    read(): Promise<Uint8Array>;
+}
+
 /** Pull bytes from the transport until at least `n` are buffered. Returns the new buffer. */
 export async function ensureBytes(
     readBuffer: Uint8Array,
-    transport: Transport,
+    transport: RecordTransport,
     n: number,
     onDebug?: (msg: string) => void,
 ): Promise<Uint8Array> {
@@ -109,7 +131,7 @@ export async function ensureBytes(
  */
 export async function readHeaderBytes(
     readBuffer: Uint8Array,
-    transport: Transport,
+    transport: RecordTransport,
     onDebug?: (msg: string) => void,
     phase: HandshakePhase = "application",
 ): Promise<{ raw: Uint8Array; length: number; readBuffer: Uint8Array }> {
@@ -179,7 +201,7 @@ export function stripInnerContentType(
 /** Read a complete record given its already-consumed header. Returns the new buffer. */
 export async function readRawRecord(
     readBuffer: Uint8Array,
-    transport: Transport,
+    transport: RecordTransport,
     header: { raw: Uint8Array; length: number },
     onDebug?: (msg: string) => void,
 ): Promise<{ type: ContentType; fragment: Uint8Array; readBuffer: Uint8Array }> {
@@ -238,7 +260,7 @@ export async function readEncryptedRecord(
  * real Chrome (RFC 8446 §5.1) — see {@link CLIENT_HELLO_RECORD_VERSION}.
  */
 export async function writeRecord(
-    transport: Transport,
+    transport: RecordTransport & { write(data: Uint8Array): Promise<void> },
     type: ContentType,
     fragment: Uint8Array,
     version = 0x0303,

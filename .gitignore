@@ -6,6 +6,3 @@ coverage/
 COVERAGE.md
 package-lock.json
 
-# Codedoc documentation generator output
-.codedoc/
-index.html
