@@ -28,6 +28,9 @@ export {
     serializeRecordHeader,
 } from "../record/record.js";
 export type { encryptRecord } from "../record/record.js";
+// Note: handshake-driver's record/record constants flow through ../tls12/driver.js
+// re-exports (isTls12AeadCipherSuite etc.) and this module's re-exports — keeping
+// handshake-driver inside the import budget.
 /** AEAD authentication tag length for every cipher we support (bytes). */
 export const AEAD_TAG_LENGTH = 16;
 

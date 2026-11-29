@@ -28,7 +28,6 @@ import type {
 } from "@browsercore/contracts";
 import { TlsHandshakeError, TlsUnexpectedMessageError, type AlertLevel, type HandshakePhase as TimeoutPhase } from "../errors.js";
 import type { KeyPair, PskIdentity } from "../types.js";
-import { CLIENT_HELLO_RECORD_VERSION, ContentType, cipherSuiteToAead } from "../record/record.js";
 
 import {
     advanceHandshake,
@@ -82,6 +81,9 @@ import {
     readRawRecord,
     writeEncryptedRecord,
     writeRecord,
+    cipherSuiteToAead,
+    CLIENT_HELLO_RECORD_VERSION,
+    ContentType,
 } from "./record-layer.js";
 import { isTls12AeadCipherSuite, parseTls12ServerHello, runTls12Handshake, tls12ClientHelloSessionId, type Tls12AeadCipherSuite, type Tls12SessionState } from "../tls12/driver.js";
 
