@@ -241,7 +241,7 @@ export const AlertDescription = {
     HANDSHAKE_FAILURE: 40,
     /** Certificate chain validation or hostname check failed. */
     BAD_CERTIFICATE: 42,
-    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel). */
+    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel, ALPS ack without ALPN). */
     ILLEGAL_PARAMETER: 47,
     /** A message could not be decoded (e.g. a protected record whose outer type is not application_data). */
     DECODE_ERROR: 50,
@@ -249,6 +249,8 @@ export const AlertDescription = {
     DECRYPT_ERROR: 51,
     /** A record exceeds its length limit (RFC 8446 §5.1). */
     RECORD_OVERFLOW: 52,
+    /** A server extension the ClientHello never offered (e.g. an unsolicited ALPS ack). */
+    UNSUPPORTED_EXTENSION: 110,
     /** Unexpected exception not covered by a more specific alert. */
     INTERNAL_ERROR: 80,
 } as const;

@@ -436,7 +436,7 @@ connection.
 | `src/connection/handshake-driver.ts` | Handshake choreography (what to send, what to read, when to derive) |
 | `src/connection/record-layer.ts` | TLS 1.3 inner-content-type stripping/wrapping, nonce XOR, record framing, record size limits |
 | `src/connection/key-exchange.ts` | (EC)DHE shared secret, transcript hash, server Finished verification, CertificateVerify verification |
-| `src/connection/handshake-messages.ts` | EncryptedExtensions/Certificate/Finished parsing, handshake-message reassembly across records, client Finished builder |
+| `src/connection/handshake-messages.ts` | EncryptedExtensions/Certificate/Finished parsing, handshake-message reassembly across records, client Finished builder, client application_settings (ALPS) builder |
 | `src/handshake/hello-retry-request.ts` | HelloRetryRequest detection (RFC 8446 §4.1.3 sentinel) and cookie handling |
 | `src/connection/lifecycle.ts` | Timeouts (with phase-attributed errors), alerts, state transitions, post-handshake record dispatch |
 | `src/session/session-cache.ts` | NewSessionTicket parsing, resumption-PSK derivation, per-server ticket store |
@@ -472,6 +472,16 @@ message, `decode_error` for a protected record whose outer type is not
 application_data. These faults throw `TlsHandshakeFramingError` (a
 `TlsHandshakeError` subclass) carrying the IANA alert description the
 connection sends before teardown.
+## Handshake flow
+
+When the server acknowledges `application_settings` (ALPS) in
+EncryptedExtensions, the client sends its application_settings message — an
+EncryptedExtensions message carrying the offered codepoint with empty HTTP/2
+settings, byte-identical to Chrome — as the first message of its second flight,
+before Finished; servers that do not acknowledge it get the two-record flight
+unchanged. An ack without a ClientHello offer (or an ack in both codepoints)
+aborts with fatal `unsupported_extension`, and an ack without a matching h2
+ALPN aborts with fatal `illegal_parameter`.
 
 ## Time: the canonical Clock
 

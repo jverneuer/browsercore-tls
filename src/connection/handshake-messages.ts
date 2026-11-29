@@ -36,6 +36,232 @@ export function parseCertCompressionFromEncryptedExtensions(body: Uint8Array): n
 }
 
 /**
+ * The ALPS codepoint acknowledged or offered on the wire — application_settings
+ * (17613) on Chrome 133+ servers, application_settings_old (17513) on earlier
+ * BoringSSL servers. Empty array from the ack parser when the server did not
+ * negotiate ALPS.
+ */
+export type AlpsCodepoint =
+    | typeof ExtensionType.APPLICATION_SETTINGS
+    | typeof ExtensionType.APPLICATION_SETTINGS_OLD;
+
+/**
+ * Extract EVERY application_settings codepoint the server acked in
+ * EncryptedExtensions (the new 17613 codepoint first, then the legacy 17513
+ * one).
+ *
+ * A BoringSSL server that supports ALPS (Google Front Ends, Cloudflare) answers
+ * a ClientHello application_settings extension with the same extension in its
+ * EncryptedExtensions. Per draft-ietf-tls-alps §3 the ack then OBLIGATES the
+ * client to send its own application settings in the second flight (see
+ * {@link buildClientApplicationSettingsMessage}): a client that instead sends
+ * application data makes the server abort with a fatal
+ * `unexpected_message` (10) alert — the exact failure mode observed against
+ * google.com / youtube.com / http2.golang.org (GFE) before this client
+ * implemented the message.
+ *
+ * Returns every acked codepoint — 0, 1, or 2 entries (17613 and/or 17513) — so
+ * the caller can apply the BoringSSL serverhello checks
+ * (ssl/extensions.cc `ssl_check_serverhello_tlsext`, pin
+ * 0a0009998fa180695f3e2071805dc03c9a5f3124):
+ *
+ * - ack without a matching ClientHello offer → `unsupported_extension` (110)
+ *   (ssl/extensions.cc:4153-4158, `ssl_scan_serverhello_tlsext`: an extension
+ *   the client never sent is rejected with SSL_AD_UNSUPPORTED_EXTENSION);
+ * - a codepoint ack in BOTH codepoints → `unsupported_extension` (110):
+ *   the BoringSSL client registers both codepoints (ssl/extensions.cc:3671-3684)
+ *   but SENDS only its configured one (ssl/extensions.cc:3323-3326, "Do
+ *   nothing, we'll send the other codepoint"), so exactly one of the two never
+ *   has its `hs->extensions.sent` bit set (ssl/extensions.cc:3920-3923) and its
+ *   ack is always unsolicited; the `assert`s in
+ *   `ext_alps_parse_serverhello_impl` (ssl/extensions.cc:3375-3379) are
+ *   compiled out in release builds, so the fatal unsupported_extension from the
+ *   scan loop is the observable behavior;
+ * - ack without ALPN, or with a protocol the ClientHello did not offer inside
+ *   application_settings → `illegal_parameter` (47)
+ *   (ssl/extensions.cc:4219-4234, `ssl_check_serverhello_tlsext`:
+ *   SSL_R_NEGOTIATED_ALPS_WITHOUT_ALPN / SSL_R_INVALID_ALPN_PROTOCOL, both
+ *   SSL_AD_ILLEGAL_PARAMETER).
+ */
+export function parseApplicationSettingsAckFromEncryptedExtensions(body: Uint8Array): AlpsCodepoint[] {
+    const extensions = parseExtensions(body);
+    const acked: AlpsCodepoint[] = [];
+    const ack = findExtension(extensions, ExtensionType.APPLICATION_SETTINGS);
+    if (ack !== undefined) {
+        acked.push(ExtensionType.APPLICATION_SETTINGS);
+    }
+    const ackOld = findExtension(extensions, ExtensionType.APPLICATION_SETTINGS_OLD);
+    if (ackOld !== undefined) {
+        acked.push(ExtensionType.APPLICATION_SETTINGS_OLD);
+    }
+    return acked;
+}
+
+/**
+ * The application_settings codepoint the CLIENT HELLO offered, or undefined
+ * when the ClientHello offered ALPS to no protocol.
+ *
+ * Mirrors the ClientHello encoder exactly (client-hello.ts
+ * `encodeApplicationSettings`): the extension is emitted only when the profile
+ * extension order lists one of the two codepoints AND the effective ALPN list
+ * contains "h2" — real Chrome advertises ONLY "h2" inside application_settings
+ * (golden chrome-131 body `00 03 02 'h2'`) and omits the extension entirely
+ * when ALPN has no h2. When the profile lists both codepoints the new one
+ * (17613) is the offer, matching BoringSSL's `alps_use_new_codepoint=true`
+ * default (ssl/extensions.cc:3328-3331).
+ */
+export function offeredApplicationSettingsCodepoint(
+    extensionOrder: readonly number[],
+    alpnProtocols: readonly string[] | undefined,
+): AlpsCodepoint | undefined {
+    const effectiveAlpn = alpnProtocols !== undefined && alpnProtocols.length > 0 ? alpnProtocols : ["h2"];
+    if (!effectiveAlpn.includes("h2")) {
+        return undefined;
+    }
+    if (extensionOrder.includes(ExtensionType.APPLICATION_SETTINGS)) {
+        return ExtensionType.APPLICATION_SETTINGS;
+    }
+    if (extensionOrder.includes(ExtensionType.APPLICATION_SETTINGS_OLD)) {
+        return ExtensionType.APPLICATION_SETTINGS_OLD;
+    }
+    return undefined;
+}
+
+/**
+ * Validate a server ALPS ack against what the ClientHello offered, with the
+ * same alerts BoringSSL's client aborts with (see the oracle citations on
+ * {@link parseApplicationSettingsAckFromEncryptedExtensions}):
+ *
+ * - no ClientHello offer → fatal `unsupported_extension` (110);
+ * - ack in BOTH codepoints → fatal `unsupported_extension` (110) — exactly one
+ *   of the two was never sent by a BoringSSL client, so its ack is always
+ *   unsolicited (ssl/extensions.cc:4153-4158 + 3920-3923);
+ * - ack without ALPN, or with a protocol outside the ClientHello's
+ *   application_settings list ("h2") → fatal `illegal_parameter` (47)
+ *   (ssl/extensions.cc:4219-4234);
+ * - a single-codepoint ack is ACCEPTED in either codepoint (17613 or 17513) —
+ *   BoringSSL parses the ack generically — but the client then SENDS its own
+ *   offered codepoint, never the acked one (ssl/tls13_client.cc:873-876,
+ *   `do_send_client_encrypted_extensions` reads `alps_use_new_codepoint`).
+ *
+ * Returns the codepoint the client must SEND (the offered one). Throws a
+ * {@link TlsHandshakeError} (phase "encrypted_extensions") whose cause message
+ * names the alert, so the connection's alert mapping sends the matching fatal
+ * alert on teardown.
+ */
+export function validateApplicationSettingsAck(args: {
+    readonly ackedCodepoints: readonly AlpsCodepoint[];
+    readonly offeredCodepoint: AlpsCodepoint | undefined;
+    readonly negotiatedAlpn: string | undefined;
+}): AlpsCodepoint {
+    const { ackedCodepoints, offeredCodepoint, negotiatedAlpn } = args;
+    if (offeredCodepoint === undefined) {
+        throw new TlsHandshakeError("encrypted_extensions", {
+            cause: new Error(
+                "server sent an unsolicited application_settings (ALPS) ack but the ClientHello offered no " +
+                    "application_settings extension — aborting with fatal unsupported_extension (110) " +
+                    "(BoringSSL ssl/extensions.cc ssl_scan_serverhello_tlsext: an extension the client " +
+                    "never sent is rejected with SSL_AD_UNSUPPORTED_EXTENSION)",
+            ),
+        });
+    }
+    if (ackedCodepoints.length > 1) {
+        throw new TlsHandshakeError("encrypted_extensions", {
+            cause: new Error(
+                `server acked ALPS in BOTH application_settings codepoints (${ackedCodepoints.map((c) => `${c}`).join(", ")}) — ` +
+                    "a BoringSSL client sends only its configured codepoint, so the other ack is unsolicited and " +
+                    "the connection aborts with fatal unsupported_extension (110) " +
+                    "(ssl/extensions.cc ssl_scan_serverhello_tlsext + ext_alps_add_clienthello_impl)",
+            ),
+        });
+    }
+    // The ClientHello advertises exactly {"h2"} inside application_settings
+    // (client-hello.ts encodeApplicationSettings), so the negotiated ALPN
+    // protocol must be "h2" — BoringSSL checks the negotiated protocol against
+    // its alps_configs (ssl/extensions.cc:4228-4234) and aborts with
+    // illegal_parameter on a mismatch or a missing ALPN.
+    if (negotiatedAlpn === undefined || negotiatedAlpn !== "h2") {
+        throw new TlsHandshakeError("encrypted_extensions", {
+            cause: new Error(
+                negotiatedAlpn === undefined
+                    ? "server acked application_settings (ALPS) without negotiating ALPN — ALPS requires ALPN; " +
+                        "aborting with fatal illegal_parameter (47) (BoringSSL ssl/extensions.cc:4221-4224, " +
+                        "SSL_R_NEGOTIATED_ALPS_WITHOUT_ALPN)"
+                    : `server acked application_settings (ALPS) for protocol "${negotiatedAlpn}" but the ` +
+                        'ClientHello offered ALPS only for "h2" — aborting with fatal illegal_parameter (47) ' +
+                        "(BoringSSL ssl/extensions.cc:4228-4234, SSL_R_INVALID_ALPN_PROTOCOL)",
+            ),
+        });
+    }
+    return offeredCodepoint;
+}
+
+/**
+ * Build the client's application_settings handshake message (ALPS, draft-ietf-tls-alps).
+ *
+ * Wire shape — byte-for-byte what BoringSSL's client emits
+ * (ssl/tls13_client.cc `do_send_client_encrypted_extensions`) and what real
+ * Chrome sends for h2:
+ *
+ *     msg_type = 8 (EncryptedExtensions — the ALPS message REUSES the
+ *                 EncryptedExtensions handshake type on the wire)
+ *     uint24 body length
+ *     uint16 extensions length
+ *     uint16 application_settings codepoint (17613 new / 17513 old — MUST be
+ *            the codepoint the CLIENT OFFERED, its own configured codepoint)
+ *     uint16 extension body length
+ *     opaque application_settings bytes (the protocol's settings)
+ *
+ * Codepoint choice: like BoringSSL, the client SENDS its own configured
+ * codepoint — the one its ClientHello offered — regardless of which codepoint
+ * the server acked (ssl/tls13_client.cc:873-876, `do_send_client_encrypted_extensions`
+ * reads `hs->config->alps_use_new_codepoint`, NOT the peer's ack; a BoringSSL
+ * client configured for the new codepoint emits `00 04 44 cd` even when talking
+ * to a legacy peer). A single ack arriving in the OTHER codepoint is still
+ * accepted (see {@link validateApplicationSettingsAck}).
+ *
+ * The settings themselves are the application protocol's choice. Chromium
+ * enables ALPS for HTTP/2 with EMPTY data
+ * (net/http/http_network_session.cc: `application_settings_[kProtoHTTP2] = {};`),
+ * so for Chrome fidelity the caller passes zero bytes — GFE (like BoringSSL
+ * generally) only requires the extension's PRESENCE
+ * (tls13_server.cc `do_read_client_encrypted_extensions`).
+ *
+ * Placement (BoringSSL client state machine): AFTER the server's Finished is
+ * consumed and BEFORE the client's Finished, in the same flight, encrypted
+ * under the CLIENT HANDSHAKE traffic key — the server (tls13_server.cc
+ * `do_read_client_encrypted_extensions`) requires this message to be the FIRST
+ * message of the client's second flight when ALPS was negotiated, and the
+ * client Finished verify_data covers the transcript INCLUDING this message
+ * (both sides push it through ssl_add_message_cbb → transcript).
+ */
+export function buildClientApplicationSettingsMessage(
+    codepoint: AlpsCodepoint,
+    settings: Uint8Array,
+): Uint8Array {
+    // extensions block: type(2) + body_len(2) + settings.
+    const extensions = new Uint8Array(4 + settings.length);
+    extensions[0] = (codepoint >> 8) & 0xff;
+    extensions[1] = codepoint & 0xff;
+    extensions[2] = (settings.length >> 8) & 0xff;
+    extensions[3] = settings.length & 0xff;
+    extensions.set(settings, 4);
+    // body: extensions_len(2) + extensions.
+    const body = new Uint8Array(2 + extensions.length);
+    body[0] = (extensions.length >> 8) & 0xff;
+    body[1] = extensions.length & 0xff;
+    body.set(extensions, 2);
+    // message: msg_type(1) + uint24 body_len + body.
+    const message = new Uint8Array(4 + body.length);
+    message[0] = 8; // HandshakeType.ENCRYPTED_EXTENSIONS
+    message[1] = (body.length >> 16) & 0xff;
+    message[2] = (body.length >> 8) & 0xff;
+    message[3] = body.length & 0xff;
+    message.set(body, 4);
+    return message;
+}
+
+/**
  * Expand a CompressedCertificate message (RFC 8879, handshake type 25) back
  * into a plain Certificate message body.
  *

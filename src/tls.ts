@@ -55,6 +55,9 @@ import {
     type Certificate,
     type HandshakeContext,
 } from "./connection/index.js";
+// Type-only direct import (erased at runtime — no dependency-cycle risk): the
+// ALPS codepoint union the handshake driver stores on the connection.
+import type { AlpsCodepoint } from "./connection/handshake-messages.js";
 import { SessionCache, parseNewSessionTicket, type ResumptionTicket } from "./session/session-cache.js";
 
 /** Default handshake timeout in milliseconds. */
@@ -213,6 +216,14 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public serverAppSecret!: Uint8Array;
     /** True once handshake traffic keys are derived — gates sendAlert during handshake. */
     public hsTrafficReady = false;
+    /**
+     * The application_settings codepoint the client must send (its own OFFERED
+     * codepoint, after the server's ALPS ack passed the BoringSSL validation
+     * gates — HandshakeContext). Set by the driver during the server flight;
+     * the driver then emits the client's application_settings message before
+     * the client Finished. Undefined → ALPS not negotiated → no message sent.
+     */
+    public applicationSettingsCodepoint: AlpsCodepoint | undefined;
     /** Mutable: current handshake phase, updated by the driver for timeout attribution. */
     public currentPhase: HandshakePhase = "init";
     /** Optional debug trace callback, set from TlsOptions.onDebug. */
@@ -608,7 +619,12 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * - `handshake_failure` (40): bad cipher suite / version negotiation
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decrypt_error` (51): signature verification or Finished verify_data mismatch
-     * - `illegal_parameter` (47): downgrade sentinel, unexpected message
+     * - `illegal_parameter` (47): downgrade sentinel, unexpected message, ALPS
+     *   ack without a matching h2 ALPN (BoringSSL ssl/extensions.cc
+     *   ssl_check_serverhello_tlsext)
+     * - `unsupported_extension` (110): unsolicited server extension, e.g. an
+     *   ALPS ack the ClientHello never offered (BoringSSL
+     *   ssl_scan_serverhello_tlsext `hs->extensions.sent` check)
      * - `internal_error` (80): anything not covered above
      */
     private errorToAlertDescription(error: TlsError): number {
@@ -622,6 +638,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             const message = cause.cause?.message ?? "";
             if (message.includes("downgrade") || message.includes("illegal")) {
                 return AlertDescription.ILLEGAL_PARAMETER;
+            }
+            if (message.includes("unsupported_extension")) {
+                return AlertDescription.UNSUPPORTED_EXTENSION;
             }
             if (cause.phase === "certificate") {
                 return AlertDescription.BAD_CERTIFICATE;
