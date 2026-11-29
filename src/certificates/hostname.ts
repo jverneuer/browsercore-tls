@@ -6,7 +6,14 @@
  * - {@link validateHostname} — the legacy matcher (RFC 6125): SAN dNSNames
  *   first, then the legacy CommonName when the certificate carries no SAN
  *   dNSNames; a single left-most-label wildcard without further restrictions.
- *   It is the matcher of the ABSENT verification mode and is unchanged.
+ *   It is the matcher of the ABSENT verification mode. For an IP-LITERAL
+ *   reference it follows Chromium's IP rule — the rule BOTH matchers share
+ *   (x509_certificate.cc:462-467 at tag 140.0.7339.207): only the leaf's
+ *   `iPAddress` SAN octets are compared, byte-exact per family; the
+ *   CommonName and every dNSName (wildcards included) are never consulted
+ *   for an IP host. The caller threads the leaf's IP SANs via the optional
+ *   `ipAddresses` parameter (the contract `Certificate` type carries only
+ *   dNSNames; `ParsedCertificate.sanNames.ipAddresses` has the octets).
  * - {@link validateHostnameChrome} — the Chromium 140 matcher (the matcher of
  *   the `"chrome"`/`"custom"` verification modes), mirroring
  *   `X509Certificate::VerifyHostname` (net/cert/x509_certificate.cc:435-568 at
@@ -40,6 +47,11 @@
  *        partial-label patterns ("w*.example.com") and no second-level
  *        wildcards ("*.*.example.com").
  *
+ * Both matchers accept the IPv6 reference in the bracketed form ("[::1]") —
+ * the WHATWG URL hostname keeps the brackets, and Chromium's canonicalizer
+ * handles bracketed and bare literals alike
+ * (CanonicalizeHostSupportsBareIPV6, net/base/url_util.cc:360-366).
+ *
  * `parseIpLiteral` is pure so IP-literal detection and the byte comparison
  * are unit-testable without sockets.
  */
@@ -51,14 +63,29 @@ import type { Certificate } from "./certificates.js";
  *
  * If the cert carries SAN DNS names, one must match (wildcard-aware, matching
  * a single left-most label and NOT crossing dots). Otherwise we fall back to
- * the legacy CommonName. IP-literal SANs are not matched here (server certs
- * virtually always use DNS names).
+ * the legacy CommonName. An IP-LITERAL hostname takes Chromium's branch
+ * instead (x509_certificate.cc:462-467): ONLY the certificate's `iPAddress`
+ * SAN entries are compared, byte-exact per family — the CommonName and the
+ * dNSNames (wildcards included) never match an IP host, and no matching IP
+ * SAN is a hostname-mismatch failure (Chrome: ERR_CERT_COMMON_NAME_INVALID).
+ * The IP SAN octets arrive via `ipAddresses` (4 bytes IPv4 / 16 bytes IPv6 —
+ * the parsed certificate's `sanNames.ipAddresses`); without them an
+ * IP-literal host never matches. DNS-name matching is unchanged.
  */
 export function validateHostname(
     cert: Certificate,
     hostname: string,
     allowCommonNameFallback: boolean = true,
+    ipAddresses?: readonly Uint8Array[],
 ): boolean {
+    // An IP-literal reference compares only cert_san_ip_addrs, byte exact
+    // (Chromium x509_certificate.cc:462-467) — the DNS loop and the
+    // CommonName are unreachable for it. The DNS-reference path below keeps
+    // the legacy matcher's own comparison rules unchanged.
+    const referenceBytes = parseIpLiteral(hostname);
+    if (referenceBytes !== undefined) {
+        return (ipAddresses ?? []).some((entry) => sameIpBytes(entry, referenceBytes));
+    }
     const names = cert.subjectAltNames;
     if (names.length > 0) {
         return names.some((name) => matchDnsName(name, hostname));
@@ -302,8 +329,18 @@ function matchLegacyDnsPattern(pattern: string, hostname: string): boolean {
  * IPv6 with optional "::" compression and an embedded IPv4 tail
  * ("::ffff:192.0.2.9"). Leading zeros are rejected for IPv4 parts (URL
  * Standard §IPv4-parser) and capped at 4 hex digits for IPv6 groups.
+ *
+ * An IPv6 literal is accepted both BARE ("::1") and BRACKETED ("[::1]"): the
+ * brackets are URL syntax, not part of the address, and Chromium's
+ * CanonicalizeHostSupportsBareIPV6 canonicalizes the two forms identically
+ * (net/base/url_util.cc:360-366 — a host containing ":" reaches the URL
+ * canonicalizer's bracketed IPv6 parser either way). A bracket pair around
+ * anything that is not a valid IPv6 literal is not an IP literal.
  */
 export function parseIpLiteral(host: string): Uint8Array | undefined {
+    if (host.startsWith("[") && host.endsWith("]") && host.length >= 2) {
+        return parseIpv6Literal(host.slice(1, -1));
+    }
     if (host.includes(":")) {
         return parseIpv6Literal(host);
     }

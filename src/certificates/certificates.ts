@@ -462,7 +462,10 @@ export function verifyChain(
         //    always-applicable check and names the failure the caller cares
         //    about most. chrome/custom use the Chromium-parity matcher; the
         //    legacy path keeps the RFC 6125 matcher, its CommonName fallback
-        //    driven by the resolved policy's flag (always true there).
+        //    driven by the resolved policy's flag (always true there). The
+        //    leaf's iPAddress SAN octets ride along on both paths: an
+        //    IP-literal host is matched per Chromium's rule in every
+        //    verifying mode (#114).
         const isMode = policy !== undefined && (policy.mode === "chrome" || policy.mode === "custom");
         if (policy === undefined || !isMode || policy.verifyHostname) {
             const matched = isMode
@@ -470,7 +473,7 @@ export function verifyChain(
                     ipAddresses: chain.leaf.sanNames?.ipAddresses,
                     allowCommonNameFallback: policy?.allowCommonNameFallback ?? false,
                 })
-                : validateHostname(chain.leaf, hostname, policy?.allowCommonNameFallback ?? true);
+                : validateHostname(chain.leaf, hostname, policy?.allowCommonNameFallback ?? true, chain.leaf.sanNames?.ipAddresses);
             if (!matched) {
                 throw new TlsCertificateError(
                     "hostname-mismatch",
