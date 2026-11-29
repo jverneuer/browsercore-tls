@@ -557,7 +557,6 @@ shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
 extension is emitted and the ClientHello is byte-identical to the
 non-resuming build.
 
-<<<<<<< HEAD
 ## TLS 1.2 support (server-negotiated fallback)
 
 When the ServerHello negotiates TLS 1.2, the handshake driver branches to
@@ -580,20 +579,35 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
   `ssl_send_tls12_certificate`), session tickets received and discarded, and
   bad_record_mac/record_overflow teardowns (ssl/tls_record.cc:188-192,
   :134-136).
+- Record limits and record versions, enforced exactly where BoringSSL's
+  `tls_open_record` enforces them (ssl/tls_record.cc): a ciphertext fragment
+  over 16 704 is record_overflow before decryption (:134-136); an opened
+  plaintext over 16 384 is record_overflow after it (:203-209) — on the
+  plaintext server flight and the protected records alike. While the null
+  cipher is installed only the record-version MAJOR byte is checked (so
+  version-negotiation failure alerts stay decodable); once keys are active,
+  every protected record — Finished, alerts, application data — must carry
+  exactly 0x0303 or the connection aborts protocol_version (:117-125).
+- BoringSSL's record-layer budgets (ssl/tls_record.cc:30-46, :475-481): 32
+  consecutive empty handshake records are tolerated (kMaxEmptyRecords) and
+  the 33rd aborts unexpected_message; 4 consecutive warning alerts other than
+  close_notify are tolerated while the handshake continues (kMaxWarningAlerts)
+  and the 5th aborts unexpected_message; an alert record carries EXACTLY 2
+  bytes and anything else is decode_error (`ssl_process_alert`, :446-450).
+  Sequence numbers are uint64 and never wrap: at 2^64−1 the read side fails
+  locally with internal_error 80 and the write side refuses to seal without
+  an alert (:177-181, :300-304).
+- ChangeCipherSpec per RFC 5246 §7.1: exactly the single byte 0x01 — any
+  other payload is illegal_parameter (ssl/s3_pkt.cc:305-309) — and a second
+  CCS where the protected Finished belongs aborts unexpected_message: a CCS
+  is never a protected record, so its type is checked before opening
+  (SSL_R_UNEXPECTED_RECORD, ssl/s3_both.cc:490-495).
 
 Where it stops (tracked in #59): no TLS 1.2 session resumption (session
 tickets are parsed and discarded), no client certificates, no static-RSA /
-DHE / CBC suites, no renegotiation, no record splitting for CBC.
+DHE / CBC suites, no renegotiation (a post-handshake HelloRequest is answered
+fatal no_renegotiation, ssl_lib.cc:773-797), no record splitting for CBC.
 
-## Not implemented
-
-- Session resumption / PSK / 0-RTT — NewSessionTickets are parsed and cached
-  (`TlsConnection.getResumptionTicket()`), but the PSK is never offered in a
-  subsequent ClientHello (tracked in #91)
-- Mutual TLS (client certificate) — a TLS 1.2 server that requests a client
-  certificate gets the empty-Certificate reply (no CertificateVerify) and the
-  handshake completes; configuring a client certificate is not supported yet
-=======
 ## Resumed handshake (PSK + DHE)
 
 `connectTls` accepts `resumptionTicket` (`TlsResumptionTicket`): when the
@@ -661,8 +675,9 @@ through `TlsOptions` is tracked in #91.
   #91
 - 0-RTT early data — never offered; `max_early_data_size` from a ticket is
   stored informationally only
-- Mutual TLS (client certificate)
->>>>>>> origin/main
+- Mutual TLS (client certificate) — a TLS 1.2 server that requests a client
+  certificate gets the empty-Certificate reply (no CertificateVerify) and the
+  handshake completes; configuring a client certificate is not supported yet
 - Key-share groups beyond X25519, secp256r1, secp384r1, X25519MLKEM768, Secp256r1MLKEM768 and Secp384r1MLKEM1024: groups without a crypto backend (secp521r1, x448, FFDHE) are skipped — supported_groups keeps the full profile list — and only a profile whose key-share groups are ALL unsupported fails the handshake with a typed error. X25519Kyber768 sends a classical-only X25519 share under the hybrid group id (strict peers may reject it)
 
 ## Development

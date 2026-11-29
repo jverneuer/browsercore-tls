@@ -44,6 +44,11 @@ describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin
 
     it("UNEXPECTED_MESSAGE is 10", () => {
         // SSL3_AD_UNEXPECTED_MESSAGE 10 (include/openssl/ssl3.h:179); RFC 8446 §6.2 unexpected_message(10).
+        // TLS 1.2 branch entries: a flight message out of sequence
+        // (ssl/handshake_client.cc do_read_server_key_exchange:1073-1081),
+        // empty-record/warning-alert budget exhaustion (ssl/tls_record.cc:30-46)
+        // and a duplicate ChangeCipherSpec at the Finished position
+        // (SSL_R_UNEXPECTED_RECORD, ssl/s3_both.cc:490-495).
         expect(AlertDescription.UNEXPECTED_MESSAGE).toBe(10);
     });
 
@@ -59,11 +64,16 @@ describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin
 
     it("ILLEGAL_PARAMETER is 47", () => {
         // SSL3_AD_ILLEGAL_PARAMETER 47 (include/openssl/ssl3.h:189); RFC 8446 §6.2 illegal_parameter(47).
+        // TLS 1.2 branch entry: a handshake message above the 102 400-byte
+        // reassembly budget, rejected before buffering
+        // (tls_can_accept_handshake_data, ssl/s3_both.cc:418-436).
         expect(AlertDescription.ILLEGAL_PARAMETER).toBe(47);
     });
 
     it("DECODE_ERROR is 50", () => {
         // TLS1_AD_DECODE_ERROR 50 (include/openssl/tls1.h:32); RFC 8446 §6.2 decode_error(50).
+        // TLS 1.2 branch entry: an alert record that is not exactly 2 bytes
+        // (SSL_R_BAD_ALERT, ssl_process_alert, ssl/tls_record.cc:446-450).
         expect(AlertDescription.DECODE_ERROR).toBe(50);
     });
 
