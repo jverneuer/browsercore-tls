@@ -251,10 +251,10 @@ export const AlertDescription = {
     RECORD_OVERFLOW: 52,
     /** Unexpected exception not covered by a more specific alert. */
     INTERNAL_ERROR: 80,
-    /** A required extension was absent (RFC 8446 §6). */
-    MISSING_EXTENSION: 101,
-    /** The server selected a PSK identity we did not offer (RFC 8446 §4.2.11). */
-    UNKNOWN_PSK_IDENTITY: 102,
+    /** A required extension was absent (RFC 8446 §6; BoringSSL tls1.h TLS1_AD_MISSING_EXTENSION). */
+    MISSING_EXTENSION: 109,
+    /** The server selected a PSK identity we did not offer (RFC 8446 §4.2.11; BoringSSL tls1.h TLS1_AD_UNKNOWN_PSK_IDENTITY). */
+    UNKNOWN_PSK_IDENTITY: 115,
     /** A server extension the ClientHello never offered (e.g. an unsolicited ALPS ack or pre_shared_key). */
     UNSUPPORTED_EXTENSION: 110,
 } as const;

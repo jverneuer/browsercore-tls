@@ -565,11 +565,12 @@ drives the outcome end to end:
 
 - The ServerHello's answer is validated rule-for-rule in BoringSSL's order
   (RFC 8446 §2.2, §4.2.11): the extension may appear only in response to an
-  offer (`unsupported_extension`), only once (`illegal_parameter`), with a
-  body of exactly one uint16 (`decode_error`), selecting identity 0 — the
-  only identity we advertise (`unknown_psk_identity`), alongside the
-  `key_share` psk_dhe_ke requires (`missing_extension`), with the ticket's
-  PRF hash equal to the selected cipher's (`illegal_parameter`). RFC 8446
+  offer (`unsupported_extension`, 110), only once (`illegal_parameter`, 47),
+  with a
+  body of exactly one uint16 (`decode_error`, 50), selecting identity 0 — the
+  only identity we advertise (`unknown_psk_identity`, 115), alongside the
+  `key_share` psk_dhe_ke requires (`missing_extension`, 109), with the
+  ticket's PRF hash equal to the selected cipher's (`illegal_parameter`, 47). RFC 8446
   §4.2 lets the ServerHello carry the extension in ANY position (must-be-last
   binds the ClientHello only), so position is not checked. Every violation is
   the typed `TlsPskSelectionError` carrying that alert; the connection's
