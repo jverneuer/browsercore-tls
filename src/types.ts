@@ -7,9 +7,9 @@
  * but NEVER imports node:crypto directly — that boundary is @browsercore/crypto's job.
  */
 
-import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId } from "@browsercore/contracts";
+import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId, TlsResumptionTicket } from "@browsercore/contracts";
 
-export type { Clock, CompressionProvider };
+export type { Clock, CompressionProvider, TlsResumptionTicket };
 import type { Transport } from "@browsercore/transport";
 import type { Certificate } from "./certificates/certificates.js";
 import type { AlertLevel, TlsError } from "./errors.js";
@@ -374,6 +374,18 @@ export interface TlsOptions {
      * handshake stalls — pass `console.error` or a custom logger to capture it.
      */
     readonly onDebug?: (msg: string) => void;
+    /**
+     * A caller-supplied resumption ticket (THE canonical contracts record) to
+     * offer as the single PSK identity in the ClientHello (RFC 8446 §4.2.11).
+     * The caller owns ticket acquisition and lifetime — a NewSessionTicket from
+     * an earlier connection, surfaced via `TlsConnection.getResumptionTicket`,
+     * is the intended source. The offer is made only while the ticket's cipher
+     * suite is among the offered suites; when the ServerHello declines (no
+     * `pre_shared_key`), the full handshake proceeds unchanged. Omit for the
+     * default: a ClientHello byte-identical to a non-resuming client. The
+     * outcome is exposed as {@link TlsConnection.sessionReused}.
+     */
+    readonly resumptionTicket?: TlsResumptionTicket;
 }
 
 /**
@@ -413,27 +425,16 @@ export interface ApplicationData {
 }
 
 /**
- * A parsed NewSessionTicket plus the derived resumption PSK.
- *
- * Domain type (lives here per the types.ts one-source-of-truth rule) because it
- * crosses the module boundary: `TlsConnection.getResumptionTicket` returns it
- * to higher layers offering PSK-based session resumption.
- * `session/session-cache.ts` re-exports it for import-site compatibility.
+ * A parsed NewSessionTicket plus the derived resumption PSK — THE canonical
+ * contracts record (`TlsResumptionTicket`) under its historical local name:
+ * `getResumptionTicket` hands exactly that shape to higher layers offering
+ * PSK-based session resumption, so a ticket read here is directly usable as
+ * `TlsOptions.resumptionTicket` on a later connection, server lifetime hint
+ * included. `session/session-cache.ts` re-exports it for import-site
+ * compatibility (code-standards §22: one cross-package definition, aliased
+ * rename-free).
  */
-export interface ResumptionTicket {
-    /** The opaque ticket identity the server issued (to echo in a future ClientHello). */
-    readonly ticket: Uint8Array;
-    /** Obfuscated age addend from the ticket (RFC 8446 §4.6.1). */
-    readonly ticketAgeAdd: number;
-    /** Maximum early-data size in bytes, or 0 if the ticket disallows 0-RTT. */
-    readonly maxEarlyDataSize: number;
-    /** Derived resumption PSK (HKDF-Expand-Label of the resumption_master_secret). */
-    readonly psk: Uint8Array;
-    /** Cipher suite under which the original handshake negotiated the ticket. */
-    readonly cipherSuite: CipherSuite;
-    /** Epoch milliseconds when the ticket was received (for TTL enforcement). */
-    readonly receivedAt: number;
-}
+export type ResumptionTicket = TlsResumptionTicket;
 
 /**
  * One offered PSK identity in wire-ready form — the value `buildClientHello`
@@ -480,6 +481,21 @@ export interface TlsConnection extends EventProvider {
     readonly cipherSuite: CipherSuite;
     /** ALPN protocol the server selected, if any. */
     readonly alpnProtocol?: string;
+    /**
+     * Whether the server accepted this connection's PSK offer — the present-fact
+     * resumption outcome (RFC 8446 §2.2). False after every full handshake,
+     * including when a `resumptionTicket` was offered and declined. The
+     * negotiated suite of the resumed session is {@link cipherSuite}, as on any
+     * connection.
+     *
+     * Optional on the INTERFACE so external implementations stay source-
+     * compatible (additive member): `connectTls` ALWAYS sets it on every
+     * connection it returns, so consumers reading a `connectTls` result can
+     * rely on the value being present; an implementation of this interface
+     * from another source may omit it, and consumers must treat an absent
+     * value as "not resumed".
+     */
+    readonly sessionReused?: boolean;
     /**
      * The validated peer (server) certificate, once the Certificate message
      * has been consumed. Undefined during the handshake and on connections

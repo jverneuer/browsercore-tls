@@ -25,12 +25,19 @@ export {
     TlsMalformedExtensionError,
     TlsOptionsError,
     TlsPskError,
+    TlsPskSelectionError,
+    TlsUnexpectedMessageError,
     TlsDecryptError,
     TlsAlertError,
     ensureTlsError,
     AlertDescription,
 } from "./errors.js";
-export type { HandshakePhase, AlertLevel, CertificateFailureReason } from "./errors.js";
+export type {
+    HandshakePhase,
+    AlertLevel,
+    CertificateFailureReason,
+    PskSelectionFailureReason,
+} from "./errors.js";
 
 export {
     type ApplicationData,
@@ -84,6 +91,12 @@ export type {
     PskIdentity,
 } from "./handshake/handshake.js";
 
+export {
+    acceptServerHelloPsk,
+    type PskAcceptance,
+    type PskAcceptanceInput,
+} from "./session/psk-accept.js";
+
 export { ExtensionType, parseExtensions, findExtension, wireToNamedGroup } from "./extensions/extensions.js";
 export type { TlsExtension } from "./extensions/extensions.js";
 
@@ -109,7 +122,10 @@ export type {
 export type { CertificateSignatureAlgorithm } from "./certificates/signature-algorithm.js";
 
 export { SessionCache } from "./session/session-cache.js";
-export type { ResumptionTicket } from "./session/session-cache.js";
+// ResumptionTicket is the contracts TlsResumptionTicket under its historical
+// local name (alias in types.ts) — the same record TlsOptions.resumptionTicket
+// consumes and getResumptionTicket returns, server lifetime hint included.
+export type { ResumptionTicket, TlsResumptionTicket } from "./types.js";
 
 export {
     hkdfExpandLabel,

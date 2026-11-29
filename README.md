@@ -93,7 +93,7 @@ await tls.close();
 | --- | --- | --- |
 | `TlsConnection` | interface | Public contract higher layers depend on |
 | `connectTls()` | function | Perform the TLS handshake over a transport |
-| `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug` |
+| `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug`, `resumptionTicket` (caller-supplied ticket to offer) |
 | `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch: `"none"` (no checks — parse + CertificateVerify only), `"chrome"` (Chrome's policy over the caller's anchors), `"custom"` (the same engine, each sub-policy overridable). Absent = the legacy behaviour: hostname + signature-algorithm sweep always, path validation only with `trustAnchors` |
 | `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"` — every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected in `"chrome"` mode and without an explicit mode |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
@@ -103,6 +103,10 @@ await tls.close();
 | `CipherSuite` | string-literal union | Offered + negotiated cipher suites (AEAD + hash); TLS 1.3 negotiates one of the four AEAD suites |
 | `ClientHelloConfig` | interface | ClientHello configuration — browser profiles (e.g. from `@browsercore/profiles`) translate into this shape |
 | `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
+| `TlsResumptionTicket` | interface (re-export) | THE canonical contracts record for one NewSessionTicket (ticket bytes, resumption PSK, `ticketAgeAdd`, issuing `cipherSuite`, `receivedAt`, server `lifetimeSeconds`, `maxEarlyDataSize`) — the shape `TlsOptions.resumptionTicket` consumes and `getResumptionTicket` returns; `ResumptionTicket` is the same record under its historical local name |
+| `TlsPskSelectionError` | class | The ServerHello's `pre_shared_key` selection violated an acceptance rule; carries the typed `reason` and the RFC 8446 §6 `alert` BoringSSL sends for that rule (extends `TlsHandshakeError`, phase `"server_hello"`) |
+| `PskSelectionFailureReason` | string-literal union | `unsolicited`, `duplicate`, `malformed`, `unknown-identity`, `missing-key-share`, `prf-hash-mismatch` |
+| `TlsUnexpectedMessageError` | class | A handshake message the negotiated flight shape forbids (e.g. a Certificate in a resumed handshake); `expected`/`received` names and the `unexpected_message` alert (extends `TlsHandshakeError`) |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
 | `TlsOptionsError` | class | Contradictory or unsatisfiable `TlsOptions` (e.g. an explicit mode without anchors, `"chrome"` with a policy override, double anchors) — thrown at option resolution, before any transport I/O |
@@ -120,7 +124,7 @@ await tls.close();
 | `buildCertificatePath()` / `parseCertificateDetails()` | functions | The pure RFC 5280 §6.1 path builder; the full internal parse behind `parseCertificate` |
 | `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
 | `SessionCache` | class | In-memory store of parsed NewSessionTickets keyed by server name |
-| `ResumptionTicket` | interface | A parsed NewSessionTicket plus its derived resumption PSK (returned by `TlsConnection.getResumptionTicket`) |
+| `ResumptionTicket` | interface (alias) | THE contracts `TlsResumptionTicket` under its historical local name — what `TlsConnection.getResumptionTicket` returns, with the server's `lifetimeSeconds` from the NewSessionTicket |
 | `runHandshake()` / `HandshakeContext` | function + interface | The engine SPI `TlsHandshakeEngine` consumers drive directly: the driver mutates the context's state and returns the application secrets |
 | `generateKeyShares()` | function | Key shares for the requested groups (delegates to `CryptoProvider`; unsupported groups are skipped) |
 | `hkdfExpandLabel()` / `deriveHandshakeSecrets()` / `deriveHandshakeTrafficSecrets()` / `deriveApplicationSecrets()` | functions | TLS 1.3 key schedule primitives (RFC 8446 §7.1) |
@@ -643,11 +647,73 @@ shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
 extension is emitted and the ClientHello is byte-identical to the
 non-resuming build.
 
+## Resumed handshake (PSK + DHE)
+
+`connectTls` accepts `resumptionTicket` (`TlsResumptionTicket`): when the
+caller supplies a ticket from an earlier connection — the intended source is
+`getResumptionTicket(serverName)` of a still-cached connection — the
+ClientHello offers it as the single PSK identity, and the handshake driver
+drives the outcome end to end:
+
+- The ServerHello's answer is validated rule-for-rule in BoringSSL's order
+  (RFC 8446 §2.2, §4.2.11): the extension may appear only in response to an
+  offer (`unsupported_extension`, 110), only once (`illegal_parameter`, 47),
+  with a
+  body of exactly one uint16 (`decode_error`, 50), selecting identity 0 — the
+  only identity we advertise (`unknown_psk_identity`, 115), alongside the
+  `key_share` psk_dhe_ke requires (`missing_extension`, 109), with the
+  ticket's PRF hash equal to the selected cipher's (`illegal_parameter`, 47). RFC 8446
+  §4.2 lets the ServerHello carry the extension in ANY position (must-be-last
+  binds the ClientHello only), so position is not checked. Every violation is
+  the typed `TlsPskSelectionError` carrying that alert. These failures abort
+  before any handshake traffic key exists, so no alert record goes on the
+  wire — the alert description rides the typed error only (BoringSSL sends
+  the same verdicts as plaintext alerts; sending our alert pre-keys is
+  tracked in tls#96). An unsolicited `pre_shared_key` inside a
+  HelloRetryRequest aborts the same way.
+- No `pre_shared_key` in the ServerHello means the server declined: the full
+  handshake proceeds unchanged.
+- On acceptance, the key schedule mixes the ticket PSK as the early secret's
+  HKDF-Extract IKM (RFC 8446 §7.1) and still folds the (EC)DHE shared secret
+  into the handshake secret — psk_dhe_ke keeps forward secrecy. The resumed
+  flight is EncryptedExtensions → Finished; a Certificate-family message
+  there is rejected with `unexpected_message` (`TlsUnexpectedMessageError`),
+  `peerCertificate` stays undefined, and NewSessionTickets are processed as
+  on any connection.
+- After a HelloRetryRequest the offer is re-sent only while the newly
+  selected cipher's PRF hash still matches the ticket's; on a mismatch the
+  PSK is dropped and the handshake continues full.
+- The outcome is exposed as `TlsConnection.sessionReused` — optional on the
+  interface (so external implementations stay source-compatible) and always
+  set by `connectTls`: false after every full handshake, including a declined
+  offer; the negotiated suite of the resumed session is
+  `TlsConnection.cipherSuite` as always.
+- A resumed connection gets the same post-ServerHello machinery as a full
+  one: the server flight is consumed through the reassembly buffer
+  (coalesced or fragmented records alike), an ALPS ack in the resumed
+  EncryptedExtensions obligates the client's application_settings message
+  before its Finished exactly as on a full handshake (BoringSSL carries
+  `has_application_settings` across the resume — ssl/tls13_client.cc
+  `do_send_client_encrypted_extensions` has no session_reused guard), and
+  post-handshake NewSessionTickets are reassembled, parsed, and cached the
+  same way.
+
+What the client does not do: it never obtains tickets across connections by
+itself — the per-connection `SessionCache` holds only what THIS connection
+received (a resumed connection's NewSessionTickets land there too), and
+there is no cross-connection store and no offer policy (when-to-offer,
+expiry, single-use pop). The caller supplies the ticket; plumbing a store
+through `TlsOptions` is tracked in #91.
+
 ## Not implemented
 
-- Session resumption / PSK / 0-RTT — NewSessionTickets are parsed and cached
-  (`TlsConnection.getResumptionTicket()`), but the PSK is never offered in a
-  subsequent ClientHello (tracked in #91)
+- Cross-connection resumption wiring — a caller can offer a ticket it holds
+  (`TlsOptions.resumptionTicket`), but the client never obtains tickets
+  across connections by itself and has no offer policy (when-to-offer,
+  expiry, single-use pop); a shared store through `TlsOptions` is tracked in
+  #91
+- 0-RTT early data — never offered; `max_early_data_size` from a ticket is
+  stored informationally only
 - Mutual TLS (client certificate)
 - Certificate-Transparency: the SCT list inside a certificate entry is not
   parsed and no CT policy is enforced (`certificatePolicy.requireSct` is

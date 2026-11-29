@@ -1,6 +1,7 @@
 /**
  * Resumption-offer policy — whether a stored ticket may be offered in the
- * ClientHello, and its wire-ready {@link PskIdentity} conversion.
+ * ClientHello, its wire-ready {@link PskIdentity} conversion, and the offered
+ * ClientHello assembly (identity + binder + patch).
  *
  * The offer is gated on the cipher-suite membership rule only: a ticket is
  * offered while its issuing suite is among the suites the ClientHello offers.
@@ -20,9 +21,12 @@
  * Pure functions over their inputs; no runtime imports (code-standards §21).
  */
 
-import type { CipherSuite, PskIdentity } from "../types.js";
-import type { TlsResumptionTicket } from "@browsercore/contracts";
+import type { CryptoProvider, TlsResumptionTicket } from "@browsercore/contracts";
+import type { CipherSuite, ClientHelloConfig, KeyPair, PskIdentity } from "../types.js";
 import { cipherSuiteToHash } from "../crypto/keySchedule.js";
+import { buildClientHello } from "../handshake/client-hello.js";
+import { computePskBinder, truncateClientHelloForBinder } from "./binder.js";
+import { patchPskBinder } from "./psk-extension.js";
 
 /**
  * Decide whether the ticket may be offered in this ClientHello: its cipher
@@ -67,4 +71,30 @@ export function buildPskIdentity(ticket: TlsResumptionTicket, nowMs: number): Ps
         psk: ticket.psk,
         hash: cipherSuiteToHash(ticket.cipherSuite),
     };
+}
+
+/**
+ * Assemble an OFFERING ClientHello handshake message: serialize with the
+ * zero-placeholder binder, compute the binder over `transcriptMessages` + the
+ * truncated message, and return the PATCHED message whose transcript copy
+ * carries the real binder. The truncated message is hashed with the TICKET
+ * suite's hash (bssl:extensions.cc sizes the binder with
+ * `ssl_session_get_digest`), while `transcriptMessages` are the raw prior
+ * handshake messages (empty for the first ClientHello; message_hash(CH1) +
+ * HRR for the post-HRR one).
+ */
+export function buildOfferedClientHello(
+    provider: CryptoProvider,
+    profile: ClientHelloConfig,
+    keyPairs: readonly KeyPair[],
+    random: () => number,
+    identity: PskIdentity,
+    psk: Uint8Array,
+    cookie: Uint8Array | undefined,
+    transcriptMessages: readonly Uint8Array[],
+): Uint8Array {
+    const clientHello = buildClientHello(profile, keyPairs, random, provider, cookie, identity);
+    const truncated = truncateClientHelloForBinder(clientHello, identity.hash);
+    const binder = computePskBinder(psk, identity.hash, provider, transcriptMessages, truncated);
+    return patchPskBinder(clientHello, binder);
 }
