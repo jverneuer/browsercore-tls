@@ -12,7 +12,7 @@ the intended behavior lives in the types — never in tribal knowledge or hidden
 
 ## 1. Strict compiler — never relax it
 
-Every `tsconfig.json` inherits `tsconfig.base.json`, which carries:
+This repo's `tsconfig.json` sets the strict flags directly:
 
 ```json
 {
@@ -159,7 +159,7 @@ function assertNever(x: never): never {
 // Bad
 throw new Error("handshake failed");
 // Good
-throw new TlsHandshakeError("server_hello_parse", cause);
+throw new TlsHandshakeError("server_hello", { cause });
 ```
 
 Errors are part of the API. Define them in each package's `errors.ts`.
@@ -179,6 +179,7 @@ adapts. The protocol state machines stay I/O-free so they're unit-testable.
 @browsercore/fetch
   └─ @browsercore/http2  @browsercore/http1  @browsercore/cookies  @browsercore/profiles
         └─ @browsercore/tls
+              ├─ @browsercore/contracts
               └─ @browsercore/crypto  @browsercore/transport
                     └─ node:net / node:crypto
 ```
