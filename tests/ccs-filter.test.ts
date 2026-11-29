@@ -13,7 +13,7 @@ import { describe, it, expect } from "vitest";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
 const crypto = createTestCryptoProvider();
-import { readEncryptedHandshakeMessage } from "../src/connection/handshake-messages.js";
+import { readEncryptedHandshakeMessage, HandshakeMessageReassembler } from "../src/connection/handshake-messages.js";
 import { xorNonce } from "../src/connection/record-layer.js";
 import { ContentType, encryptRecord, serializeRecordHeader } from "../src/record/record.js";
 import { TlsHandshakeError } from "../src/errors.js";
@@ -79,6 +79,8 @@ describe("readEncryptedHandshakeMessage — CCS record filtering (RFC 8446 §5)"
             HS_TRAFFIC,
             0,
             crypto,
+            new HandshakeMessageReassembler(),
+            "encrypted_extensions",
         );
         expect(result.whole).toEqual(whole);
         expect(result.body).toEqual(body);
@@ -104,6 +106,8 @@ describe("readEncryptedHandshakeMessage — CCS record filtering (RFC 8446 §5)"
             HS_TRAFFIC,
             0,
             crypto,
+            new HandshakeMessageReassembler(),
+            "encrypted_extensions",
         );
         expect(result.whole).toEqual(whole);
         expect(result.body).toEqual(body);
@@ -133,6 +137,8 @@ describe("readEncryptedHandshakeMessage — CCS record filtering (RFC 8446 §5)"
             HS_TRAFFIC,
             0,
             crypto,
+            new HandshakeMessageReassembler(),
+            "encrypted_extensions",
         );
         expect(result.body).toEqual(body);
     });
@@ -147,7 +153,7 @@ describe("readEncryptedHandshakeMessage — CCS record filtering (RFC 8446 §5)"
         const stream = concatBytes(ccs, bad);
 
         await expect(
-            readEncryptedHandshakeMessage(stream, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto),
+            readEncryptedHandshakeMessage(stream, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -169,6 +175,8 @@ describe("readEncryptedHandshakeMessage — CCS record filtering (RFC 8446 §5)"
             HS_TRAFFIC,
             0,
             crypto,
+            new HandshakeMessageReassembler(),
+            "encrypted_extensions",
         );
         expect(result.whole).toEqual(whole);
         // The leftover bytes after both the CCS and the encrypted record must

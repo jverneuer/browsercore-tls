@@ -20,6 +20,7 @@ export type { Clock, CryptoProvider } from "@browsercore/contracts";
 export {
     TlsError,
     TlsHandshakeError,
+    TlsHandshakeFramingError,
     TlsCertificateError,
     TlsMalformedExtensionError,
     TlsPskError,
@@ -28,6 +29,7 @@ export {
     TlsDecryptError,
     TlsAlertError,
     ensureTlsError,
+    AlertDescription,
 } from "./errors.js";
 export type {
     HandshakePhase,

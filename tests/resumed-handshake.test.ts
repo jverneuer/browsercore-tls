@@ -96,8 +96,32 @@ class HandshakeTransport extends FakeTransport {
             for (const resp of this.sim.responses) {
                 this.readQueue.push(resp);
             }
+        } else if (data.length > 0 && data[0] === 23 && this.sim.expectsClientFlight) {
+            // ALPS client flight: application_settings (seq 0) then Finished
+            // (seq 1), verified strictly by the sim (BoringSSL server rules).
+            this.sim.onClientFlightRecord(data);
+        } else if (data.length > 0 && data[0] === 23 && this.sim.expectsClientFinished) {
+            // Post-handshake: the client's Finished completes the resumed
+            // transcript, after which the sim issues the fragmented
+            // NewSessionTicket + closing application-data record.
+            this.sim.onClientApplicationRecord(data);
+            for (const resp of this.sim.postHandshakeRecords) {
+                this.readQueue.push(resp);
+            }
         }
     }
+}
+
+/** Concatenate byte arrays (test-local helper for the flight splitters). */
+function concatBytes(...chunks: Uint8Array[]): Uint8Array {
+    const total = chunks.reduce((sum, c) => sum + c.length, 0);
+    const out = new Uint8Array(total);
+    let o = 0;
+    for (const c of chunks) {
+        out.set(c, o);
+        o += c.length;
+    }
+    return out;
 }
 
 const ContentTypeHandshake = 22; // ContentType.HANDSHAKE
@@ -757,6 +781,121 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
             "missing-key-share",
             AlertDescription.MISSING_EXTENSION,
         );
+    });
+
+    // -----------------------------------------------------------------------
+    // SEMANTIC COMBINATIONS — only exist with main's 0.4.22/0.4.23 merged:
+    // reassembly/ALPS machinery × the resumed flight.
+    // -----------------------------------------------------------------------
+
+    it("COMBO (a): resumes a flight FRAGMENTED across records (EE + start of Finished in one record)", async () => {
+        const ticket = resumptionTicket();
+        const sim = new TlsServerSim({
+            resumption: { ticket: ticket.ticket, psk: ticket.psk },
+            flightSplitter: ([ee, , , fin]) => [
+                // EE complete + only the first 8 bytes of the Finished in one
+                // record; the reassembler must hold the partial message until
+                // the second record completes it (RFC 8446 §5.1).
+                concatBytes(ee, fin.subarray(0, 8)),
+                fin.subarray(8),
+            ],
+        });
+        const conn = await connectTls(resumingConnectOptions(sim, ticket));
+        expect(conn.state.state).toBe("open");
+        expect(conn.sessionReused).toBe(true);
+        expect(conn.cipherSuite).toBe("TLS_AES_128_GCM_SHA256");
+        expect(conn.peerCertificate).toBeUndefined();
+    });
+
+    it("COMBO (b): resumes with ALPS — client sends application_settings (seq 0) then Finished (seq 1)", async () => {
+        // BoringSSL (pinned 0a0009998fa180695f3e2071805dc03c9a5f3124),
+        // ssl/tls13_client.cc `do_send_client_encrypted_extensions` (state
+        // handler wired at :1068, reached on resumed handshakes too —
+        // `do_read_certificate_request` routes session_reused straight to the
+        // server Finished and then the same client-flight states):
+        //
+        //   if (hs->new_session->has_application_settings &&
+        //       !ssl->s3->early_data_accepted) { ... SSL3_MT_ENCRYPTED_EXTENSIONS
+        //       with the client's own application_settings ... }
+        //
+        // There is NO session_reused guard, and `has_application_settings`
+        // carries across the resume (SSL_SESSION_DUP_AUTH_ONLY,
+        // tls13_client.cc:517) — so on a resumed handshake with ALPS the
+        // client sends its application_settings message as the FIRST message
+        // of its flight, before its Finished. The sim enforces exactly that
+        // order and verifies the client Finished over the transcript INCLUDING
+        // the application_settings message.
+        const ticket = resumptionTicket();
+        const sim = new TlsServerSim({
+            resumption: { ticket: ticket.ticket, psk: ticket.psk },
+            alpn: "h2",
+            alpsCodepoint: 17613,
+        });
+        const conn = await connectTls({
+            transport: new HandshakeTransport(sim),
+            crypto,
+            serverName: "example.com",
+            profile: { ...PROFILE, alpnProtocols: ["h2"] },
+            events: createMockEventProvider(),
+            resumptionTicket: ticket,
+        });
+        expect(conn.state.state).toBe("open");
+        expect(conn.sessionReused).toBe(true);
+        expect(conn.alpnProtocol).toBe("h2");
+        expect(conn.peerCertificate).toBeUndefined();
+        // The sim's strict server-side verification: first flight message was
+        // the application_settings EncryptedExtensions, and the client
+        // Finished covered it in the transcript.
+        expect(sim.clientFlightVerified).toBe(true);
+        expect(sim.clientApplicationSettings).toBeDefined();
+    });
+
+    it("COMBO (c): HelloRetryRequest then resumption with a FRAGMENTED flight (reassembler reader)", async () => {
+        const ticket = resumptionTicket();
+        const sim = new TlsServerSim({
+            resumption: { ticket: ticket.ticket, psk: ticket.psk },
+            helloRetryRequest: { selectedGroup: "x25519" },
+            // Fragment the resumed EE across three records after the HRR: the
+            // post-HRR reassembly invariant (fragmentation changes only record
+            // packing, never the transcript stream).
+            flightSplitter: ([ee, , , fin]) => [
+                ee.subarray(0, 10),
+                concatBytes(ee.subarray(10), fin.subarray(0, 12)),
+                fin.subarray(12),
+            ],
+        });
+        const conn = await connectTls(resumingConnectOptions(sim, ticket));
+        expect(conn.state.state).toBe("open");
+        expect(conn.sessionReused).toBe(true);
+        expect(conn.peerCertificate).toBeUndefined();
+    });
+
+    it("COMBO (d): a FRAGMENTED post-handshake NewSessionTicket on a resumed connection resumes a third connection", async () => {
+        const ticket = resumptionTicket();
+        const sim = new TlsServerSim({
+            resumption: { ticket: ticket.ticket, psk: ticket.psk },
+            fragmentedPostHandshakeTicket: true,
+        });
+        const conn1 = await connectTls(resumingConnectOptions(sim, ticket));
+        expect(conn1.sessionReused).toBe(true);
+
+        // The client's Finished (already sent by the driver) triggers the
+        // sim's ticket issuance via the transport routing; read() processes
+        // the fragmented NST through the persistent post-handshake
+        // reassembler and returns the closing application-data record.
+        const { payload } = await conn1.read();
+        expect(new TextDecoder().decode(payload)).toBe("post-handshake");
+
+        const issued = conn1.getResumptionTicket("example.com");
+        expect(issued).toBeDefined();
+        expect(issued!.lifetimeSeconds).toBe(7200);
+        expect(issued!.psk.length).toBeGreaterThan(0);
+
+        // The THIRD connection offers the sim-issued ticket — and resumes.
+        const conn2 = await connectTls(resumingConnectOptions(sim, issued!));
+        expect(conn2.state.state).toBe("open");
+        expect(conn2.sessionReused).toBe(true);
+        expect(conn2.peerCertificate).toBeUndefined();
     });
 
     it("rejects an unsolicited pre_shared_key on a full handshake (unsupported_extension)", async () => {

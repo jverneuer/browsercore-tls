@@ -65,6 +65,30 @@ export class TlsHandshakeError extends Error {
 }
 
 /**
+ * A record/handshake FRAMING fault (RFC 8446 §5, §5.1): a record that exceeds
+ * its length limit, a handshake message that exceeds the reassembly cap, or a
+ * record type that violates the handshake-interleaving rules. A subclass of
+ * {@link TlsHandshakeError} so the phase attribution and the handshake-failure
+ * teardown path keep working; `alertDescription` carries the IANA alert the
+ * connection sends for the fault — the same alert BoringSSL sends for the
+ * corresponding condition (record_overflow at ssl/tls_record.cc:132-137 and
+ * :202-210; illegal_parameter at ssl/s3_both.cc:418-436; unexpected_message at
+ * ssl/tls_record.cc:251-254; decode_error at ssl/tls_record.cc:212-218). The
+ * connection's error-to-alert mapping reads this property instead of guessing
+ * from the message text.
+ */
+export class TlsHandshakeFramingError extends TlsHandshakeError {
+    /** IANA alert description to send before teardown (RFC 8446 §6). */
+    public readonly alertDescription: number;
+
+    constructor(phase: HandshakePhase, alertDescription: number, message: string) {
+        super(phase, { cause: new Error(message) });
+        this.name = "TlsHandshakeFramingError";
+        this.alertDescription = alertDescription;
+    }
+}
+
+/**
  * Why certificate validation failed. One reason per failure decision in the
  * certificate path (RFC 5280 §6.1), at the granularity a caller matching on
  * the error needs: which rule failed, and (through the message) which
@@ -211,25 +235,27 @@ export type AlertLevel = "warning" | "fatal";
 export const AlertDescription = {
     /** Graceful close (RFC 8446 §6.1). */
     CLOSE_NOTIFY: 0,
-    /** A message was received out of sequence or of the wrong type (RFC 8446 §6). */
+    /** A record arrived that the current state cannot process (e.g. interleaved with a fragmented handshake message, RFC 8446 §5.1). */
     UNEXPECTED_MESSAGE: 10,
     /** Unacceptable cipher suite or version negotiation. */
     HANDSHAKE_FAILURE: 40,
     /** Certificate chain validation or hostname check failed. */
     BAD_CERTIFICATE: 42,
-    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel). */
+    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel, ALPS ack without ALPN). */
     ILLEGAL_PARAMETER: 47,
-    /** A message body was syntactically malformed (RFC 8446 §6). */
+    /** A message could not be decoded (e.g. a protected record whose outer type is not application_data). */
     DECODE_ERROR: 50,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
+    /** A record exceeds its length limit (RFC 8446 §5.1). */
+    RECORD_OVERFLOW: 52,
     /** Unexpected exception not covered by a more specific alert. */
     INTERNAL_ERROR: 80,
     /** A required extension was absent (RFC 8446 §6). */
     MISSING_EXTENSION: 101,
     /** The server selected a PSK identity we did not offer (RFC 8446 §4.2.11). */
     UNKNOWN_PSK_IDENTITY: 102,
-    /** An extension was sent where it was not solicited (RFC 8446 §6). */
+    /** A server extension the ClientHello never offered (e.g. an unsolicited ALPS ack or pre_shared_key). */
     UNSUPPORTED_EXTENSION: 110,
 } as const;
 
