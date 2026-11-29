@@ -135,6 +135,13 @@ export interface ServerOptions {
         selectedGroup?: import("../src/types.js").NamedGroup;
         /** Optional cookie to include in the HRR (RFC 8446 §4.2.2). */
         cookie?: Uint8Array;
+        /**
+         * Cipher-suite wire value carried by the HRR only (the real
+         * ServerHello keeps `cipherWire`). For the client-side re-offer guard:
+         * an HRR selecting a different PRF hash makes the client drop its PSK
+         * offer from ClientHello_2.
+         */
+        hrrCipherWire?: number;
     };
     /**
      * Replace the default self-signed ECDSA P-256 leaf with a pre-generated
@@ -325,7 +332,7 @@ export class TlsServerSim {
      */
     private buildHelloRetryRequestMessage(): Uint8Array {
         const random = HELLO_RETRY_REQUEST_RANDOM;
-        const cipherWire = this.opts.cipherWire ?? 0x1301;
+        const cipherWire = this.opts.helloRetryRequest?.hrrCipherWire ?? this.opts.cipherWire ?? 0x1301;
 
         // supported_versions extension.
         const svData = new Uint8Array([0x03, 0x04]);
@@ -610,6 +617,15 @@ export class TlsServerSim {
         };
     }
 
+    /**
+     * Hash of the transcript-rewrite synthetic message_hash (RFC 8446 §4.4.1):
+     * the HRR-selected cipher's hash — here only the hrrCipherWire test option
+     * can differ from the negotiated SHA-256.
+     */
+    private transcriptRewriteHashId(): "SHA-256" | "SHA-384" {
+        return this.opts.helloRetryRequest?.hrrCipherWire === 0x1302 ? "SHA-384" : "SHA-256";
+    }
+
     /** Raw fatal alert record (the sim's answer to a bad binder). */
     private alertRecord(level: number, description: number): Uint8Array {
         return concatBytes(serializeRecordHeader(ContentType.ALERT, 2), new Uint8Array([level, description]));
@@ -641,7 +657,7 @@ export class TlsServerSim {
         const prior: Uint8Array[] =
             this.hrrSent && this.clientHello1Msg !== undefined && this.hrrMsg !== undefined
                 ? [
-                    buildMessageHashMessage(transcriptHash([this.clientHello1Msg], "SHA-256", crypto)),
+                    buildMessageHashMessage(transcriptHash([this.clientHello1Msg], this.transcriptRewriteHashId(), crypto)),
                     this.hrrMsg,
                 ]
                 : [];
@@ -711,7 +727,7 @@ export class TlsServerSim {
         // ServerHello_2 (RFC 8446 §4.4.1).
         let helloTranscript: Uint8Array[];
         if (this.hrrSent && this.clientHello1Msg !== undefined && this.hrrMsg !== undefined) {
-            const ch1Hash = transcriptHash([this.clientHello1Msg], "SHA-256", crypto);
+            const ch1Hash = transcriptHash([this.clientHello1Msg], this.transcriptRewriteHashId(), crypto);
             const messageHashMsg = buildMessageHashMessage(ch1Hash);
             helloTranscript = [messageHashMsg, this.hrrMsg, clientHelloMsg, serverHelloMsg];
         } else {

@@ -561,6 +561,23 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
         expect(conn.peerCertificate).toBeUndefined();
     });
 
+    it("drops the PSK offer when an HRR selects a different PRF hash (continues full)", async () => {
+        // The HRR carries the SHA-384 suite (0x1302) while the ticket is a
+        // SHA-256 ticket — BoringSSL skips the re-offer ("skip offering the
+        // session if the selected cipher in HelloRetryRequest does not match"),
+        // so ClientHello_2 carries no PSK and the handshake completes full.
+        const ticket = resumptionTicket();
+        const sim = new TlsServerSim({
+            resumption: { ticket: ticket.ticket, psk: ticket.psk },
+            helloRetryRequest: { selectedGroup: "x25519", hrrCipherWire: 0x1302 },
+        });
+        const conn = await connectTls(resumingConnectOptions(sim, ticket));
+        expect(conn.state.state).toBe("open");
+        expect(conn.sessionReused).toBe(false);
+        expect(conn.cipherSuite).toBe("TLS_AES_128_GCM_SHA256");
+        expect(conn.peerCertificate).toBeDefined();
+    });
+
     it("proceeds with a FULL handshake when the server declines (no pre_shared_key)", async () => {
         const ticket = resumptionTicket();
         // The sim holds NO ticket: it ignores the offer and answers a full
