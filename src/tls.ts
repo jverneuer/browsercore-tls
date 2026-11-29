@@ -21,7 +21,7 @@
  * this file focused on the public surface.
  */
 
-import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId } from "@browsercore/contracts";
+import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId, TlsResumptionTicket } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
 import {
     systemClock,
@@ -40,7 +40,32 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadRecordMacError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12RecordOverflowError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13CertificateVerifyDecodeError, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, TlsHandshakeFramingError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import {
+    AlertDescription,
+    ensureTlsError,
+    Tls12BadEcdhePointError,
+    Tls12BadRecordMacError,
+    Tls12BadSignatureError,
+    Tls12IllegalParameterError,
+    Tls12ProtocolVersionError,
+    Tls12RecordOverflowError,
+    Tls12ServerHelloDecodeError,
+    Tls12UnsupportedExtensionError,
+    Tls12UnexpectedMessageError,
+    Tls12UnsupportedGroupError,
+    Tls12WrongSignatureSchemeError,
+    Tls13CertificateVerifyDecodeError,
+    Tls13ServerHelloDecodeError,
+    Tls13ServerHelloLegacyVersionError,
+    Tls13WrongSignatureSchemeError,
+    TlsDecryptError,
+    TlsHandshakeError,
+    TlsHandshakeFramingError,
+    TlsPskSelectionError,
+    type AlertLevel,
+    type HandshakePhase,
+    type TlsError,
+} from "./errors.js";
 import { createId } from "./utils.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
 import {
@@ -187,6 +212,8 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public cipherSuite: CipherSuite = "TLS_AES_128_GCM_SHA256";
     public protocolVersion: ProtocolVersion = TLS_1_3;
     public alpnProtocol?: string;
+    /** True when the server accepted this connection's PSK offer (resumption). */
+    public sessionReused = false;
     /** The peer's leaf certificate, once the handshake has validated it. */
     public peerCertificate?: Certificate;
 
@@ -197,6 +224,8 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     private readonly profile!: ClientHelloConfig;
     private readonly serverName!: string;
     private readonly trustAnchors: readonly Uint8Array[] = [];
+    /** Caller-supplied resumption ticket offered in the ClientHello, if any. */
+    private readonly resumptionTicket: TlsResumptionTicket | undefined;
     /** Time source — the canonical contracts Clock (defaults to systemClock). Injected via TlsOptions.clock. */
     private readonly clock: Clock;
     /** Cryptographic provider, injected via the constructor (never defaulted). */
@@ -302,6 +331,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.transport = options.transport;
             this.serverName = options.serverName;
             this.trustAnchors = options.trustAnchors ?? [];
+            this.resumptionTicket = options.resumptionTicket;
             this.onDebug = options.onDebug;
 
             this.compression = options.compression;
@@ -705,6 +735,12 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     private async performHandshake(): Promise<void> {
         this.state = { state: "handshaking" };
         const now = Math.floor(this.clock.now() / 1000);
+        // The caller-supplied resumption offer (RFC 8446 §4.2.11): read the
+        // clock once, here in the orchestrator, so the driver stays pure.
+        const resumptionOffer =
+            this.resumptionTicket === undefined
+                ? undefined
+                : { ticket: this.resumptionTicket, nowMs: this.clock.now() };
         try {
             const outcome = await runClientHandshake(
                 this,
@@ -713,6 +749,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 this.trustAnchors,
                 (groups) => generateKeyShares(groups, this.crypto),
                 now,
+                resumptionOffer,
             );
             if (outcome.kind === "tls12") {
                 // The TLS 1.2 session is already live (the driver activated
@@ -818,6 +855,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * Map a typed TLS error to the appropriate alert description for sending
      * before connection teardown (RFC 8446 §6).
      *
+
      * Routing is by ERROR CLASS first (each TLS 1.2 class carries its
      * BoringSSL SSL_AD_* alert — see the class docs in errors.ts), then
      * framing errors carry their own IANA alert (record_overflow 22 /
@@ -847,6 +885,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *   failed AEAD authentication (tamper/replay)
      * - `record_overflow` (22): Tls12RecordOverflowError — a TLS 1.2 record
      *   beyond the RFC 5246 §6.2.1 limits
+
+
+
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decode_error` (50): Tls12ServerHelloDecodeError (malformed TLS 1.2
      *   ServerHello/extension structure), Tls13ServerHelloDecodeError
@@ -867,6 +908,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             return cause.alertDescription;
         }
         if (cause instanceof TlsHandshakeError) {
+
             // TLS 1.2 typed errors route by CLASS, BEFORE the legacy
             // message-substring fallback: BoringSSL picks the alert from the
             // failure reason (SSL_R_* → SSL_AD_*, sent from
@@ -954,6 +996,11 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // Legacy substring markers: the TLS 1.3 downgrade sentinel and the
             // untyped illegal-parameter messages keep their historical
             // routing, but never override a typed class above.
+            if (cause instanceof TlsPskSelectionError) {
+                // The PSK selection failure carries its own BoringSSL alert
+                // (0.4.25: the rejection reason → alert table in the class).
+                return cause.alert;
+            }
             const message = cause.cause?.message ?? "";
             if (message.includes("downgrade") || message.includes("illegal")) {
                 return AlertDescription.ILLEGAL_PARAMETER;

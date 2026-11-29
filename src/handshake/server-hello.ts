@@ -12,8 +12,8 @@
  */
 
 import type { CipherSuite, ProtocolVersion } from "../types.js";
-import { Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError } from "../errors.js";
-import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
+import { AlertDescription, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError, TlsPskSelectionError } from "../errors.js";
+import { ExtensionType, findExtension, parseExtensions, type TlsExtension } from "../extensions/extensions.js";
 import { assertCipherSuiteOffered, assertVersionSupported } from "../crypto/keySchedule.js";
 import { constantTimeEqual } from "../utils.js";
 import type { ServerHello } from "./handshake-types.js";
@@ -213,9 +213,21 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
     expect(extensionsLen);
     const extensions = buf.subarray(extensionsStart, o + extensionsLen);
 
-    const selectedVersion = negotiateVersion(extensions, offered.supportedVersions);
+    const parsedExtensions = parseExtensions(extensions);
+    const selectedVersion = negotiateVersion(parsedExtensions, offered.supportedVersions);
+    const selectedIdentity = parseSelectedIdentity(parsedExtensions);
 
-    return { protocolVersion, random, sessionId, cipherSuite, compressionMethod, selectedVersion, extensions };
+    void protocolVersion;
+    return {
+        protocolVersion,
+        random,
+        sessionId,
+        cipherSuite,
+        compressionMethod,
+        selectedVersion,
+        extensions,
+        ...(selectedIdentity === undefined ? {} : { selectedIdentity }),
+    };
 }
 
 /**
@@ -223,8 +235,7 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
  * extension (RFC 8446 §4.2.1) and validate it. The server's extension body is a
  * single uint16 — the one version it selected from our offered list.
  */
-function negotiateVersion(extensionsRaw: Uint8Array, offered: readonly ProtocolVersion[]): ProtocolVersion {
-    const extensions = parseExtensions(extensionsRaw);
+function negotiateVersion(extensions: readonly TlsExtension[], offered: readonly ProtocolVersion[]): ProtocolVersion {
     const sv = findExtension(extensions, ExtensionType.SUPPORTED_VERSIONS);
     if (sv === undefined) {
         throw new TlsHandshakeError("server_hello", {
@@ -247,4 +258,33 @@ function negotiateVersion(extensionsRaw: Uint8Array, offered: readonly ProtocolV
     const selected = selectVersion(wire, offered);
     assertVersionSupported(selected);
     return selected;
+}
+
+/**
+ * Extract the `selected_identity` uint16 from the pre_shared_key extension
+ * (RFC 8446 §4.2.11), or undefined when the server did not send it. A
+ * present-but-malformed body (anything other than exactly two bytes) is the
+ * "malformed" acceptance failure — decode_error, matching BoringSSL's
+ * CBS_get_u16/CBS_len==0 gate (ssl/extensions.cc `ext_..._parse_serverhello`).
+ * The semantic rules over a well-formed selection live in
+ * `session/psk-accept.ts`.
+ */
+function parseSelectedIdentity(extensions: readonly TlsExtension[]): number | undefined {
+    const psk = findExtension(extensions, ExtensionType.PRE_SHARED_KEY);
+    if (psk === undefined) {
+        return undefined;
+    }
+    if (psk.data.length !== 2) {
+        throw new TlsPskSelectionError(
+            "malformed",
+            `pre_shared_key extension body must be exactly 2 bytes (selected_identity u16), got ${psk.data.length}`,
+            AlertDescription.DECODE_ERROR,
+        );
+    }
+    const hi = psk.data[0];
+    const lo = psk.data[1];
+    if (hi === undefined || lo === undefined) {
+        throw new TlsPskSelectionError("malformed", "pre_shared_key extension body truncated", AlertDescription.DECODE_ERROR);
+    }
+    return (hi << 8) | lo;
 }

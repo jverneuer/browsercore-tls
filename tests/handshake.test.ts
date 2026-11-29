@@ -65,7 +65,7 @@ describe("recordServerHello + completeHandshake", () => {
     };
 
     it("recordServerHello attaches the ServerHello and transitions the phase", () => {
-        const phase = recordServerHello({ phase: "client_hello_sent" }, hello);
+        const phase = recordServerHello({ phase: "client_hello_sent" }, hello, false);
         expect(phase.phase).toBe("server_hello_received");
         if (phase.phase === "server_hello_received") {
             expect(phase.serverHello).toBe(hello);
@@ -89,7 +89,7 @@ describe("advanceHandshake state machine", () => {
         extensions: new Uint8Array(0),
     };
     const start: HandshakePhase = { phase: "client_hello_sent" };
-    const afterSh = recordServerHello(start, hello);
+    const afterSh = recordServerHello(start, hello, false);
 
     /** Assert a throw whose CAUSE message matches `re` (the outer message is generic). */
     const throwsCause = (re: RegExp, fn: () => void): void => {
