@@ -18,6 +18,7 @@ import {
     buildClientFinishedMessage,
     readEncryptedHandshakeMessage,
     splitHandshakeMessages,
+    HandshakeMessageReassembler,
     certificateVerifySignedContent,
     verifyCertificateVerify,
 } from "../src/connection/handshake-messages.js";
@@ -542,7 +543,7 @@ describe("readEncryptedHandshakeMessage", () => {
         whole.set(body, 4);
 
         const record = encryptHandshakeRecord(whole, 0);
-        const result = await readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto);
+        const result = await readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions");
         expect(result.whole).toEqual(whole);
         expect(result.body).toEqual(body);
         expect(result.readBuffer.length).toBe(0);
@@ -552,7 +553,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const header = serializeRecordHeader(ContentType.HANDSHAKE, 4);
         const buf = concatBytes(header, new Uint8Array(4));
         await expect(
-            readEncryptedHandshakeMessage(buf, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto),
+            readEncryptedHandshakeMessage(buf, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -565,7 +566,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const nonce = xorNonce(HS_TRAFFIC.iv, 0);
         const ciphertext = encryptRecord(plaintext, HS_TRAFFIC.key, nonce, header, "AES-128-GCM", crypto);
         await expect(
-            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto),
+            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -575,7 +576,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const nonce = xorNonce(HS_TRAFFIC.iv, 0);
         const ciphertext = encryptRecord(zeros, HS_TRAFFIC.key, nonce, header, "AES-128-GCM", crypto);
         await expect(
-            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto),
+            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -584,7 +585,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const record = encryptHandshakeRecord(whole, 0);
         const wrong = { key: new Uint8Array(16).fill(0x00), iv: HS_TRAFFIC.iv };
         await expect(
-            readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", wrong, 0, crypto),
+            readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", wrong, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsDecryptError);
     });
 });

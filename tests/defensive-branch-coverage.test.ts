@@ -8,7 +8,8 @@
  * Branches covered:
  * - record-layer.ts:109 — readRawRecord: header.raw[0] === undefined (empty raw)
  * - handshake-driver.ts:248 — second ServerHello after HRR is not HANDSHAKE type
- * - handshake-driver.ts:377 — decrypted record contained no handshake messages
+ * - an empty handshake record between ServerHello and the flight (BoringSSL
+ *   tolerance, ssl/tls_record.cc:34/:232-243)
  * - handshake-driver.ts:420 — CertificateVerify received before Certificate consumed
  * - handshake-driver.ts:433 — server sends CompressedCertificate (type 25) instead of Certificate
  * - handshake-driver.ts:168 — profile keyShareGroups yields no supported key shares
@@ -20,14 +21,13 @@ import { createTestCryptoProvider, createMockEventProvider } from "./test-helper
 import { FakeTransport } from "./fake-transport.js";
 import { connectTls } from "../src/tls.js";
 import { TlsHandshakeError, TlsDecryptError } from "../src/errors.js";
-import { ContentType, serializeRecordHeader, encryptRecord } from "../src/record/record.js";
+import { ContentType } from "../src/record/record.js";
 import { TLS_1_3 } from "../src/types.js";
 import type { ClientHelloConfig } from "../src/types.js";
 import type { ParsedCertificate } from "../src/certificates/certificates.js";
 import { TlsServerSim } from "./server-sim.js";
-import { readRawRecord, xorNonce, AEAD_TAG_LENGTH } from "../src/connection/record-layer.js";
+import { readRawRecord } from "../src/connection/record-layer.js";
 import * as handshakeMessages from "../src/connection/handshake-messages.js";
-import * as keySchedule from "../src/crypto/keySchedule.js";
 
 const crypto = createTestCryptoProvider();
 
@@ -120,79 +120,44 @@ describe("runHandshake — non-handshake record for real ServerHello after HRR",
 });
 
 // ---------------------------------------------------------------------------
-// handshake-driver.ts:377 — decrypted record with no handshake messages
+// Empty handshake record between ServerHello and the encrypted flight
 // ---------------------------------------------------------------------------
 
-/**
- * Spy on deriveTrafficSecrets to capture the server handshake traffic key/iv.
- * The server simulator calls deriveTrafficSecrets for its server-side traffic
- * during onClientHello — before the client derives its own. So the FIRST call
- * captured by the spy is the server's traffic key, which we reuse to encrypt a
- * custom record whose plaintext is just the inner content type byte.
- */
-function captureServerTraffic(): {
-    spy: ReturnType<typeof vi.spyOn>;
-    get: () => { key: Uint8Array; iv: Uint8Array } | undefined;
-} {
-    const orig = keySchedule.deriveTrafficSecrets;
-    let captured: { key: Uint8Array; iv: Uint8Array } | undefined;
-    const spy = vi.spyOn(keySchedule, "deriveTrafficSecrets");
-    spy.mockImplementation((...args: Parameters<typeof orig>) => {
-        const result = orig(...args);
-        if (captured === undefined) captured = result;
-        return result;
-    });
-    return { spy, get: () => captured };
-}
-
 describe("runHandshake — decrypted record with no handshake messages", () => {
-    it("throws when the decrypted record contains no handshake messages", async () => {
-        const { spy, get: getTraffic } = captureServerTraffic();
-
-        const sim = new TlsServerSim();
+    it("skips an empty handshake record and completes the handshake (BoringSSL tolerance)", async () => {
+        // RFC 8446 §5.1 forbids SENDING zero-length handshake fragments, but
+        // BoringSSL tolerates receiving them: the record layer counts empty
+        // records (kMaxEmptyRecords = 32, ssl/tls_record.cc:34/:232-243) and
+        // otherwise returns them to the caller, where an empty body appended
+        // to the handshake buffer is a no-op. The client therefore skips the
+        // empty record, keeps the reassembly buffer untouched, and completes
+        // the handshake with the flight that follows.
+        const sim = new TlsServerSim({
+            flightSplitter: (flight) => [new Uint8Array(0), ...flight],
+        });
         const transport = new FakeTransport();
 
-        // Override write: trigger the sim (which populates the spy's captured
-        // traffic key via deriveTrafficSecrets), then replace the encrypted
-        // flight with a single record whose plaintext is just [22] (HANDSHAKE
-        // inner content type byte). After AEAD decryption + inner-type stripping,
-        // the content is empty → splitHandshakeMessages returns [].
+        // Override write: trigger the sim, then queue its flight (ServerHello
+        // + empty encrypted record + EE/Cert/CV/Finished).
         transport.write = async (data: Uint8Array): Promise<void> => {
-            transport.written.push(data);
+            await FakeTransport.prototype.write.call(transport, data);
             if (data.length > 0 && data[0] === ContentType.HANDSHAKE) {
                 sim.onClientHello(data);
-                const traffic = getTraffic();
-                if (traffic !== undefined) {
-                    const shRecord = sim.responses[0]!;
-                    const plaintext = new Uint8Array([ContentType.HANDSHAKE]);
-                    const header = serializeRecordHeader(
-                        ContentType.APPLICATION_DATA,
-                        plaintext.length + AEAD_TAG_LENGTH,
-                    );
-                    const nonce = xorNonce(traffic.iv, 0);
-                    const ciphertext = encryptRecord(
-                        plaintext, traffic.key, nonce, header, "AES-128-GCM", crypto,
-                    );
-                    const emptyRecord = new Uint8Array(header.length + ciphertext.length);
-                    emptyRecord.set(header, 0);
-                    emptyRecord.set(ciphertext, header.length);
-                    transport.readQueue.push(shRecord);
-                    transport.readQueue.push(emptyRecord);
+                for (const resp of sim.responses) {
+                    transport.readQueue.push(resp);
                 }
             }
         };
 
-        await expect(
-            connectTls({
-                transport,
-                crypto,
-                serverName: "example.com",
-                profile: PROFILE,
-                events: createMockEventProvider(),
-            }),
-        ).rejects.toThrow(/no handshake messages/);
-
-        spy.mockRestore();
+        const conn = await connectTls({
+            transport,
+            crypto,
+            serverName: "example.com",
+            profile: PROFILE,
+            events: createMockEventProvider(),
+        });
+        expect(conn.state.state).toBe("open");
+        expect(conn.peerCertificate).toBeDefined();
     });
 });
 

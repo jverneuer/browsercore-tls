@@ -154,6 +154,42 @@ export interface ServerOptions {
         /** Scheme used to sign the CertificateVerify message. */
         readonly certificateVerifyScheme: SignatureScheme;
     };
+    /**
+     * Custom record packing for the encrypted flight (RFC 8446 §5.1). Receives
+     * the four flight messages [EncryptedExtensions, Certificate,
+     * CertificateVerify, Finished] and returns the record CONTENTS to send:
+     * each entry becomes one encrypted APPLICATION_DATA record (sequence
+     * numbers 0..n-1), and entries may be arbitrary byte slices — a message
+     * split mid-header, an empty record, or coalesced messages. Overrides
+     * `recordPacking` when set. Exercised by the fragmentation tests in
+     * handshake-reassembly.test.ts against the client's reassembly buffer.
+     */
+    flightSplitter?: (flight: readonly [Uint8Array, Uint8Array, Uint8Array, Uint8Array]) => readonly Uint8Array[];
+}
+
+/**
+ * Everything the sim built for the most recent flight, exposed so tests can
+ * verify the client's transcript byte-for-byte against the message stream the
+ * sim actually produced (the reassembly invariant: fragmentation changes only
+ * record packing, never the handshake stream the transcript hashes).
+ */
+export interface SimFlight {
+    /** The ClientHello handshake message the sim received. */
+    readonly clientHello: Uint8Array;
+    /** The ServerHello handshake message the sim sent. */
+    readonly serverHello: Uint8Array;
+    /** The transcript entries preceding the encrypted flight (post-HRR this
+     *  includes the synthetic message_hash + HRR + ClientHello_2). */
+    readonly helloTranscript: readonly Uint8Array[];
+    readonly encryptedExtensions: Uint8Array;
+    readonly certificate: Uint8Array;
+    readonly certificateVerify: Uint8Array;
+    readonly finished: Uint8Array;
+    /** Handshake traffic secrets the sim derived (both directions). */
+    readonly clientTrafficSecret: Uint8Array;
+    readonly serverTrafficSecret: Uint8Array;
+    /** The master secret the sim derived (input to the application secrets). */
+    readonly masterSecret: Uint8Array;
 }
 
 /**
@@ -204,6 +240,8 @@ export class TlsServerSim {
     /** PEM-encoded ECDSA P-256 private key matching the leaf certificate. */
     private leafPrivateKeyPem: string;
     public responses: Uint8Array[] = [];
+    /** The most recent flight's messages + secrets (see {@link SimFlight}). */
+    public lastFlight: SimFlight | undefined;
     private clientKeySharePub: Uint8Array | undefined;
     private readonly opts: ServerOptions;
     private readonly x25519Backend: X25519Backend | undefined;
@@ -580,7 +618,7 @@ export class TlsServerSim {
             helloTranscript = [clientHelloMsg, serverHelloMsg];
         }
         const helloHash = transcriptHash(helloTranscript, "SHA-256", crypto);
-        const { clientTrafficSecret, serverTrafficSecret } =
+        const { masterSecret, clientTrafficSecret, serverTrafficSecret } =
             deriveHandshakeTrafficSecrets(sharedSecret, helloHash, cipherSuite, crypto);
         const serverHsTraffic = deriveTrafficSecrets(serverTrafficSecret, cipherSuite, "SHA-256", crypto);
 
@@ -607,12 +645,36 @@ export class TlsServerSim {
         const transcriptBeforeFinished = [...transcriptBeforeCertVerify, cv];
         const fin = this.buildFinishedMessage(serverTrafficSecret, transcriptBeforeFinished);
 
+        // Expose the flight so tests can verify the client's transcript (and
+        // the secrets derived from it) byte-for-byte against the unfragmented
+        // message stream the sim produced.
+        this.lastFlight = {
+            clientHello: clientHelloMsg,
+            serverHello: serverHelloMsg,
+            helloTranscript,
+            encryptedExtensions: ee,
+            certificate: cert,
+            certificateVerify: cv,
+            finished: fin,
+            clientTrafficSecret,
+            serverTrafficSecret,
+            masterSecret,
+        };
+
         // Encrypt the server flight under the server handshake key. RFC 8446
         // §5.1 permits coalescing multiple handshake messages into a single
-        // record; real servers (Cloudflare, nginx, OpenSSL) commonly do so.
+        // record AND fragmenting one message across several records; real
+        // servers do both (Cloudflare/nginx coalesce, Meta's edge fragments).
         const packing = this.opts.recordPacking ?? "separate";
         let encrypted: Uint8Array[];
-        if (packing === "coalesced") {
+        if (this.opts.flightSplitter !== undefined) {
+            encrypted = [];
+            let seq = 0;
+            for (const content of this.opts.flightSplitter([ee, cert, cv, fin])) {
+                encrypted.push(this.encryptHandshakeRecord(content, serverHsTraffic, seq));
+                seq++;
+            }
+        } else if (packing === "coalesced") {
             encrypted = [
                 this.encryptHandshakeRecord(concatBytes(ee, cert, cv, fin), serverHsTraffic, 0),
             ];
@@ -642,7 +704,5 @@ export class TlsServerSim {
         this.responses = this.opts.sendCcs
             ? [shRecord, ccsRecord, ...encrypted]
             : [shRecord, ...encrypted];
-        // Reference unused values to satisfy strict linters under esbuild.
-        void clientTrafficSecret;
     }
 }

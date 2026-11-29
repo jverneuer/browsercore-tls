@@ -39,7 +39,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { TlsHandshakeError, TlsDecryptError, TlsHandshakeFramingError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -50,7 +50,7 @@ import {
     readEncryptedRecord,
     writeEncryptedRecord,
     runHandshake,
-    splitHandshakeMessages,
+    HandshakeMessageReassembler,
     updateTrafficSecrets,
     type Certificate,
     type HandshakeContext,
@@ -237,6 +237,15 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     private appReadQueue: Uint8Array[] = [];
 
     /**
+     * Record-to-message reassembly buffer for POST-HANDSHAKE handshake records
+     * (NewSessionTicket, KeyUpdate, CertificateRequest — RFC 8446 §4.6). A
+     * post-handshake message may span several records (RFC 8446 §5.1); the
+     * buffer retains the trailing partial message between read() calls until
+     * the remaining records complete it.
+     */
+    private readonly postHandshakeReassembly = new HandshakeMessageReassembler();
+
+    /**
      * Injected event provider backend (decouples from node:events).
      *
      * Lifecycle events ("close", "error") are delegated to this provider, which
@@ -384,6 +393,17 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.readBuffer = readBuffer;
             this.serverAppSeq++;
             if (innerType === ContentType.APPLICATION_DATA) {
+                // RFC 8446 §5.1 / BoringSSL ssl/tls_record.cc:249-255: while a
+                // handshake message is still being reassembled, no other record
+                // type may interleave with it.
+                if (this.postHandshakeReassembly.bufferedLength > 0) {
+                    throw new TlsHandshakeFramingError(
+                        "application",
+                        AlertDescription.UNEXPECTED_MESSAGE,
+                        "application data record interleaved with an incomplete " +
+                            "post-handshake handshake message",
+                    );
+                }
                 return { payload: content };
             }
             // eslint-disable-next-line no-await-in-loop
@@ -582,6 +602,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * Map a typed TLS error to the appropriate alert description for sending
      * before connection teardown (RFC 8446 §6).
      *
+     * - framing errors carry their own IANA alert (record_overflow 52 /
+     *   illegal_parameter 47 / unexpected_message 10 / decode_error 50 — the
+     *   alerts BoringSSL sends for the same faults)
      * - `handshake_failure` (40): bad cipher suite / version negotiation
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decrypt_error` (51): signature verification or Finished verify_data mismatch
@@ -592,6 +615,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         // ensureTlsError wraps non-TlsError exceptions (TlsHandshakeError,
         // TlsDecryptError) in a TlsError with the original as .cause.
         const cause = error.cause;
+        if (cause instanceof TlsHandshakeFramingError) {
+            return cause.alertDescription;
+        }
         if (cause instanceof TlsHandshakeError) {
             const message = cause.cause?.message ?? "";
             if (message.includes("downgrade") || message.includes("illegal")) {
@@ -629,9 +655,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             return;
         }
         if (innerType === ContentType.HANDSHAKE) {
-            // Post-handshake handshake messages: KeyUpdate (RFC 8446 §4.6.3)
-            // rotates traffic keys; NewSessionTicket and others are ignored for now.
-            await this.handlePostHandshakeMessage(content);
+            // Post-handshake handshake messages (RFC 8446 §4.6): KeyUpdate
+            // rotates traffic keys; NewSessionTicket and others are stored or
+            // ignored. The record's content may hold a complete message, a
+            // fragment of one, or both (RFC 8446 §5.1) — feed the reassembly
+            // buffer and dispatch whatever became complete.
+            const messages = this.postHandshakeReassembly.feed(content, "application");
+            for (const msg of messages) {
+                const typeByte = msg[0];
+                if (typeByte === HandshakeType.KEY_UPDATE) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.handleKeyUpdate(msg.subarray(4));
+                } else if (typeByte === HandshakeType.NEW_SESSION_TICKET) {
+                    this.handleNewSessionTicket(msg.subarray(4));
+                }
+            }
             return;
         }
         // CHANGE_CIPHER_SPEC or APPLICATION_DATA inside an encrypted record:
@@ -639,24 +677,6 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         throw new TlsHandshakeError("application", {
             cause: new Error(`unexpected post-handshake record type ${innerType}`),
         });
-    }
-
-    /**
-     * Split a decrypted post-handshake handshake record into individual messages
-     * and dispatch each by type. KeyUpdate rotates traffic keys; NewSessionTicket
-     * is parsed and stored in the session cache for future resumption.
-     */
-    private async handlePostHandshakeMessage(content: Uint8Array): Promise<void> {
-        const messages = splitHandshakeMessages(content);
-        for (const msg of messages) {
-            const typeByte = msg[0];
-            if (typeByte === HandshakeType.KEY_UPDATE) {
-                // eslint-disable-next-line no-await-in-loop
-                await this.handleKeyUpdate(msg.subarray(4));
-            } else if (typeByte === HandshakeType.NEW_SESSION_TICKET) {
-                this.handleNewSessionTicket(msg.subarray(4));
-            }
-        }
     }
 
     /**

@@ -51,7 +51,7 @@ import {
     buildClientFinishedMessage,
     parseAlpnFromEncryptedExtensions,
     readEncryptedHandshakeMessage,
-    splitHandshakeMessages,
+    HandshakeMessageReassembler,
     validateCertificateChain,
     verifyCertificateVerify,
     expandCompressedCertificate,
@@ -368,11 +368,11 @@ export async function runHandshake(
  * verified against the transcript as it stood *before* the Finished message.
  *
  * RFC 8446 §5.1 permits a server to coalesce multiple handshake messages into a
- * single encrypted record. This function buffers messages from a decrypted
- * record and only reads + decrypts the next record when the buffer is drained,
- * so it works correctly whether the server sends one message per record (the
- * simple case) or packs the entire flight into a single record (the common case
- * for real TLS 1.3 servers like Cloudflare, nginx, and OpenSSL).
+ * single encrypted record AND to fragment one message across several records
+ * (the pattern real servers like Meta's edge produce whenever the flight does
+ * not fit the peer's record budget). The reassembly buffer retains the trailing
+ * partial message between records and only hands the driver complete messages,
+ * so the flight is consumed identically regardless of how the server packed it.
  */
 async function consumeServerFlight(
     ctx: HandshakeContext,
@@ -382,18 +382,20 @@ async function consumeServerFlight(
 ): Promise<void> {
     let phase: HandshakePhase = recordServerHello({ phase: "client_hello_sent" }, ctx.serverHello);
 
-    // Messages parsed from the current record but not yet consumed. The AEAD
-    // sequence number advances once per RECORD (not per message), because all
-    // messages in a coalesced record share the same nonce — so we only
-    // increment serverHsSeq when actually reading a new record.
+    // Reassembly state for this flight: trailing partial messages spanning a
+    // record boundary (RFC 8446 §5.1) plus messages already split off a record
+    // but not yet consumed. The AEAD sequence number advances once per RECORD
+    // (not per message), because all messages in a coalesced record share the
+    // same nonce — the reader returns the next sequence number after each read.
+    const reassembly = new HandshakeMessageReassembler();
     let pendingMessages: Uint8Array[] = [];
 
     /**
      * Return the next handshake message from the server, reading and decrypting
-     * a new record only when no buffered messages remain. This decouples
-     * "give me the next handshake message" (what the driver needs) from "read
-     * the next record" (the record-layer operation), bridging the gap that
-     * caused the coalesced-record stall.
+     * further records only when no buffered messages remain and the reassembly
+     * buffer holds an incomplete message. This decouples "give me the next
+     * handshake message" (what the driver needs) from "read the next record"
+     * (the record-layer operation).
      */
     async function nextHandshakeMessage(): Promise<{ whole: Uint8Array; body: Uint8Array }> {
         if (pendingMessages.length > 0) {
@@ -407,23 +409,17 @@ async function consumeServerFlight(
             }
             return { whole: msg, body: msg.subarray(4) };
         }
-        ctx.onDebug?.(`consumeServerFlight: reading encrypted record, seq=${ctx.serverHsSeq}`);
+        ctx.onDebug?.(`consumeServerFlight: reading encrypted record(s), seq=${ctx.serverHsSeq}`);
         const result = await readEncryptedHandshakeMessage(
             ctx.readBuffer, ctx.transport, ctx.aead, ctx.serverHsTraffic, ctx.serverHsSeq,
-            ctx.crypto, ctx.onDebug,
+            ctx.crypto, reassembly, ctx.currentPhase, ctx.onDebug,
         );
         ctx.readBuffer = result.readBuffer;
-        ctx.serverHsSeq++;
-        const messages = splitHandshakeMessages(result.whole);
-        ctx.onDebug?.(`consumeServerFlight: split into ${messages.length} handshake message(s)`);
-        const first = messages.shift();
-        if (first === undefined) {
-            throw new TlsHandshakeError("encrypted_extensions", {
-                cause: new Error("decrypted record contained no handshake messages"),
-            });
-        }
-        pendingMessages = messages;
-        return { whole: first, body: first.subarray(4) };
+        ctx.serverHsSeq = result.nextSeq;
+        pendingMessages = result.queued;
+        ctx.onDebug?.(`consumeServerFlight: got message (+${result.queued.length} queued, ` +
+            `${reassembly.bufferedLength} buffered bytes of the next message)`);
+        return { whole: result.whole, body: result.whole.subarray(4) };
     }
 
     // EncryptedExtensions.

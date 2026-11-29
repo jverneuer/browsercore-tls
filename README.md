@@ -434,9 +434,9 @@ connection.
 | `src/certificates/` | X.509 DER parse, hostname validation (RFC 6125), chain verification |
 | `src/extensions/` | Extension types, parsers, and wire encoders |
 | `src/connection/handshake-driver.ts` | Handshake choreography (what to send, what to read, when to derive) |
-| `src/connection/record-layer.ts` | TLS 1.3 inner-content-type wrapping, nonce XOR, record framing |
+| `src/connection/record-layer.ts` | TLS 1.3 inner-content-type stripping/wrapping, nonce XOR, record framing, record size limits |
 | `src/connection/key-exchange.ts` | (EC)DHE shared secret, transcript hash, server Finished verification, CertificateVerify verification |
-| `src/connection/handshake-messages.ts` | EncryptedExtensions/Certificate/Finished parsing, client Finished builder |
+| `src/connection/handshake-messages.ts` | EncryptedExtensions/Certificate/Finished parsing, handshake-message reassembly across records, client Finished builder |
 | `src/handshake/hello-retry-request.ts` | HelloRetryRequest detection (RFC 8446 §4.1.3 sentinel) and cookie handling |
 | `src/connection/lifecycle.ts` | Timeouts (with phase-attributed errors), alerts, state transitions, post-handshake record dispatch |
 | `src/session/session-cache.ts` | NewSessionTicket parsing, resumption-PSK derivation, per-server ticket store |
@@ -445,6 +445,31 @@ connection.
 Errors all carry a `kind` discriminator so callers can narrow and inspect
 without leaking backend specifics (`TlsHandshakeError(phase)`,
 `TlsDecryptError`, `TlsAlertError(level, description)`).
+
+## Handshake messages across records
+
+RFC 8446 §5.1 lets a sender coalesce several handshake messages into one
+record or fragment one message across several records; the client handles
+both everywhere it reads handshake messages — the server's encrypted flight
+and post-handshake messages (NewSessionTicket, KeyUpdate). A reassembly
+buffer (`HandshakeMessageReassembler` in `src/connection/handshake-messages.ts`)
+retains the trailing partial message between records, splices the next
+decrypted record onto it, and only ever hands complete messages to the parser,
+so the transcript hashes the reassembled stream byte-identically to a
+non-fragmented delivery. Every decrypted record consumes one AEAD sequence
+number; change_cipher_spec records are skipped anywhere in the handshake
+without consuming one. Empty handshake records are skipped, up to 32
+consecutive (BoringSSL `kMaxEmptyRecords`). The buffer is bounded: a message
+whose declared length exceeds 102 400 bytes — BoringSSL's
+`ssl_max_handshake_message_len` for a TLS 1.3 client — is rejected before its
+bytes are buffered, with the alerts BoringSSL sends for the same faults:
+`illegal_parameter` for the oversized message, `record_overflow` for records
+above the 16 704-byte ciphertext / 16 385-byte plaintext limits,
+`unexpected_message` for records interleaved with an incomplete handshake
+message, `decode_error` for a protected record whose outer type is not
+application_data. These faults throw `TlsHandshakeFramingError` (a
+`TlsHandshakeError` subclass) carrying the IANA alert description the
+connection sends before teardown.
 
 ## Time: the canonical Clock
 
