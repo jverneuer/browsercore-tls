@@ -12,7 +12,7 @@
 import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
 import type { TrafficSecrets } from "../types.js";
-import { Tls13WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
+import { Tls13CertificateVerifyDecodeError, Tls13WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord, readContentType } from "../record/record.js";
@@ -389,9 +389,11 @@ export function certificateVerifySignedContent(transcriptHashValue: Uint8Array):
  * The checks run in BoringSSL's order (tls13_process_certificate_verify,
  * ssl/tls13_both.cc:334-372):
  *
- * (a) GRAMMAR — `signature_scheme(2) || signature_length(2) || signature(N)`;
- *     BoringSSL answers a malformed body with SSL_R_DECODE_ERROR +
- *     SSL_AD_DECODE_ERROR and sends the decode_error alert.
+ * (a) GRAMMAR — `signature_scheme(2) || signature_length(2) || signature(N)`
+ *     with nothing trailing; BoringSSL answers a malformed body (truncation,
+ *     length overrun, trailing bytes) with SSL_R_DECODE_ERROR +
+ *     SSL_AD_DECODE_ERROR and sends the decode_error alert
+ *     (ssl/tls13_both.cc:343-349).
  * (b) SCHEME ACCEPTABILITY — the scheme must pass
  *     {@link certificateVerifySchemeAcceptable} (the shared
  *     peerHandshakeSignatureSchemeAcceptable rule for context
@@ -442,37 +444,54 @@ export function verifyCertificateVerify(
     provider: CryptoProvider,
     offeredSchemes: readonly SignatureScheme[],
 ): void {
-    // (a) Parse: signature_scheme(2) || signature_length(2) || signature(N).
+    // (a) Grammar: signature_scheme(2) || signature_length(2) || signature(N)
+    // with NOTHING trailing — every truncation, length overrun and trailing
+    // byte answers decode_error (tls13_process_certificate_verify,
+    // ssl/tls13_both.cc:343-349: `!CBS_get_u16 || !CBS_get_u16_length_prefixed
+    // || CBS_len(&body) != 0` → SSL_R_DECODE_ERROR + SSL_AD_DECODE_ERROR).
     if (body.length < 4) {
-        throw new TlsHandshakeError("certificate_verify", {
-            cause: new Error("CertificateVerify body too short for scheme + length fields"),
-        });
+        throw new Tls13CertificateVerifyDecodeError(
+            "CertificateVerify body too short for scheme + length fields",
+        );
     }
     const b0 = body[0];
     const b1 = body[1];
     const b2 = body[2];
     const b3 = body[3];
     if (b0 === undefined || b1 === undefined || b2 === undefined || b3 === undefined) {
-        throw new TlsHandshakeError("certificate_verify", {
-            cause: new Error("CertificateVerify body truncated"),
-        });
+        throw new Tls13CertificateVerifyDecodeError("CertificateVerify body truncated");
     }
     const schemeWire = (b0 << 8) | b1;
     const sigLen = (b2 << 8) | b3;
     const sigEnd = 4 + sigLen;
     if (sigEnd > body.length) {
-        throw new TlsHandshakeError("certificate_verify", {
-            cause: new Error("CertificateVerify signature length exceeds remaining body"),
-        });
+        throw new Tls13CertificateVerifyDecodeError(
+            "CertificateVerify signature length exceeds remaining body",
+        );
+    }
+    if (sigEnd !== body.length) {
+        // BoringSSL requires the body to be consumed exactly (CBS_len(&body)
+        // != 0 is the same decode_error branch) — trailing bytes after the
+        // signature are rejected, not tolerated.
+        throw new Tls13CertificateVerifyDecodeError(
+            `CertificateVerify carries ${body.length - sigEnd} trailing bytes after the signature`,
+        );
     }
     const signature = body.subarray(4, sigEnd);
 
     // Map the 2-byte wire scheme to the string name the crypto provider expects.
     const scheme = wireToSignatureSchemeName(schemeWire);
     if (scheme === undefined) {
-        throw new TlsHandshakeError("certificate_verify", {
-            cause: new Error(`unsupported signature scheme: 0x${schemeWire.toString(16)}`),
-        });
+        // An unregistered wire value has no signature algorithm: BoringSSL's
+        // get_signature_algorithm returns null, which makes
+        // ssl_pkey_supports_algorithm false, so the value fails
+        // tls12_check_peer_sigalg exactly like a registered-but-unacceptable
+        // scheme — SSL_R_WRONG_SIGNATURE_TYPE + illegal_parameter — not a
+        // decode error.
+        throw new Tls13WrongSignatureSchemeError(
+            schemeWire,
+            `CertificateVerify signature scheme wire value 0x${schemeWire.toString(16).padStart(4, "0")} is not in the IANA TLS SignatureScheme registry (BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg)`,
+        );
     }
 
     // (b) Offered-list + key/scheme compatibility (tls12_check_peer_sigalg,

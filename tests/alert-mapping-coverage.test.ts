@@ -38,6 +38,8 @@ import {
     Tls12UnexpectedMessageError,
     Tls12UnsupportedGroupError,
     Tls12WrongSignatureSchemeError,
+    Tls13CertificateVerifyDecodeError,
+    Tls13ServerHelloDecodeError,
     Tls13ServerHelloLegacyVersionError,
     Tls13WrongSignatureSchemeError,
     TlsError,
@@ -279,6 +281,26 @@ describe("errorToAlertDescription — TLS 1.2 classes route before legacy substr
         expect(handshakeError.message).not.toContain("downgrade");
         expect(handshakeError.phase).toBe("server_hello");
         expect(handshakeError.legacyVersionWire).toBe(0x0304);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.DECODE_ERROR);
+    });
+
+    it("maps Tls13CertificateVerifyDecodeError to DECODE_ERROR (50) — CertificateVerify grammar, tls13_both.cc:343-349", () => {
+        const handshakeError = new Tls13CertificateVerifyDecodeError(
+            "CertificateVerify carries 3 trailing bytes after the signature",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("certificate_verify");
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.DECODE_ERROR);
+    });
+
+    it("maps Tls13ServerHelloDecodeError to DECODE_ERROR (50) — ssl_parse_server_hello truncation", () => {
+        const handshakeError = new Tls13ServerHelloDecodeError(
+            "ServerHello truncated at offset 41 (need 2, have 0)",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("server_hello");
         expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.DECODE_ERROR);
     });
 

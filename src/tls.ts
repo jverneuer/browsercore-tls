@@ -40,7 +40,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13CertificateVerifyDecodeError, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, MAX_PLAINTEXT_FRAGMENT, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -731,9 +731,12 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *   server flight message out of sequence, or a required one missing
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decode_error` (50): Tls12ServerHelloDecodeError (malformed TLS 1.2
-     *   ServerHello/extension structure), Tls13ServerHelloLegacyVersionError
-     *   (a TLS 1.3 ServerHello whose legacy_version is not 0x0303) and
-     *   malformed TLS 1.2 CertificateRequest
+     *   ServerHello/extension structure), Tls13ServerHelloDecodeError
+     *   (truncated TLS 1.3 ServerHello), Tls13ServerHelloLegacyVersionError
+     *   (a TLS 1.3 ServerHello whose legacy_version is not 0x0303),
+     *   Tls13CertificateVerifyDecodeError (CertificateVerify grammar:
+     *   truncation, length overrun, trailing bytes) and malformed TLS 1.2
+     *   CertificateRequest
      * - `handshake_failure` (40): bad cipher suite / version negotiation and
      *   the remaining handshake failures
      * - `internal_error` (80): anything not covered above
@@ -775,13 +778,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // ssl_check_message_type and the ServerHelloDone excess check).
                 return AlertDescription.UNEXPECTED_MESSAGE;
             }
-            if (cause instanceof Tls12ServerHelloDecodeError || cause instanceof Tls13ServerHelloLegacyVersionError) {
+            if (
+                cause instanceof Tls12ServerHelloDecodeError
+                || cause instanceof Tls13ServerHelloDecodeError
+                || cause instanceof Tls13ServerHelloLegacyVersionError
+                || cause instanceof Tls13CertificateVerifyDecodeError
+            ) {
                 // SSL_R_DECODE_ERROR → SSL_AD_DECODE_ERROR (the ServerHello
                 // grammar reader ssl_parse_server_hello:547-566 and the
                 // extension scanner's duplicate/structure checks,
-                // ssl/extensions.cc:4121-4137; the TLS 1.3 re-parse's
-                // legacy_version gate, parse_server_hello_tls13
-                // ssl/tls13_client.cc:121-131).
+                // ssl/extensions.cc:4121-4137); the TLS 1.3 re-parse's
+                // legacy_version gate (parse_server_hello_tls13,
+                // ssl/tls13_client.cc:121-131) and grammar truncation guards
+                // (ssl_parse_server_hello); and the TLS 1.3 CertificateVerify
+                // grammar (ssl/tls13_both.cc:343-349 — truncation, length
+                // overrun, trailing bytes).
                 return AlertDescription.DECODE_ERROR;
             }
             if (

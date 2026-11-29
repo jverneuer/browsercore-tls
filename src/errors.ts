@@ -672,6 +672,61 @@ export class Tls12UnexpectedMessageError extends TlsHandshakeError {
     }
 }
 
+/**
+ * The CertificateVerify message body was not the wire grammar BoringSSL's TLS
+ * 1.3 client parses — `signature_scheme(2) || signature_length(2) ||
+ * signature(N)` with NOTHING trailing:
+ *
+ * ```
+ * if (!CBS_get_u16(&body, &signature_algorithm) ||        //
+ *     !CBS_get_u16_length_prefixed(&body, &signature) ||  //
+ *     CBS_len(&body) != 0) {
+ *   OPENSSL_PUT_ERROR(SSL, SSL_R_DECODE_ERROR);
+ *   ssl_send_alert(ssl, SSL3_AL_FATAL, SSL_AD_DECODE_ERROR);
+ *   return false;
+ * }
+ * ```
+ * (tls13_process_certificate_verify, ssl/tls13_both.cc:343-349) — every
+ * truncation, length overrun and trailing byte is decode_error (50), NOT the
+ * decrypt_error the phase routing would send for an untyped failure, and not
+ * the tolerated-trailing-bytes behavior of a bare subarray slice.
+ *
+ * WHY a dedicated class: the error-to-alert mapping routes by class identity
+ * BEFORE the phase fallback, so this error sends decode_error by TYPE. The
+ * scheme/key rejection and the bad signature have their own dispositions
+ * (illegal_parameter / decrypt_error) and their own classes. A subclass of
+ * {@link TlsHandshakeError} with phase fixed to "certificate_verify".
+ */
+export class Tls13CertificateVerifyDecodeError extends TlsHandshakeError {
+    constructor(message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("certificate_verify", { cause });
+        this.name = "Tls13CertificateVerifyDecodeError";
+    }
+}
+
+/**
+ * The ServerHello body a TLS 1.3-shaped parser was reading was TRUNCATED —
+ * a field that ran past the end of the message (BoringSSL's ServerHello
+ * grammar reader answers every truncated CBS read with
+ * `OPENSSL_PUT_ERROR(SSL, SSL_R_DECODE_ERROR)` +
+ * `ssl_send_alert(ssl, SSL3_AL_FATAL, SSL_AD_DECODE_ERROR)`,
+ * ssl_parse_server_hello, ssl/handshake_client.cc). decode_error (50), not
+ * the handshake_failure the untyped phase fallback would send.
+ *
+ * The legacy_version rule has its own class
+ * ({@link Tls13ServerHelloLegacyVersionError}); this class covers the
+ * grammar's truncation guards. A subclass of {@link TlsHandshakeError} with
+ * phase fixed to "server_hello".
+ */
+export class Tls13ServerHelloDecodeError extends TlsHandshakeError {
+    constructor(message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super("server_hello", { cause });
+        this.name = "Tls13ServerHelloDecodeError";
+    }
+}
+
 export function ensureTlsError(e: unknown): TlsError {
     if (e instanceof TlsError) {
         return e;

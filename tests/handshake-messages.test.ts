@@ -24,7 +24,7 @@ import {
 import { xorNonce } from "../src/connection/record-layer.js";
 import { ContentType, encryptRecord, serializeRecordHeader } from "../src/record/record.js";
 import { ExtensionType } from "../src/extensions/extensions.js";
-import { Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError } from "../src/errors.js";
+import { Tls13CertificateVerifyDecodeError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError } from "../src/errors.js";
 import type { SignatureScheme } from "../src/types.js";
 import { FakeTransport } from "./fake-transport.js";
 
@@ -548,28 +548,59 @@ describe("verifyCertificateVerify", () => {
         ).toThrow(TlsHandshakeError);
     });
 
-    it("rejects an unsupported signature scheme wire code", () => {
+    it("rejects an unsupported signature scheme wire code with the wrong-scheme class (illegal_parameter)", () => {
         const spki = new Uint8Array(91).fill(0x00);
         // scheme = 0xFFFF (unallocated), sig_len = 1, sig = [0x00].
         const body = new Uint8Array([0xff, 0xff, 0x00, 0x01, 0x00]);
-        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow(TlsHandshakeError);
+        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow(Tls13WrongSignatureSchemeError);
         try {
             verifyCertificateVerify(body, spki, [], "SHA-256", crypto, []);
         } catch (e) {
-            expect((e as TlsHandshakeError).cause?.message).toMatch(/unsupported signature scheme/);
+            expect((e as Tls13WrongSignatureSchemeError).cause?.message).toMatch(/not in the IANA TLS SignatureScheme registry/);
         }
     });
 
-    it("rejects a body shorter than 4 bytes", () => {
+    it("rejects a body shorter than 4 bytes with the grammar decode class (tls13_both.cc:343-349)", () => {
         const spki = new Uint8Array(91).fill(0x00);
-        expect(() => verifyCertificateVerify(new Uint8Array(2), spki, [], "SHA-256", crypto, [])).toThrow(TlsHandshakeError);
+        expect(() => verifyCertificateVerify(new Uint8Array(2), spki, [], "SHA-256", crypto, [])).toThrow(Tls13CertificateVerifyDecodeError);
+        expect(() => verifyCertificateVerify(new Uint8Array(2), spki, [], "SHA-256", crypto, [])).toThrow(/too short for scheme/);
     });
 
-    it("rejects when the declared signature length exceeds the remaining body", () => {
+    it("rejects when the declared signature length exceeds the remaining body (grammar decode class)", () => {
         const spki = new Uint8Array(91).fill(0x00);
         // scheme = ecdsa_secp256r1_sha256, sig_len = 255, no signature bytes.
         const body = new Uint8Array([0x04, 0x03, 0x00, 0xff]);
-        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow(TlsHandshakeError);
+        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow(Tls13CertificateVerifyDecodeError);
+        expect(() => verifyCertificateVerify(body, spki, [], "SHA-256", crypto, [])).toThrow(/exceeds remaining body/);
+    });
+
+    it("rejects trailing bytes after the signature with the grammar decode class (CBS_len != 0)", async () => {
+        const ctx = setupCertVerify("SHA-256");
+        const signer = createSign("SHA256");
+        signer.update(Buffer.from(ctx.signedContent));
+        const signature = new Uint8Array(signer.sign({ key: ctx.privateKeyPem, dsaEncoding: "der" }));
+        // Valid signature, then two trailing bytes.
+        const body = concatBytes(buildCertVerifyBody(0x0403, signature), new Uint8Array([0xde, 0xad]));
+        const error = await Promise.resolve().then(() =>
+            verifyCertificateVerify(body, ctx.spki, ctx.transcript, "SHA-256", crypto, ["ecdsa_secp256r1_sha256"]),
+        ).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls13CertificateVerifyDecodeError);
+        expect((error as Tls13CertificateVerifyDecodeError).cause?.message).toMatch(/2 trailing bytes after the signature/);
+    });
+
+    it("rejects an unregistered wire scheme with the wrong-scheme class (illegal_parameter, not decode_error)", () => {
+        const spki = makeEcKey("P-256").spki;
+        // 0xFEFE is not in the IANA registry: BoringSSL's get_signature_algorithm
+        // returns null → ssl_pkey_supports_algorithm false → the value fails
+        // tls12_check_peer_sigalg with SSL_R_WRONG_SIGNATURE_TYPE + illegal_parameter.
+        const body = new Uint8Array([0xfe, 0xfe, 0x00, 0x01, 0x00]);
+        try {
+            verifyCertificateVerify(body, spki, [], "SHA-256", crypto, ["ecdsa_secp256r1_sha256"]);
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(Tls13WrongSignatureSchemeError);
+            expect((e as Tls13WrongSignatureSchemeError).schemeWire).toBe(0xfefe);
+        }
     });
 
     // Exhaustive coverage of every wireToSignatureSchemeName case arm. Each

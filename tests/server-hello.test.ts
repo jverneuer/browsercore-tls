@@ -11,7 +11,7 @@
 
 import { describe, it, expect } from "vitest";
 import { parseServerHello, type ServerHelloValidation } from "../src/handshake/server-hello.js";
-import { Tls13ServerHelloLegacyVersionError, TlsHandshakeError } from "../src/errors.js";
+import { Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError } from "../src/errors.js";
 import { ExtensionType } from "../src/extensions/extensions.js";
 import { TLS_1_3 } from "../src/types.js";
 
@@ -105,15 +105,18 @@ describe("parseServerHello happy path", () => {
 });
 
 describe("parseServerHello truncation guard (expect)", () => {
-    it("throws TlsHandshakeError when the body is truncated before the fixed prefix", () => {
+    it("throws the grammar decode class when the body is truncated before the fixed prefix", () => {
         // The very first expect() guards 2 (version) + 32 (random) + 1 (sid len).
+        // BoringSSL's ServerHello grammar reader answers every truncated CBS
+        // read with SSL_R_DECODE_ERROR + SSL_AD_DECODE_ERROR — decode_error
+        // (50), not the handshake_failure a bare phase error would route to.
         const body = new Uint8Array(2 + 32); // missing the session-id length byte
         try {
             parseServerHello(body, OFFERED);
             expect.unreachable("expected a throw");
         } catch (e) {
-            const err = e as TlsHandshakeError;
-            expect(err).toBeInstanceOf(TlsHandshakeError);
+            const err = e as Tls13ServerHelloDecodeError;
+            expect(err).toBeInstanceOf(Tls13ServerHelloDecodeError);
             expect(err.phase).toBe("server_hello");
             expect(err.cause?.message).toMatch(/truncated/);
         }

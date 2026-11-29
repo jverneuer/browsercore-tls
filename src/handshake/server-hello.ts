@@ -12,7 +12,7 @@
  */
 
 import type { CipherSuite, ProtocolVersion } from "../types.js";
-import { Tls13ServerHelloLegacyVersionError, TlsHandshakeError } from "../errors.js";
+import { Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { assertCipherSuiteOffered, assertVersionSupported } from "../crypto/keySchedule.js";
 import { constantTimeEqual } from "../utils.js";
@@ -145,18 +145,19 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
     let o = 0;
     const expect = (n: number): void => {
         if (o + n > buf.length) {
-            throw new TlsHandshakeError("server_hello", {
-                cause: new Error(`ServerHello truncated at offset ${o} (need ${n}, have ${buf.length - o})`),
-            });
+            // BoringSSL's ServerHello grammar reader answers every truncated
+            // CBS read with SSL_R_DECODE_ERROR + SSL_AD_DECODE_ERROR
+            // (ssl_parse_server_hello, ssl/handshake_client.cc).
+            throw new Tls13ServerHelloDecodeError(
+                `ServerHello truncated at offset ${o} (need ${n}, have ${buf.length - o})`,
+            );
         }
     };
     const readByte = (): number => {
         expect(1);
         const byte = buf[o];
         if (byte === undefined) {
-            throw new TlsHandshakeError("server_hello", {
-                cause: new Error(`ServerHello byte truncated at offset ${o}`),
-            });
+            throw new Tls13ServerHelloDecodeError(`ServerHello byte truncated at offset ${o}`);
         }
         o++;
         return byte;
