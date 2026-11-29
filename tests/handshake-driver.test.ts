@@ -220,7 +220,7 @@ describe("connectTls full handshake (runHandshake)", () => {
         // BoringSSL ssl/extensions.cc ssl_check_serverhello_tlsext (pin
         // 0a0009998fa180695f3e2071805dc03c9a5f3124): an application_settings
         // ack with no negotiated ALPN is SSL_R_NEGOTIATED_ALPS_WITHOUT_ALPN →
-        // fatal illegal_parameter (ssl/extensions.cc:4223-4226).
+        // fatal illegal_parameter (ssl/extensions.cc:4221-4224).
         const sim = new TlsServerSim({ alpsCodepoint: 17613 });
         const transport = new HandshakeTransport(sim);
         try {
@@ -245,7 +245,7 @@ describe("connectTls full handshake (runHandshake)", () => {
         // negotiated ALPN protocol must be one the ClientHello advertised
         // INSIDE application_settings — for this client exactly "h2"
         // (SSL_R_INVALID_ALPN_PROTOCOL → fatal illegal_parameter,
-        // ssl/extensions.cc:4229-4236). The sim negotiates http/1.1.
+        // ssl/extensions.cc:4228-4234). The sim negotiates http/1.1.
         const sim = new TlsServerSim({ alpn: "http/1.1", alpsCodepoint: 17613 });
         const transport = new HandshakeTransport(sim);
         try {
@@ -269,7 +269,7 @@ describe("connectTls full handshake (runHandshake)", () => {
         // BoringSSL ssl/extensions.cc ssl_scan_serverhello_tlsext (pin
         // 0a0009998fa180695f3e2071805dc03c9a5f3124): an extension the client
         // never sent is rejected with SSL_AD_UNSUPPORTED_EXTENSION
-        // (ssl/extensions.cc:4147-4152). This profile's extension order lists
+        // (ssl/extensions.cc:4153-4158). This profile's extension order lists
         // no application_settings codepoint, so any ack is unsolicited.
         const sim = new TlsServerSim({ alpn: "h2", alpsCodepoint: 17613 });
         const transport = new HandshakeTransport(sim);
@@ -299,7 +299,7 @@ describe("connectTls full handshake (runHandshake)", () => {
         // application_settings codepoints (ssl/extensions.cc:3323-3326,
         // "Do nothing, we'll send the other codepoint"), so when a server acks
         // BOTH, exactly one ack is unsolicited and the scan loop rejects it
-        // with fatal unsupported_extension (110) (ssl/extensions.cc:4147-4152,
+        // with fatal unsupported_extension (110) (ssl/extensions.cc:4153-4158,
         // sent bits set only when bytes were written, ssl/extensions.cc:3920-3923;
         // the asserts in ext_alps_parse_serverhello_impl are compiled out in
         // release builds). Order-independent: whichever codepoint arrives, the

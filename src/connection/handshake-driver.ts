@@ -506,11 +506,11 @@ async function consumeServerFlight(
     //   the two was never sent by a BoringSSL client, so it is always
     //   unsolicited) is fatal unsupported_extension (110) — the
     //   `hs->extensions.sent` check in ssl_scan_serverhello_tlsext
-    //   (ssl/extensions.cc:4147-4152, bits set only when bytes were written,
+    //   (ssl/extensions.cc:4153-4158, bits set only when bytes were written,
     //   ssl/extensions.cc:3920-3923);
     // - an ack with no ALPN, or with a protocol outside the ClientHello's
     //   application_settings list ("h2"), is fatal illegal_parameter (47) —
-    //   ssl_check_serverhello_tlsext (ssl/extensions.cc:4221-4236,
+    //   ssl_check_serverhello_tlsext (ssl/extensions.cc:4219-4234,
     //   SSL_R_NEGOTIATED_ALPS_WITHOUT_ALPN / SSL_R_INVALID_ALPN_PROTOCOL);
     // - a single ack in EITHER codepoint is accepted (a 17513 ack works on a
     //   17613-offering client), but the client SENDS its own offered codepoint,

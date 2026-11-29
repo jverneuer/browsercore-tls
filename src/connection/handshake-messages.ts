@@ -66,7 +66,7 @@ export type AlpsCodepoint =
  * 0a0009998fa180695f3e2071805dc03c9a5f3124):
  *
  * - ack without a matching ClientHello offer → `unsupported_extension` (110)
- *   (ssl/extensions.cc:4147-4152, `ssl_scan_serverhello_tlsext`: an extension
+ *   (ssl/extensions.cc:4153-4158, `ssl_scan_serverhello_tlsext`: an extension
  *   the client never sent is rejected with SSL_AD_UNSUPPORTED_EXTENSION);
  * - a codepoint ack in BOTH codepoints → `unsupported_extension` (110):
  *   the BoringSSL client registers both codepoints (ssl/extensions.cc:3671-3684)
@@ -79,7 +79,7 @@ export type AlpsCodepoint =
  *   scan loop is the observable behavior;
  * - ack without ALPN, or with a protocol the ClientHello did not offer inside
  *   application_settings → `illegal_parameter` (47)
- *   (ssl/extensions.cc:4221-4236, `ssl_check_serverhello_tlsext`:
+ *   (ssl/extensions.cc:4219-4234, `ssl_check_serverhello_tlsext`:
  *   SSL_R_NEGOTIATED_ALPS_WITHOUT_ALPN / SSL_R_INVALID_ALPN_PROTOCOL, both
  *   SSL_AD_ILLEGAL_PARAMETER).
  */
@@ -135,10 +135,10 @@ export function offeredApplicationSettingsCodepoint(
  * - no ClientHello offer → fatal `unsupported_extension` (110);
  * - ack in BOTH codepoints → fatal `unsupported_extension` (110) — exactly one
  *   of the two was never sent by a BoringSSL client, so its ack is always
- *   unsolicited (ssl/extensions.cc:4147-4152 + 3920-3923);
+ *   unsolicited (ssl/extensions.cc:4153-4158 + 3920-3923);
  * - ack without ALPN, or with a protocol outside the ClientHello's
  *   application_settings list ("h2") → fatal `illegal_parameter` (47)
- *   (ssl/extensions.cc:4221-4236);
+ *   (ssl/extensions.cc:4219-4234);
  * - a single-codepoint ack is ACCEPTED in either codepoint (17613 or 17513) —
  *   BoringSSL parses the ack generically — but the client then SENDS its own
  *   offered codepoint, never the acked one (ssl/tls13_client.cc:873-876,
@@ -178,18 +178,18 @@ export function validateApplicationSettingsAck(args: {
     // The ClientHello advertises exactly {"h2"} inside application_settings
     // (client-hello.ts encodeApplicationSettings), so the negotiated ALPN
     // protocol must be "h2" — BoringSSL checks the negotiated protocol against
-    // its alps_configs (ssl/extensions.cc:4229-4236) and aborts with
+    // its alps_configs (ssl/extensions.cc:4228-4234) and aborts with
     // illegal_parameter on a mismatch or a missing ALPN.
     if (negotiatedAlpn === undefined || negotiatedAlpn !== "h2") {
         throw new TlsHandshakeError("encrypted_extensions", {
             cause: new Error(
                 negotiatedAlpn === undefined
                     ? "server acked application_settings (ALPS) without negotiating ALPN — ALPS requires ALPN; " +
-                        "aborting with fatal illegal_parameter (47) (BoringSSL ssl/extensions.cc:4223-4226, " +
+                        "aborting with fatal illegal_parameter (47) (BoringSSL ssl/extensions.cc:4221-4224, " +
                         "SSL_R_NEGOTIATED_ALPS_WITHOUT_ALPN)"
                     : `server acked application_settings (ALPS) for protocol "${negotiatedAlpn}" but the ` +
                         'ClientHello offered ALPS only for "h2" — aborting with fatal illegal_parameter (47) ' +
-                        "(BoringSSL ssl/extensions.cc:4229-4236, SSL_R_INVALID_ALPN_PROTOCOL)",
+                        "(BoringSSL ssl/extensions.cc:4228-4234, SSL_R_INVALID_ALPN_PROTOCOL)",
             ),
         });
     }
