@@ -25,6 +25,7 @@ import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId,
 import type { Transport } from "@browsercore/transport";
 import {
     systemClock,
+    TLS_1_2,
     TLS_1_3,
     type ApplicationData,
     type ApplicationTrafficSecrets,
@@ -42,33 +43,53 @@ import {
 import {
     AlertDescription,
     ensureTlsError,
+    Tls12BadEcdhePointError,
+    Tls12BadRecordMacError,
+    Tls12BadSignatureError,
+    Tls12IllegalParameterError,
+    Tls12ProtocolVersionError,
+    Tls12RecordOverflowError,
+    Tls12ServerHelloDecodeError,
+    Tls12UnsupportedExtensionError,
+    Tls12UnexpectedMessageError,
+    Tls12UnsupportedGroupError,
+    Tls12WrongSignatureSchemeError,
+    Tls13CertificateVerifyDecodeError,
+    Tls13ServerHelloDecodeError,
+    Tls13ServerHelloLegacyVersionError,
+    Tls13WrongSignatureSchemeError,
     TlsDecryptError,
     TlsHandshakeError,
     TlsHandshakeFramingError,
     TlsLeafKeyUsageError,
     TlsOptionsError,
     TlsPskSelectionError,
-    TlsUnexpectedMessageError,
+    TlsError,
     type AlertLevel,
     type HandshakePhase,
-    type TlsError,
 } from "./errors.js";
 import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "./certificates/certificate-policy.js";
 import { createId } from "./utils.js";
-import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
 import {
     ensureOpen,
     handleAlert as handleAlertRecord,
     withTimeout,
+    ContentType,
+    MAX_PLAINTEXT_FRAGMENT,
     readEncryptedRecord,
     writeEncryptedRecord,
-    runHandshake,
+    type encryptRecord,
+    runClientHandshake,
     HandshakeMessageReassembler,
     updateTrafficSecrets,
+    readHeaderBytes,
+    readRawRecord,
+    writeRecord,
     type Certificate,
     type HandshakeContext,
 } from "./connection/index.js";
+import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, writeProtectedRecord as writeTls12ProtectedRecord, type Tls12SessionState } from "./tls12/driver.js";
 // Type-only direct import (erased at runtime — no dependency-cycle risk): the
 // ALPS codepoint union the handshake driver stores on the connection.
 import type { AlpsCodepoint } from "./connection/handshake-messages.js";
@@ -251,6 +272,13 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public applicationSettingsCodepoint: AlpsCodepoint | undefined;
     /** Mutable: current handshake phase, updated by the driver for timeout attribution. */
     public currentPhase: HandshakePhase = "init";
+    /**
+     * Mutable TLS 1.2 session state — set by the handshake flow as soon as the
+     * TLS 1.2 handshake activates the client write keys (client
+     * ChangeCipherSpec sent), so alerts and application records protect with
+     * them. Undefined for the whole TLS 1.3 flow and until then.
+     */
+    public tls12Session: Tls12SessionState | undefined;
     /** Optional debug trace callback, set from TlsOptions.onDebug. */
     public onDebug: ((msg: string) => void) | undefined;
 
@@ -406,6 +434,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      */
     public async read(): Promise<ApplicationData> {
         ensureOpen(this.state);
+        if (this.tls12Session !== undefined) {
+            return this.readTls12();
+        }
         if (this.appReadQueue.length > 0) {
             const payload = this.appReadQueue.shift();
             if (payload === undefined) {
@@ -478,9 +509,185 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         return run;
     }
 
+    /**
+     * TLS 1.2 application-data read loop: open each record with the server
+     * write keys at the read sequence number (the outer record type IS the
+     * content type — TLS 1.2 AEAD records carry no inner type byte) and
+     * dispatch like the TLS 1.3 loop: application data resolves, alerts
+     * transition/emitting, protected handshake messages (e.g. a late
+     * NewSessionTicket) are discarded.
+     */
+    private async readTls12(): Promise<ApplicationData> {
+        const session = this.tls12Session;
+        if (session === undefined) {
+            throw new TlsHandshakeError("application", {
+                cause: new Error("TLS 1.2 read attempted without an established session"),
+            });
+        }
+        for (;;) {
+            // Sequential by necessity: each record mutates readBuffer and the
+            // read sequence in order.
+            let header: { raw: Uint8Array; length: number; readBuffer: Uint8Array };
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                header = await readHeaderBytes(this.readBuffer, this.transport, this.onDebug);
+            } catch (cause) {
+                // main's record-layer readHeaderBytes enforces the 16 704
+                // ciphertext limit itself (TlsHandshakeFramingError carrying
+                // record_overflow 22, ssl/tls_record.cc:132-137) — the same
+                // abort applies to the TLS 1.2 path: alert, tear down, reject.
+                const mapped = ensureTlsError(cause);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw cause;
+            }
+            // The BoringSSL open-side guards run BEFORE decryption: the
+            // version check (ssl/tls_record.cc:117-125 — a protected record
+            // carries exactly 0x0303; mismatch → protocol_version) and the
+            // ciphertext limit (:134-136 — over SSL3_RT_MAX_ENCRYPTED_LENGTH →
+            // record_overflow; defense-in-depth behind readHeaderBytes' own
+            // 16 704 check). Keys ARE active on every record this loop reads,
+            // so the STRICT exact-0x0303 form applies — the major-byte-only
+            // null-cipher branch is for the plaintext server flight and the
+            // ChangeCipherSpec, never for protected records.
+            try {
+                assertTls12IncomingRecord("application", header.raw, { strictVersion: true });
+            } catch (cause) {
+                // `cause` already carries the typed record-layer class
+                // (protocol_version or record_overflow); map and rethrow it so
+                // the alert matches the failure exactly.
+                const mapped = ensureTlsError(cause);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw cause;
+            }
+            // eslint-disable-next-line no-await-in-loop
+            const record = await readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
+            this.readBuffer = record.readBuffer;
+            // Read-sequence exhaustion (RFC 5246 §6.1: the 64-bit sequence
+            // MUST NOT wrap): BoringSSL's record layer refuses the record with
+            // ERR_R_OVERFLOW + SSL_AD_INTERNAL_ERROR BEFORE decryption
+            // (ssl/tls_record.cc:177-181) — the same guard the handshake tail
+            // applies in readProtectedRecord. Local limit, not a peer fault:
+            // internal_error 80, alert on the wire, teardown.
+            if (session.serverReadSeq === 0xffff_ffff_ffff_ffffn) {
+                const overflow = new TlsError(
+                    "TLS 1.2 read sequence number exhausted (2^64-1) — BoringSSL ERR_R_OVERFLOW + SSL_AD_INTERNAL_ERROR, ssl/tls_record.cc:177-181",
+                );
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", AlertDescription.INTERNAL_ERROR);
+                this.transition({ state: "closed", reason: { kind: "error", error: overflow } });
+                throw overflow;
+            }
+            let plaintext: Uint8Array;
+            try {
+                plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
+            } catch (cause) {
+                // An AEAD Open failure — tampered ciphertext, a replayed or
+                // out-of-order record — is bad_record_mac, NOT decrypt_error:
+                // BoringSSL answers every Open failure with
+                // SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC + bad_record_mac
+                // and tears the connection down (ssl/tls_record.cc:188-192).
+                const typed = new Tls12BadRecordMacError(
+                    "application",
+                    "TLS 1.2 record authentication failed (tampered ciphertext, replayed or out-of-order record — BoringSSL SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC, ssl/tls_record.cc:188-192)",
+                    cause instanceof Error ? { cause } : undefined,
+                );
+                const mapped = ensureTlsError(typed);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw typed;
+            }
+            session.serverReadSeq += 1n;
+            // The OPEN-side plaintext limit (ssl/tls_record.cc:203-208): over
+            // 2^14 → record_overflow, also alerted and torn down.
+            try {
+                assertTls12OpenedPlaintext("application", plaintext.length);
+            } catch (cause) {
+                const mapped = ensureTlsError(cause);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw cause;
+            }
+            if (record.type === ContentType.APPLICATION_DATA) {
+                return { payload: plaintext };
+            }
+            if (record.type === ContentType.ALERT) {
+                // eslint-disable-next-line no-await-in-loop
+                await this.handlePostHandshakeRecord(ContentType.ALERT, plaintext);
+                if (this.state.state === "closed") {
+                    throw new TlsHandshakeError("application", {
+                        cause: new Error("connection closed by a TLS alert"),
+                    });
+                }
+                continue;
+            }
+            if (record.type === ContentType.HANDSHAKE) {
+                // RFC 5077 §3.3 lets the server send NewSessionTicket messages
+                // post-handshake; they are parsed (discarding the ticket) so a
+                // malformed one is at least diagnosed, anything else is
+                // unexpected.
+                const typeByte = plaintext[0];
+                if (typeByte === undefined || plaintext.length < 4) {
+                    throw new TlsHandshakeError("application", {
+                        cause: new Error("protected handshake record truncated in the TLS 1.2 session"),
+                    });
+                }
+                if (typeByte === 0) {
+                    // A post-handshake HelloRequest is renegotiation:
+                    // BoringSSL answers fatal no_renegotiation
+                    // (ssl_lib.cc:773-797, SSL3_AD_NO_RENEGOTIATION 100).
+                    const renegotiationError = new TlsHandshakeError("application", {
+                        cause: new Error("server sent a post-handshake HelloRequest — renegotiation is not supported (BoringSSL SSL3_AD_NO_RENEGOTIATION, ssl_lib.cc:773-797)"),
+                    });
+                    const mappedRenegotiation = ensureTlsError(renegotiationError);
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.sendAlert("fatal", AlertDescription.NO_RENEGOTIATION);
+                    this.transition({ state: "closed", reason: { kind: "error", error: mappedRenegotiation } });
+                    throw renegotiationError;
+                }
+                if (typeByte !== 4) {
+                    throw new TlsHandshakeError("application", {
+                        cause: new Error(`unexpected protected handshake message type ${typeByte} in the TLS 1.2 session`),
+                    });
+                }
+                this.onDebug?.("TLS 1.2 session: post-handshake NewSessionTicket discarded");
+                continue;
+            }
+            throw new TlsHandshakeError("application", {
+                cause: new Error(`unexpected post-handshake record type ${record.type}`),
+            });
+        }
+    }
+
+    /** TLS 1.2 application-data write path: seal and frame at the 2^14 record cap. */
+    private async writeTls12(data: Uint8Array): Promise<void> {
+        const session = this.tls12Session;
+        if (session === undefined) {
+            throw new TlsHandshakeError("application", {
+                cause: new Error("TLS 1.2 write attempted without an established session"),
+            });
+        }
+        for (let offset = 0; offset < data.length; offset += MAX_PLAINTEXT_FRAGMENT) {
+            const fragment = data.subarray(offset, Math.min(offset + MAX_PLAINTEXT_FRAGMENT, data.length));
+            // Sequential by necessity: each record consumes the next write
+            // sequence number.
+            // eslint-disable-next-line no-await-in-loop
+            await writeTls12ProtectedRecord(this.transport, session, ContentType.APPLICATION_DATA, fragment);
+        }
+    }
+
     private async writeAppData(data: Uint8Array): Promise<void> {
         try {
             ensureOpen(this.state);
+            if (this.tls12Session !== undefined) {
+                await this.writeTls12(data);
+                return;
+            }
             const traffic = this.applicationSecrets.client;
             // Split into record-sized plaintext fragments (TLS records cap at 2^14 bytes).
             for (let offset = 0; offset < data.length; offset += 16_384) {
@@ -517,6 +724,10 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             try {
                 await this.enqueueWrite(async () => {
                     const alert = new Uint8Array([0x01, 0x00]); // warning / close_notify
+                    if (this.tls12Session !== undefined) {
+                        await writeTls12ProtectedRecord(this.transport, this.tls12Session, ContentType.ALERT, alert);
+                        return;
+                    }
                     await writeEncryptedRecord(
                         this.transport,
                         this.aead,
@@ -564,7 +775,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 ? undefined
                 : { ticket: this.resumptionTicket, nowMs: this.clock.now() };
         try {
-            this.applicationSecrets = await runHandshake(
+            const outcome = await runClientHandshake(
                 this,
                 this.profile,
                 this.serverName,
@@ -573,6 +784,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 now,
                 resumptionOffer,
             );
+            if (outcome.kind === "tls12") {
+                // The TLS 1.2 session is already live (the driver activated
+                // the write keys at its ChangeCipherSpec); expose the
+                // negotiated parameters on the same public surface.
+                this.tls12Session = outcome.session;
+                this.cipherSuite = outcome.cipherSuite;
+                this.protocolVersion = TLS_1_2;
+                this.peerCertificate = outcome.peerCertificate;
+                if (outcome.alpn !== undefined) {
+                    this.alpnProtocol = outcome.alpn;
+                }
+            } else {
+                this.applicationSecrets = outcome.applicationSecrets;
+                this.protocolVersion = this.serverHello.selectedVersion;
+            }
         } catch (cause) {
             // Best-effort: send a fatal alert mapped to the error type, then
             // close the transport. Never let cleanup failures mask the original.
@@ -586,9 +812,6 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.transition({ state: "closed", reason: { kind: "error", error } });
             throw cause;
         }
-        // Expose the negotiated parameters the driver wrote onto the context.
-        this.protocolVersion = this.serverHello.selectedVersion;
-
         // Transition to the open state. Under exactOptionalPropertyTypes,
         // `alpnProtocol?` must be omitted (not `undefined`) when unset.
         this.transition({
@@ -613,6 +836,20 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public async sendAlert(level: AlertLevel, description: number): Promise<void> {
         try {
             const alertBody = new Uint8Array([level === "fatal" ? 0x02 : 0x01, description]);
+            if (this.tls12Session !== undefined) {
+                const session = this.tls12Session;
+                if (session.clientWriteActive) {
+                    // After the client ChangeCipherSpec alerts are protected
+                    // records under the client write keys (RFC 5246: the
+                    // connection state is in force once the CCS is sent).
+                    await writeTls12ProtectedRecord(this.transport, session, ContentType.ALERT, alertBody);
+                } else {
+                    // Before it, BoringSSL has no write keys and alerts go out
+                    // as plaintext records.
+                    await writeRecord(this.transport, ContentType.ALERT, alertBody, 0x0303);
+                }
+                return;
+            }
             if (this.state.state === "handshaking" && this.hsTrafficReady) {
                 await writeEncryptedRecord(
                     this.transport,
@@ -651,20 +888,49 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * Map a typed TLS error to the appropriate alert description for sending
      * before connection teardown (RFC 8446 §6).
      *
-     * - framing errors carry their own IANA alert (record_overflow 22 /
-     *   illegal_parameter 47 / unexpected_message 10 / decode_error 50 — the
-     *   alerts BoringSSL sends for the same faults; record_overflow is
-     *   TLS1_AD_RECORD_OVERFLOW 22, include/openssl/tls1.h:29, pin
-     *   0a0009998fa180695f3e2071805dc03c9a5f3124)
-     * - `handshake_failure` (40): bad cipher suite / version negotiation
+
+     * Routing is by ERROR CLASS first (each TLS 1.2 class carries its
+     * BoringSSL SSL_AD_* alert — see the class docs in errors.ts), then
+     * framing errors carry their own IANA alert (record_overflow 22 /
+     * illegal_parameter 47 / unexpected_message 10 / decode_error 50 — the
+     * alerts BoringSSL sends for the same faults), then by the legacy
+     * message-substring markers, then by handshake phase:
+     *
+     * - `decrypt_error` (51): Tls12BadSignatureError; TLS 1.3
+     *   certificate_verify / finished failures; TlsDecryptError
+     * - `illegal_parameter` (47): Tls12IllegalParameterError (TLS 1.2
+     *   ServerHello policy), Tls12UnsupportedGroupError,
+     *   Tls12BadEcdhePointError, Tls12WrongSignatureSchemeError,
+     *   Tls13WrongSignatureSchemeError (TLS 1.3 CertificateVerify scheme vs
+     *   certificate key); ALPS ack without a matching h2 ALPN (BoringSSL
+     *   ssl/extensions.cc ssl_check_serverhello_tlsext); legacy
+     *   "downgrade"/"illegal" message markers (TLS 1.3 downgrade sentinel)
+     * - `protocol_version` (70): Tls12ProtocolVersionError — a TLS 1.2
+     *   ServerHello negotiated a version outside this client's set
+     * - `unsupported_extension` (110): Tls12UnsupportedExtensionError — a
+     *   TLS 1.2 ServerHello carried an extension that must not be there;
+     *   unsolicited server extensions on the TLS 1.3 path (e.g. an ALPS ack
+     *   the ClientHello never offered, BoringSSL ssl_scan_serverhello_tlsext
+     *   `hs->extensions.sent` check)
+     * - `unexpected_message` (10): Tls12UnexpectedMessageError — a TLS 1.2
+     *   server flight message out of sequence, or a required one missing
+     * - `bad_record_mac` (20): Tls12BadRecordMacError — a TLS 1.2 record that
+     *   failed AEAD authentication (tamper/replay)
+     * - `record_overflow` (22): Tls12RecordOverflowError — a TLS 1.2 record
+     *   beyond the RFC 5246 §6.2.1 limits
+
+
+
      * - `bad_certificate` (42): certificate chain or hostname validation failure
-     * - `decrypt_error` (51): signature verification or Finished verify_data mismatch
-     * - `illegal_parameter` (47): downgrade sentinel, unexpected message, ALPS
-     *   ack without a matching h2 ALPN (BoringSSL ssl/extensions.cc
-     *   ssl_check_serverhello_tlsext)
-     * - `unsupported_extension` (110): unsolicited server extension, e.g. an
-     *   ALPS ack the ClientHello never offered (BoringSSL
-     *   ssl_scan_serverhello_tlsext `hs->extensions.sent` check)
+     * - `decode_error` (50): Tls12ServerHelloDecodeError (malformed TLS 1.2
+     *   ServerHello/extension structure), Tls13ServerHelloDecodeError
+     *   (truncated TLS 1.3 ServerHello), Tls13ServerHelloLegacyVersionError
+     *   (a TLS 1.3 ServerHello whose legacy_version is not 0x0303),
+     *   Tls13CertificateVerifyDecodeError (CertificateVerify grammar:
+     *   truncation, length overrun, trailing bytes) and malformed TLS 1.2
+     *   CertificateRequest
+     * - `handshake_failure` (40): bad cipher suite / version negotiation and
+     *   the remaining handshake failures
      * - `internal_error` (80): anything not covered above
      */
     private errorToAlertDescription(error: TlsError): number {
@@ -675,13 +941,97 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             return cause.alertDescription;
         }
         if (cause instanceof TlsHandshakeError) {
-            // Typed alerts: the PSK-selection and unexpected-message errors
-            // carry the exact RFC 8446 §6 description for their rule — forward
-            // it instead of guessing from the message.
-            if (cause instanceof TlsPskSelectionError) {
-                return cause.alert;
+
+            // TLS 1.2 typed errors route by CLASS, BEFORE the legacy
+            // message-substring fallback: BoringSSL picks the alert from the
+            // failure reason (SSL_R_* → SSL_AD_*, sent from
+            // ssl/handshake_client.cc do_read_server_key_exchange and
+            // do_read_server_hello), and a substring scan is neither
+            // necessary nor sufficient for that — the class docs in
+            // errors.ts carry the per-class citations.
+            if (cause instanceof Tls12BadSignatureError) {
+                // SSL_R_BAD_SIGNATURE → SSL_AD_DECRYPT_ERROR.
+                return AlertDescription.DECRYPT_ERROR;
             }
-            if (cause instanceof TlsUnexpectedMessageError) {
+            if (cause instanceof Tls12BadRecordMacError) {
+                // An AEAD record-authentication failure → bad_record_mac,
+                // NEVER decrypt_error: ssl/tls_record.cc:188-192 answers every
+                // aead_read_ctx->Open failure (tag mismatch, tampering, a
+                // replayed or out-of-order record — the sequence feeds the
+                // nonce and the AAD) with SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC
+                // + SSL_AD_BAD_RECORD_MAC.
+                return AlertDescription.BAD_RECORD_MAC;
+            }
+            if (cause instanceof Tls12RecordOverflowError) {
+                // RFC 5246 §6.2.1 size limits → record_overflow
+                // (ssl/tls_record.cc:134-136 ciphertext over 2^14+2048;
+                // :203-208 plaintext over 2^14).
+                return AlertDescription.RECORD_OVERFLOW;
+            }
+            if (cause instanceof Tls12ProtocolVersionError) {
+                // SSL_R_UNSUPPORTED_PROTOCOL → SSL_AD_PROTOCOL_VERSION
+                // (ssl/handshake_client.cc do_read_server_hello:596-600).
+                return AlertDescription.PROTOCOL_VERSION;
+            }
+            if (cause instanceof Tls12UnsupportedExtensionError) {
+                // SSL_R_UNEXPECTED_EXTENSION → SSL_AD_UNSUPPORTED_EXTENSION
+                // (ssl/extensions.cc ssl_scan_serverhello_tlsext:4143-4159,
+                // forbid_parse_serverhello:480-490).
+                return AlertDescription.UNSUPPORTED_EXTENSION;
+            }
+            if (cause instanceof Tls12UnexpectedMessageError) {
+                // SSL_R_UNEXPECTED_MESSAGE → SSL_AD_UNEXPECTED_MESSAGE (a
+                // required ServerKeyExchange that never arrives,
+                // ssl/handshake_client.cc do_read_server_key_exchange:1073-1081
+                // — the six ECDHE AEAD suites this client offers all require
+                // one, ssl/ssl_cipher.cc ssl_cipher_requires_server_key_exchange
+                // — and wrong-type / excess flight messages via
+                // ssl_check_message_type and the ServerHelloDone excess check).
+                return AlertDescription.UNEXPECTED_MESSAGE;
+            }
+            if (
+                cause instanceof Tls12ServerHelloDecodeError
+                || cause instanceof Tls13ServerHelloDecodeError
+                || cause instanceof Tls13ServerHelloLegacyVersionError
+                || cause instanceof Tls13CertificateVerifyDecodeError
+            ) {
+                // SSL_R_DECODE_ERROR → SSL_AD_DECODE_ERROR (the ServerHello
+                // grammar reader ssl_parse_server_hello:547-566 and the
+                // extension scanner's duplicate/structure checks,
+                // ssl/extensions.cc:4121-4137); the TLS 1.3 re-parse's
+                // legacy_version gate (parse_server_hello_tls13,
+                // ssl/tls13_client.cc:121-131) and grammar truncation guards
+                // (ssl_parse_server_hello); and the TLS 1.3 CertificateVerify
+                // grammar (ssl/tls13_both.cc:343-349 — truncation, length
+                // overrun, trailing bytes).
+                return AlertDescription.DECODE_ERROR;
+            }
+            if (
+                cause instanceof Tls12IllegalParameterError
+                || cause instanceof Tls12UnsupportedGroupError
+                || cause instanceof Tls12BadEcdhePointError
+                || cause instanceof Tls12WrongSignatureSchemeError
+                || cause instanceof Tls13WrongSignatureSchemeError
+            ) {
+                // SSL_R_TLS13_DOWNGRADE / SSL_R_WRONG_CIPHER_RETURNED /
+                // SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM /
+                // SSL_R_SERVER_ECHOED_INVALID_SESSION_ID (do_read_server_hello)
+                // / SSL_R_WRONG_CURVE / SSL_R_BAD_ECPOINT /
+                // SSL_R_WRONG_SIGNATURE_TYPE (tls12_check_peer_sigalg covers
+                // the last, for BOTH of its conjuncts — not-offered and
+                // key-incompatible alike — in the TLS 1.2 ServerKeyExchange
+                // path and identically in the TLS 1.3 CertificateVerify path,
+                // where tls13_process_certificate_verify sends the returned
+                // alert verbatim, ssl/tls13_both.cc:353-356)
+                // → SSL_AD_ILLEGAL_PARAMETER.
+                return AlertDescription.ILLEGAL_PARAMETER;
+            }
+            // Legacy substring markers: the TLS 1.3 downgrade sentinel and the
+            // untyped illegal-parameter messages keep their historical
+            // routing, but never override a typed class above.
+            if (cause instanceof TlsPskSelectionError) {
+                // The PSK selection failure carries its own BoringSSL alert
+                // (0.4.25: the rejection reason → alert table in the class).
                 return cause.alert;
             }
             if (cause instanceof TlsLeafKeyUsageError) {
@@ -700,6 +1050,20 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             if (cause.phase === "certificate_verify" || cause.phase === "finished") {
                 return AlertDescription.DECRYPT_ERROR;
             }
+            if (cause.phase === "certificate_request") {
+                // Every malformed branch in BoringSSL's CertificateRequest
+                // reader sends decode_error (ssl/handshake_client.cc
+                // do_read_certificate_request: SSL_R_DECODE_ERROR +
+                // SSL_AD_DECODE_ERROR for the certificate_types and
+                // supported_signature_algorithms reads — whose
+                // tls1_parse_peer_sigalgs rejects the empty/odd list — the CA
+                // list, and trailing bytes).
+                return AlertDescription.DECODE_ERROR;
+            }
+            // Remaining handshake failures — including the rest of the
+            // server_key_exchange phase (suite/certificate key-type mismatch
+            // and unsupported-table gaps, which BoringSSL prevents at cipher
+            // selection rather than alerting here) — keep handshake_failure.
             return AlertDescription.HANDSHAKE_FAILURE;
         }
         if (cause instanceof TlsDecryptError) {

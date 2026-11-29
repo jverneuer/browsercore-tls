@@ -71,6 +71,7 @@ mode's policy, never from a broken certificate):
 | --- | --- | --- |
 | `rsa-pkcs1-sha256` / `-sha384` / `-sha512` | sha256/384/512WithRSAEncryption | `rsa_pkcs1_sha256/384/512` |
 | `rsa-pss-sha256` / `-sha384` / `-sha512` | id-RSASSA-PSS, salt = digest length, MGF1 = same hash | `rsa_pss_rsae_sha256/384/512` |
+| `rsa-1024` | sha256WithRSAEncryption on a 1024-bit RSA key | `rsa_pkcs1_sha256` — real-key fixture for the PSS minimum-key-size rule (128 < 130 bytes → `rsa_pss_rsae_sha512` rejected) |
 | `ecdsa-p256` / `ecdsa-p384` / `ecdsa-p521` | ecdsa-with-SHA256/384/512 | `ecdsa_secp256r1_sha256` / `ecdsa_secp384r1_sha384` / `ecdsa_secp521r1_sha512` |
 | `ed25519` | id-Ed25519 (parameters absent) | `ed25519` |
 | `sha1` | sha1WithRSAEncryption | rejected (`sha1`) — the CA is self-signed and exempt from policy; the leaf is not |

@@ -14,9 +14,21 @@
  */
 
 import type { Transport } from "@browsercore/transport";
-import type { Certificate, CryptoProvider, HashId, TlsResumptionTicket } from "@browsercore/contracts";
+import type {
+    AeadAlgorithm,
+    ApplicationTrafficSecrets,
+    Certificate,
+    CipherSuite,
+    ClientHelloConfig,
+    CryptoProvider,
+    HashId,
+    SignatureScheme,
+    TlsResumptionTicket,
+    TrafficSecrets,
+} from "@browsercore/contracts";
 import { TlsHandshakeError, TlsUnexpectedMessageError, type AlertLevel, type HandshakePhase as TimeoutPhase } from "../errors.js";
-import { CLIENT_HELLO_RECORD_VERSION, ContentType, cipherSuiteToAead } from "../record/record.js";
+import type { KeyPair, PskIdentity } from "../types.js";
+
 import {
     advanceHandshake,
     buildClientHello,
@@ -36,15 +48,6 @@ import {
     deriveTrafficSecrets,
     hashFor,
 } from "../crypto/keySchedule.js";
-import type {
-    AeadAlgorithm,
-    ApplicationTrafficSecrets,
-    CipherSuite,
-    ClientHelloConfig,
-    KeyPair,
-    PskIdentity,
-    TrafficSecrets,
-} from "../types.js";
 // The resolved certificate-verification policy rides the context (NOT the
 // runHandshake parameter list — that list is pinned by contracts'
 // TlsHandshakeEngine.runHandshake); consumers that do not set it get the
@@ -56,6 +59,7 @@ import {
     buildPskIdentity,
     mayOfferTicket,
 } from "../session/index.js";
+
 // Import from the individual submodules (not the ./index.js barrel) to avoid a
 // dependency cycle: index.ts re-exports this module, so reaching back through
 // it would close the loop. The submodules are the real owners of these helpers.
@@ -81,7 +85,11 @@ import {
     readRawRecord,
     writeEncryptedRecord,
     writeRecord,
+    cipherSuiteToAead,
+    CLIENT_HELLO_RECORD_VERSION,
+    ContentType,
 } from "./record-layer.js";
+import { isTls12AeadCipherSuite, parseTls12ServerHello, runTls12Handshake, tls12ClientHelloSessionId, type Tls12AeadCipherSuite, type Tls12SessionState } from "../tls12/driver.js";
 
 /**
  * The slice of connection state the handshake driver reads and mutates.
@@ -176,6 +184,13 @@ export interface HandshakeContext {
      */
     currentPhase: TimeoutPhase;
     /**
+     * Mutable TLS 1.2 session state — set as soon as the TLS 1.2 handshake
+     * activates the client write keys (client ChangeCipherSpec sent), so the
+     * connection can protect alerts and records with them; undefined until
+     * then and for the whole TLS 1.3 flow.
+     */
+    tls12Session?: Tls12SessionState | undefined;
+    /**
      * Optional debug trace callback. When set, the driver and record layer emit
      * a line before/after each I/O and crypto step. This is the primary
      * diagnostic tool for pinpointing handshake stalls.
@@ -197,6 +212,24 @@ function applyNegotiation(ctx: HandshakeContext): void {
 }
 
 /**
+ * What a completed client handshake produced: the TLS 1.3 application secrets
+ * (the TLS 1.3 flow), or the established TLS 1.2 record session with its
+ * negotiated parameters.
+ */
+export type HandshakeOutcome =
+    | { readonly kind: "tls13"; readonly applicationSecrets: ApplicationTrafficSecrets }
+    | {
+          readonly kind: "tls12";
+          readonly session: Tls12SessionState;
+          readonly peerCertificate: Certificate;
+          readonly alpn: string | undefined;
+          readonly cipherSuite: Tls12AeadCipherSuite;
+      };
+
+/**
+ * Drive the TLS 1.3 handshake to completion against `ctx` — the TLS 1.3-only
+ * entry point. A server that negotiates TLS 1.2 fails here with a typed error;
+ * use {@link runClientHandshake} (the connectTls path) to accept both versions.
  * A caller-supplied resumption offer for one connection: the ticket (wire
  * identity + PSK + issuing suite, THE canonical contracts record) plus the
  * clock reading for its obfuscated age. The caller owns ticket selection and
@@ -212,6 +245,7 @@ export interface ResumptionOffer {
 
 /**
  * Drive the TLS 1.3 handshake to completion against `ctx`.
+
  *
  * `now` (epoch seconds) is injected by the caller — the orchestrator reads the
  * clock once so this driver (and the certificate validation it invokes) stays
@@ -232,7 +266,39 @@ export async function runHandshake(
     now: number,
     resumption?: ResumptionOffer,
 ): Promise<ApplicationTrafficSecrets> {
+    const outcome = await runClientHandshake(ctx, profile, serverName, trustAnchors, generateKeyShares, now, resumption);
+    if (outcome.kind !== "tls13") {
+        throw new TlsHandshakeError("server_hello", {
+            cause: new Error(
+                `server negotiated TLS 1.2 (${outcome.cipherSuite}) — this entry point speaks TLS 1.3 only; use connectTls, which accepts both versions`,
+            ),
+        });
+    }
+    return outcome.applicationSecrets;
+}
+
+/**
+ * Drive the client handshake against `ctx`, accepting BOTH protocol versions:
+ * the ServerHello policy module (src/tls12/server-hello.ts) is BoringSSL's
+ * version seam, so a ServerHello selecting 0x0304 continues into the TLS 1.3
+ * flow while one selecting TLS 1.2 is driven by the TLS 1.2 handshake driver
+ * (src/tls12/driver.ts).
+ *
+ * `now` (epoch seconds) is injected by the caller — the orchestrator reads the
+ * clock once so this driver (and the certificate validation it invokes) stays
+ * pure and testable.
+ */
+export async function runClientHandshake(
+    ctx: HandshakeContext,
+    profile: ClientHelloConfig,
+    serverName: string,
+    trustAnchors: readonly Uint8Array[],
+    generateKeyShares: (groups: readonly string[]) => Promise<KeyPair[]>,
+    now: number,
+    resumption?: ResumptionOffer,
+): Promise<HandshakeOutcome> {
     ctx.sessionReused = false;
+
     ctx.currentPhase = "init";
 
     // TLS 1.3 only: reject a profile that cannot negotiate TLS 1.3.
@@ -324,6 +390,49 @@ export async function runHandshake(
         throw new TlsHandshakeError("server_hello", {
             cause: new Error(`expected handshake record, got content type ${shRecord.type}`),
         });
+    }
+    // The version seam (the ServerHello policy module, ssl/handshake_client.cc
+    // parse_server_version): a legacy_version 0x0303 ServerHello whose
+    // supported_versions selects TLS 1.2 — or that has no supported_versions at
+    // all — is a TLS 1.2 negotiation; anything selecting 0x0304 continues into
+    // the TLS 1.3 flow below.
+    const negotiated = parseTls12ServerHello(shRecord.fragment.subarray(4), {
+        cipherSuites: profile.cipherSuites.filter(isTls12AeadCipherSuite),
+        alpnProtocols: profile.alpnProtocols ?? [],
+        clientHelloSessionId: tls12ClientHelloSessionId(clientHello),
+        sessionOffered: false,
+    });
+    if (negotiated.kind === "tls12") {
+        ctx.onDebug?.(`phase: server_hello — server negotiated TLS 1.2 (${negotiated.cipherSuite}), driving the TLS 1.2 handshake`);
+        const outcome = await runTls12Handshake({
+            transport: ctx.transport,
+            readBuffer: ctx.readBuffer,
+            crypto: ctx.crypto,
+            onDebug: ctx.onDebug,
+            accepted: negotiated,
+            clientHelloMessage: clientHello,
+            serverHelloMessage: shRecord.fragment,
+            serverName,
+            trustAnchors,
+            // The resolved policy applies to the TLS 1.2 handshake too
+            // (version-scoped rules excluded — see validateParsedCertificate
+            // ChainForPolicy); consumers that do not set it get the legacy
+            // policy over runHandshake's trustAnchors argument.
+            certificatePolicy: ctx.certificatePolicy ?? legacyCertificatePolicy(trustAnchors),
+            now,
+            offeredSchemes: profile.signatureAlgorithms,
+            onSessionReady: (session) => {
+                ctx.tls12Session = session;
+            },
+            setPhase: (phase) => {
+                ctx.currentPhase = phase;
+            },
+        });
+        ctx.readBuffer = outcome.readBuffer;
+        ctx.alpnProtocol = outcome.alpn;
+        ctx.peerCertificate = outcome.peerCertificate;
+        ctx.cipherSuite = outcome.cipherSuite;
+        return { kind: "tls12", session: outcome.session, peerCertificate: outcome.peerCertificate, alpn: outcome.alpn, cipherSuite: outcome.cipherSuite };
     }
     ctx.transcript.push(shRecord.fragment);
     const firstHello = parseServerHello(shRecord.fragment.subarray(4), {
@@ -454,14 +563,18 @@ export async function runHandshake(
     // (EncryptedExtensions → Finished) or the full shape (…→ Certificate →
     // CertificateVerify → Finished). The certificate policy rides the context
     // (resolved at option time); consumers that do not set it get the legacy
-    // policy over runHandshake's trustAnchors argument. `resumed` selects the
-    // flight shape (resumption — no Certificate message exists there).
+    // policy over runHandshake's trustAnchors argument. `profile` carries the
+    // offered application_settings codepoint the ALPS-ack validation needs;
+    // `resumed` selects the flight shape (resumption — no Certificate message
+    // exists there); `offeredSchemes` feeds the TLS 1.2 CertificateVerify
+    // scheme gate.
     await consumeServerFlight(
         ctx,
         profile,
         serverName,
         ctx.certificatePolicy ?? legacyCertificatePolicy(trustAnchors),
         now,
+        profile.signatureAlgorithms,
         resumed,
     );
 
@@ -534,7 +647,7 @@ export async function runHandshake(
     ctx.onDebug?.("phase: client_finished — client Finished sent");
 
     ctx.currentPhase = "application";
-    return applicationSecrets;
+    return { kind: "tls13", applicationSecrets };
 }
 
 /**
@@ -562,7 +675,10 @@ async function consumeServerFlight(
     serverName: string,
     certificatePolicy: ResolvedCertificatePolicy,
     now: number,
+    /** The profile's signature_algorithms offer — feeds the CertificateVerify scheme gate. */
+    offeredSchemes: readonly SignatureScheme[],
     resumed: boolean,
+
 ): Promise<void> {
     let phase: HandshakePhase = recordServerHello({ phase: "client_hello_sent" }, ctx.serverHello, resumed);
 
@@ -740,6 +856,7 @@ async function consumeServerFlight(
         ctx.transcript,
         ctx.hash,
         ctx.crypto,
+        offeredSchemes,
     );
     ctx.transcript.push(message.whole);
     ctx.onDebug?.("consumeServerFlight: CertificateVerify signature verified OK");

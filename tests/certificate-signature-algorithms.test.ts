@@ -36,7 +36,7 @@ import type { ClientHelloConfig } from "../src/types.js";
 import { parseCertificate, parseCertificateDetails, validateHostname, verifyChain } from "../src/certificates/certificates.js";
 import { parseCertificateMessage, validateCertificateChain } from "../src/connection/handshake-messages.js";
 import { pemToDer } from "../src/certificates/pem.js";
-import { TlsHandshakeError } from "../src/errors.js";
+import { Tls13WrongSignatureSchemeError, TlsHandshakeError } from "../src/errors.js";
 import type { CertificateChain, TrustAnchor } from "../src/certificates/certificates.js";
 import type { CryptoProvider } from "@browsercore/contracts";
 import { FakeTransport } from "./fake-transport.js";
@@ -705,7 +705,11 @@ class SimTransport extends FakeTransport {
 
 describe("connectTls — handshake with non-default certificate signature algorithms", () => {
     const CASES: readonly { name: string; pair: string; verifyScheme: SignatureScheme }[] = [
-        { name: "RSA PKCS#1 SHA-384 leaf", pair: "rsa-pkcs1-sha384", verifyScheme: "rsa_pkcs1_sha384" },
+        // NOTE: no rsa_pkcs1_sha384 case here — PKCS#1 schemes are
+        // CERTIFICATE-ONLY in TLS 1.3 (RFC 8446 §4.2.3; BoringSSL
+        // kSignatureAlgorithms marks every rsa_pkcs1_* tls13_ok=false), so a
+        // CertificateVerify signed with one is rejected by the scheme gate:
+        // see the rejection test below.
         { name: "RSA-PSS SHA-384 leaf (salt = digest length)", pair: "rsa-pss-sha384", verifyScheme: "rsa_pss_rsae_sha384" },
         { name: "Ed25519 leaf", pair: "ed25519", verifyScheme: "ed25519" },
     ];
@@ -732,6 +736,36 @@ describe("connectTls — handshake with non-default certificate signature algori
             await tls.close();
         });
     }
+
+    it("rejects a CertificateVerify signed with rsa_pkcs1_sha384 (certificate-only scheme) with the typed scheme-gate error", async () => {
+        // BoringSSL: ssl_pkey_supports_algorithm's TLS 1.3 branch returns false
+        // for rsa_pkcs1_* (`if (!alg->tls13_ok) return false;`,
+        // ssl/ssl_privkey.cc:143-146), so tls12_check_peer_sigalg fails with
+        // SSL_R_WRONG_SIGNATURE_TYPE + SSL_AD_ILLEGAL_PARAMETER. The sim signs
+        // the CertificateVerify with the leaf's own key, so ONLY the scheme
+        // gate can reject here.
+        const sim = new TlsServerSim({
+            leafCertificate: {
+                der: readFixturePem("rsa-pkcs1-sha384", "leaf.pem"),
+                privateKeyPem: readFileSync(`${FIXTURES}rsa-pkcs1-sha384/leaf-key.pem`, "utf8"),
+                certificateVerifyScheme: "rsa_pkcs1_sha384",
+            },
+        });
+        const error = await connectTls({
+            transport: new SimTransport(sim),
+            serverName: "example.com",
+            profile: E2E_PROFILE,
+            events: createMockEventProvider(),
+            crypto,
+        }).then(
+            () => expect.unreachable("expected the handshake to fail"),
+            (e: unknown) => e,
+        );
+        expect(error).toBeInstanceOf(Tls13WrongSignatureSchemeError);
+        expect((error as Tls13WrongSignatureSchemeError).schemeWire).toBe(0x0501);
+        expect((error as Tls13WrongSignatureSchemeError).phase).toBe("certificate_verify");
+        expect((error as Tls13WrongSignatureSchemeError).cause?.message).toMatch(/SSL_R_WRONG_SIGNATURE_TYPE/);
+    });
 
     it("rejects a sim chain whose leaf carries a SHA-1 signature with the typed policy error", async () => {
         const sim = new TlsServerSim({

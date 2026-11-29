@@ -3,11 +3,13 @@
 [![npm version](https://img.shields.io/npm/v/@browsercore/tls)](https://www.npmjs.com/package/@browsercore/tls)
 [![CI](https://img.shields.io/github/actions/workflow/status/jverneuer/browsercore-tls/ci.yml?label=ci)](https://github.com/jverneuer/browsercore-tls/actions/workflows/ci.yml)
 
-A TLS 1.3-only client implemented entirely in TypeScript (RFC 8446). There is
-no TLS 1.2 fallback: a profile that cannot negotiate TLS 1.3 is rejected up
-front with a typed `TlsHandshakeError`, and a server that answers with a
-TLS 1.2 cipher suite or a downgrade sentinel aborts the handshake with the
-same typed error. TLS 1.2 support is tracked in #59.
+A TLS 1.3 client implemented entirely in TypeScript (RFC 8446), with an
+RFC 5246 TLS 1.2 fallback the server selects: the handshake driver branches
+to `runTls12Handshake()` when the ServerHello negotiates TLS 1.2. A
+downgrade sentinel in ServerHello.random still aborts with a typed
+`TlsHandshakeError`, and requesting a TLS 1.2-only handshake (a profile that
+cannot negotiate TLS 1.3) is rejected up front. Full TLS 1.2 feature parity
+is tracked in #59.
 
 ## Responsibility
 
@@ -650,6 +652,57 @@ shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
 extension is emitted and the ClientHello is byte-identical to the
 non-resuming build.
 
+## TLS 1.2 support (server-negotiated fallback)
+
+When the ServerHello negotiates TLS 1.2, the handshake driver branches to
+`runTls12Handshake()` and completes the full RFC 5246 flight through the same
+`connectTls` API:
+
+- The six ECDHE AEAD suites (RFC 5288 §8 / RFC 7905 §4: ECDHE_RSA and
+  ECDHE_ECDSA × AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), the AES-GCM
+  records with the RFC 5288 §3 nonce and the RFC 5246 §6.2.3.3 additional
+  data, ChaCha20-Poly1305 records per RFC 7905 §2.
+- The RFC 5246 §6.3 key block and the RFC 7627 extended master secret (the
+  `extended_master_secret` echo switches the derivation).
+- ServerKeyExchange signatures verified against the certificate key with the
+  offered-scheme gate (BoringSSL `tls12_check_peer_sigalg`); SHA-1
+  ServerKeyExchange signatures are accepted as a last resort (BoringSSL's
+  default verify list ends with them, ssl/extensions.cc:277-294) while SHA-1
+  certificate signatures stay rejected.
+- The downgrade sentinel (RFC 8446 §4.1.3), the empty client `Certificate`
+  reply when the server requests a client certificate (BoringSSL
+  `ssl_send_tls12_certificate`), session tickets received and discarded, and
+  bad_record_mac/record_overflow teardowns (ssl/tls_record.cc:188-192,
+  :134-136).
+- Record limits and record versions, enforced exactly where BoringSSL's
+  `tls_open_record` enforces them (ssl/tls_record.cc): a ciphertext fragment
+  over 16 704 is record_overflow before decryption (:134-136); an opened
+  plaintext over 16 384 is record_overflow after it (:203-209) — on the
+  plaintext server flight and the protected records alike. While the null
+  cipher is installed only the record-version MAJOR byte is checked (so
+  version-negotiation failure alerts stay decodable); once keys are active,
+  every protected record — Finished, alerts, application data — must carry
+  exactly 0x0303 or the connection aborts protocol_version (:117-125).
+- BoringSSL's record-layer budgets (ssl/tls_record.cc:30-46, :475-481): 32
+  consecutive empty handshake records are tolerated (kMaxEmptyRecords) and
+  the 33rd aborts unexpected_message; 4 consecutive warning alerts other than
+  close_notify are tolerated while the handshake continues (kMaxWarningAlerts)
+  and the 5th aborts unexpected_message; an alert record carries EXACTLY 2
+  bytes and anything else is decode_error (`ssl_process_alert`, :446-450).
+  Sequence numbers are uint64 and never wrap: at 2^64−1 the read side fails
+  locally with internal_error 80 and the write side refuses to seal without
+  an alert (:177-181, :300-304).
+- ChangeCipherSpec per RFC 5246 §7.1: exactly the single byte 0x01 — any
+  other payload is illegal_parameter (ssl/s3_pkt.cc:305-309) — and a second
+  CCS where the protected Finished belongs aborts unexpected_message: a CCS
+  is never a protected record, so its type is checked before opening
+  (SSL_R_UNEXPECTED_RECORD, ssl/s3_both.cc:490-495).
+
+Where it stops (tracked in #59): no TLS 1.2 session resumption (session
+tickets are parsed and discarded), no client certificates, no static-RSA /
+DHE / CBC suites, no renegotiation (a post-handshake HelloRequest is answered
+fatal no_renegotiation, ssl_lib.cc:773-797), no record splitting for CBC.
+
 ## Resumed handshake (PSK + DHE)
 
 `connectTls` accepts `resumptionTicket` (`TlsResumptionTicket`): when the
@@ -717,7 +770,9 @@ through `TlsOptions` is tracked in #91.
   #91
 - 0-RTT early data — never offered; `max_early_data_size` from a ticket is
   stored informationally only
-- Mutual TLS (client certificate)
+- Mutual TLS (client certificate) — a TLS 1.2 server that requests a client
+  certificate gets the empty-Certificate reply (no CertificateVerify) and the
+  handshake completes; configuring a client certificate is not supported yet
 - Certificate-Transparency: the SCT list inside a certificate entry is not
   parsed and no CT policy is enforced (`certificatePolicy.requireSct` is
   rejected with `TlsOptionsError`) — Chrome enforces CT for publicly trusted

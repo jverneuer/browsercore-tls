@@ -421,9 +421,15 @@ function encodeExtensionBody(
         case ExtensionType.SIGNATURE_ALGORITHMS:
             return encodeSignatureAlgorithms(config.signatureAlgorithms);
         case ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION:
+            // RFC 7301 §3.1: the ALPN extension body is a ProtocolNameList,
+            // which carries AT LEAST one ProtocolName — an empty list is
+            // rejected by peers with decode_error (OpenSSL
+            // tls_parse_ctos_alpn "bad extension"). A profile that lists ext
+            // 16 without protocols cannot advertise a valid empty list, so
+            // the extension is OMITTED instead.
             return config.alpnProtocols !== undefined && config.alpnProtocols.length > 0
                 ? encodeAlpn(config.alpnProtocols)
-                : new Uint8Array(0);
+                : undefined;
         case ExtensionType.APPLICATION_SETTINGS:
             return encodeApplicationSettings(config.alpnProtocols);
         case ExtensionType.APPLICATION_SETTINGS_OLD:
