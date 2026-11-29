@@ -40,18 +40,20 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadRecordMacError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12RecordOverflowError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13CertificateVerifyDecodeError, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadRecordMacError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12RecordOverflowError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13CertificateVerifyDecodeError, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, TlsHandshakeFramingError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
-import { ContentType, MAX_PLAINTEXT_FRAGMENT, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
 import {
     ensureOpen,
     handleAlert as handleAlertRecord,
     withTimeout,
+    ContentType,
+    MAX_PLAINTEXT_FRAGMENT,
     readEncryptedRecord,
     writeEncryptedRecord,
+    type encryptRecord,
     runClientHandshake,
-    splitHandshakeMessages,
+    HandshakeMessageReassembler,
     updateTrafficSecrets,
     readHeaderBytes,
     readRawRecord,
@@ -60,6 +62,9 @@ import {
     type HandshakeContext,
 } from "./connection/index.js";
 import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, writeProtectedRecord as writeTls12ProtectedRecord, type Tls12SessionState } from "./tls12/driver.js";
+// Type-only direct import (erased at runtime — no dependency-cycle risk): the
+// ALPS codepoint union the handshake driver stores on the connection.
+import type { AlpsCodepoint } from "./connection/handshake-messages.js";
 import { SessionCache, parseNewSessionTicket, type ResumptionTicket } from "./session/session-cache.js";
 
 /** Default handshake timeout in milliseconds. */
@@ -218,6 +223,14 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public serverAppSecret!: Uint8Array;
     /** True once handshake traffic keys are derived — gates sendAlert during handshake. */
     public hsTrafficReady = false;
+    /**
+     * The application_settings codepoint the client must send (its own OFFERED
+     * codepoint, after the server's ALPS ack passed the BoringSSL validation
+     * gates — HandshakeContext). Set by the driver during the server flight;
+     * the driver then emits the client's application_settings message before
+     * the client Finished. Undefined → ALPS not negotiated → no message sent.
+     */
+    public applicationSettingsCodepoint: AlpsCodepoint | undefined;
     /** Mutable: current handshake phase, updated by the driver for timeout attribution. */
     public currentPhase: HandshakePhase = "init";
     /**
@@ -247,6 +260,15 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
 
     /** Decrypted application payloads awaiting consumption by read(). */
     private appReadQueue: Uint8Array[] = [];
+
+    /**
+     * Record-to-message reassembly buffer for POST-HANDSHAKE handshake records
+     * (NewSessionTicket, KeyUpdate, CertificateRequest — RFC 8446 §4.6). A
+     * post-handshake message may span several records (RFC 8446 §5.1); the
+     * buffer retains the trailing partial message between read() calls until
+     * the remaining records complete it.
+     */
+    private readonly postHandshakeReassembly = new HandshakeMessageReassembler();
 
     /**
      * Injected event provider backend (decouples from node:events).
@@ -399,6 +421,17 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.readBuffer = readBuffer;
             this.serverAppSeq++;
             if (innerType === ContentType.APPLICATION_DATA) {
+                // RFC 8446 §5.1 / BoringSSL ssl/tls_record.cc:251-254: while a
+                // handshake message is still being reassembled, no other record
+                // type may interleave with it.
+                if (this.postHandshakeReassembly.bufferedLength > 0) {
+                    throw new TlsHandshakeFramingError(
+                        "application",
+                        AlertDescription.UNEXPECTED_MESSAGE,
+                        "application data record interleaved with an incomplete " +
+                            "post-handshake handshake message",
+                    );
+                }
                 return { payload: content };
             }
             // eslint-disable-next-line no-await-in-loop
@@ -449,12 +482,27 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         for (;;) {
             // Sequential by necessity: each record mutates readBuffer and the
             // read sequence in order.
-            // eslint-disable-next-line no-await-in-loop
-            const header = await readHeaderBytes(this.readBuffer, this.transport, this.onDebug);
+            let header: { raw: Uint8Array; length: number; readBuffer: Uint8Array };
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                header = await readHeaderBytes(this.readBuffer, this.transport, this.onDebug);
+            } catch (cause) {
+                // main's record-layer readHeaderBytes enforces the 16 704
+                // ciphertext limit itself (TlsHandshakeFramingError carrying
+                // record_overflow 22, ssl/tls_record.cc:132-137) — the same
+                // abort applies to the TLS 1.2 path: alert, tear down, reject.
+                const mapped = ensureTlsError(cause);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw cause;
+            }
             // The BoringSSL open-side guards run BEFORE decryption: the
             // version check (ssl/tls_record.cc:108-120 — a protected record
             // carries exactly 0x0303; mismatch → protocol_version) and the
-            // ciphertext limit (:134-136 — over 2^14+2048 → record_overflow).
+            // ciphertext limit (:134-136 — over SSL3_RT_MAX_ENCRYPTED_LENGTH →
+            // record_overflow; defense-in-depth behind readHeaderBytes' own
+            // 16 704 check).
             try {
                 assertTls12IncomingRecord("application", header.raw);
             } catch (cause) {
@@ -758,8 +806,11 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * before connection teardown (RFC 8446 §6).
      *
      * Routing is by ERROR CLASS first (each TLS 1.2 class carries its
-     * BoringSSL SSL_AD_* alert — see the class docs in errors.ts), then by the
-     * legacy message-substring markers, then by handshake phase:
+     * BoringSSL SSL_AD_* alert — see the class docs in errors.ts), then
+     * framing errors carry their own IANA alert (record_overflow 22 /
+     * illegal_parameter 47 / unexpected_message 10 / decode_error 50 — the
+     * alerts BoringSSL sends for the same faults), then by the legacy
+     * message-substring markers, then by handshake phase:
      *
      * - `decrypt_error` (51): Tls12BadSignatureError; TLS 1.3
      *   certificate_verify / finished failures; TlsDecryptError
@@ -767,14 +818,22 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *   ServerHello policy), Tls12UnsupportedGroupError,
      *   Tls12BadEcdhePointError, Tls12WrongSignatureSchemeError,
      *   Tls13WrongSignatureSchemeError (TLS 1.3 CertificateVerify scheme vs
-     *   certificate key); legacy "downgrade"/"illegal" message markers
-     *   (TLS 1.3 downgrade sentinel)
+     *   certificate key); ALPS ack without a matching h2 ALPN (BoringSSL
+     *   ssl/extensions.cc ssl_check_serverhello_tlsext); legacy
+     *   "downgrade"/"illegal" message markers (TLS 1.3 downgrade sentinel)
      * - `protocol_version` (70): Tls12ProtocolVersionError — a TLS 1.2
      *   ServerHello negotiated a version outside this client's set
      * - `unsupported_extension` (110): Tls12UnsupportedExtensionError — a
-     *   TLS 1.2 ServerHello carried an extension that must not be there
+     *   TLS 1.2 ServerHello carried an extension that must not be there;
+     *   unsolicited server extensions on the TLS 1.3 path (e.g. an ALPS ack
+     *   the ClientHello never offered, BoringSSL ssl_scan_serverhello_tlsext
+     *   `hs->extensions.sent` check)
      * - `unexpected_message` (10): Tls12UnexpectedMessageError — a TLS 1.2
      *   server flight message out of sequence, or a required one missing
+     * - `bad_record_mac` (20): Tls12BadRecordMacError — a TLS 1.2 record that
+     *   failed AEAD authentication (tamper/replay)
+     * - `record_overflow` (22): Tls12RecordOverflowError — a TLS 1.2 record
+     *   beyond the RFC 5246 §6.2.1 limits
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decode_error` (50): Tls12ServerHelloDecodeError (malformed TLS 1.2
      *   ServerHello/extension structure), Tls13ServerHelloDecodeError
@@ -791,6 +850,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         // ensureTlsError wraps non-TlsError exceptions (TlsHandshakeError,
         // TlsDecryptError) in a TlsError with the original as .cause.
         const cause = error.cause;
+        if (cause instanceof TlsHandshakeFramingError) {
+            return cause.alertDescription;
+        }
         if (cause instanceof TlsHandshakeError) {
             // TLS 1.2 typed errors route by CLASS, BEFORE the legacy
             // message-substring fallback: BoringSSL picks the alert from the
@@ -883,6 +945,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             if (message.includes("downgrade") || message.includes("illegal")) {
                 return AlertDescription.ILLEGAL_PARAMETER;
             }
+            if (message.includes("unsupported_extension")) {
+                return AlertDescription.UNSUPPORTED_EXTENSION;
+            }
             if (cause.phase === "certificate") {
                 return AlertDescription.BAD_CERTIFICATE;
             }
@@ -929,9 +994,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             return;
         }
         if (innerType === ContentType.HANDSHAKE) {
-            // Post-handshake handshake messages: KeyUpdate (RFC 8446 §4.6.3)
-            // rotates traffic keys; NewSessionTicket and others are ignored for now.
-            await this.handlePostHandshakeMessage(content);
+            // Post-handshake handshake messages (RFC 8446 §4.6): KeyUpdate
+            // rotates traffic keys; NewSessionTicket and others are stored or
+            // ignored. The record's content may hold a complete message, a
+            // fragment of one, or both (RFC 8446 §5.1) — feed the reassembly
+            // buffer and dispatch whatever became complete.
+            const messages = this.postHandshakeReassembly.feed(content, "application");
+            for (const msg of messages) {
+                const typeByte = msg[0];
+                if (typeByte === HandshakeType.KEY_UPDATE) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.handleKeyUpdate(msg.subarray(4));
+                } else if (typeByte === HandshakeType.NEW_SESSION_TICKET) {
+                    this.handleNewSessionTicket(msg.subarray(4));
+                }
+            }
             return;
         }
         // CHANGE_CIPHER_SPEC or APPLICATION_DATA inside an encrypted record:
@@ -939,24 +1016,6 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         throw new TlsHandshakeError("application", {
             cause: new Error(`unexpected post-handshake record type ${innerType}`),
         });
-    }
-
-    /**
-     * Split a decrypted post-handshake handshake record into individual messages
-     * and dispatch each by type. KeyUpdate rotates traffic keys; NewSessionTicket
-     * is parsed and stored in the session cache for future resumption.
-     */
-    private async handlePostHandshakeMessage(content: Uint8Array): Promise<void> {
-        const messages = splitHandshakeMessages(content);
-        for (const msg of messages) {
-            const typeByte = msg[0];
-            if (typeByte === HandshakeType.KEY_UPDATE) {
-                // eslint-disable-next-line no-await-in-loop
-                await this.handleKeyUpdate(msg.subarray(4));
-            } else if (typeByte === HandshakeType.NEW_SESSION_TICKET) {
-                this.handleNewSessionTicket(msg.subarray(4));
-            }
-        }
     }
 
     /**

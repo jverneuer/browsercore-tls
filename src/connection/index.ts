@@ -19,14 +19,26 @@ export {
     parseAlpnFromEncryptedExtensions,
     readEncryptedHandshakeMessage,
     splitHandshakeMessages,
+    HandshakeMessageReassembler,
+    MAX_HANDSHAKE_MESSAGE_LEN,
+    MAX_EMPTY_HANDSHAKE_RECORDS,
     validateCertificateChain,
 } from "./handshake-messages.js";
 export {
     readEncryptedRecord,
     readHeaderBytes,
     readRawRecord,
+    stripInnerContentType,
     writeEncryptedRecord,
     writeRecord,
+    MAX_ENCRYPTED_RECORD_LENGTH,
+    MAX_TLS13_PLAINTEXT_RECORD,
+    CLIENT_HELLO_RECORD_VERSION,
+    cipherSuiteToAead,
+    ContentType,
+    MAX_PLAINTEXT_FRAGMENT,
+    serializeRecordHeader,
+    type encryptRecord,
 } from "./record-layer.js";
 export { runHandshake, runClientHandshake, type HandshakeContext, type HandshakeOutcome } from "./handshake-driver.js";
 export { updateTrafficSecrets } from "../crypto/keySchedule.js";

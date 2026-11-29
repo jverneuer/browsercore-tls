@@ -11,7 +11,7 @@ import { createTestCryptoProvider, createMockEventProvider } from "../test-helpe
 import { createCipheriv } from "node:crypto";
 import { connectTls, generateKeyShares, TlsConnectionImpl } from "../../src/tls.js";
 import { runHandshake, type HandshakeContext } from "../../src/connection/handshake-driver.js";
-import { Tls12BadRecordMacError, Tls12ProtocolVersionError, Tls12RecordOverflowError, TlsError, TlsHandshakeError } from "../../src/errors.js";
+import { Tls12BadRecordMacError, Tls12ProtocolVersionError, Tls12RecordOverflowError, TlsError, TlsHandshakeError, TlsHandshakeFramingError } from "../../src/errors.js";
 import type { CipherSuite } from "../../src/types.js";
 import { TLS_1_2, TLS_1_3, type ClientHelloConfig } from "../../src/types.js";
 import { handshakeToRecord, Tls12ServerSim } from "./tls12-server-sim.js";
@@ -279,8 +279,15 @@ describe("TLS 1.2 session surface (read / write / alerts / close)", () => {
         const header = new Uint8Array([23, 0x03, 0x03, (20000 >> 8) & 0xff, 20000 & 0xff]);
         transport.readQueue.push(header);
         const error = await connection.read().catch((e: unknown) => e);
-        expect(error).toBeInstanceOf(Tls12RecordOverflowError);
-        expect((error as Tls12RecordOverflowError).cause?.message).toMatch(/ENCRYPTED_LENGTH_TOO_LONG/);
+        // The 16 704 ciphertext limit is enforced at both layers: main's
+        // record-layer readHeaderBytes (TlsHandshakeFramingError carrying
+        // alert 22) for records read through it, and our
+        // assertTls12IncomingRecord (Tls12RecordOverflowError) as
+        // defense-in-depth. Either class must map to record_overflow 22.
+        const isOverflow = error instanceof Tls12RecordOverflowError
+            || (error instanceof TlsHandshakeFramingError && error.alertDescription === 22);
+        expect(isOverflow).toBe(true);
+        expect((error as Error).message).toMatch(/ENCRYPTED_LENGTH_TOO_LONG|exceeds the 16704|record header declares/);
         const alert = transport.written[transport.written.length - 1];
         if (alert === undefined) {
             throw new Error("no alert record written");

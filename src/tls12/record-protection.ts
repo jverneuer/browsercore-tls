@@ -292,9 +292,19 @@ function openTls12ChaChaFragment(
     return decryptRecord(fragment, key, nonce, aad, "CHACHA20-POLY1305", crypto);
 }
 
-/** The RFC 5246 §6.2.1 limits: TLSCompressed.fragment ≤ 2^14, TLSCiphertext.fragment ≤ 2^14 + 2048. */
+/**
+ * The record limits tls_open_record actually enforces (ssl/tls_record.cc —
+ * version-agnostic across TLS 1.2 and 1.3): the ciphertext fragment is capped
+ * at SSL3_RT_MAX_ENCRYPTED_LENGTH = 16 704 (SSL3_RT_MAX_PLAIN_LENGTH 16 384 +
+ * SSL3_RT_MAX_ENCRYPTED_OVERHEAD 320, include/openssl/ssl3.h — main's
+ * record-layer exports the same 16 704 as MAX_ENCRYPTED_RECORD_LENGTH), and
+ * the opened plaintext at SSL3_RT_MAX_PLAIN_LENGTH = 16 384 (with the TLS 1.3
+ * inner-type allowance absent for TLS 1.2, whose records keep their real
+ * content type). RFC 5246 §6.2.1's 2^14 + 2048 is the theoretical bound;
+ * BoringSSL tightens it to 16 704 and our guard matches the implementation.
+ */
 const TLS12_MAX_PLAINTEXT_LENGTH = 16_384 as const;
-const TLS12_MAX_ENCRYPTED_LENGTH = 18_432 as const;
+const TLS12_MAX_ENCRYPTED_LENGTH = 16_704 as const;
 
 /**
  * Validate one INCOMING record header before decryption (the five raw header
@@ -333,7 +343,7 @@ export function assertTls12IncomingRecord(
     if (length > TLS12_MAX_ENCRYPTED_LENGTH) {
         throw new Tls12RecordOverflowError(
             phase,
-            `TLS 1.2 ciphertext fragment length ${length} exceeds the RFC 5246 §6.2.1 maximum of ${TLS12_MAX_ENCRYPTED_LENGTH} (BoringSSL SSL_R_ENCRYPTED_LENGTH_TOO_LONG, ssl/tls_record.cc:134-136)`,
+            `TLS 1.2 ciphertext fragment length ${length} exceeds the SSL3_RT_MAX_ENCRYPTED_LENGTH maximum of ${TLS12_MAX_ENCRYPTED_LENGTH} (BoringSSL SSL_R_ENCRYPTED_LENGTH_TOO_LONG, ssl/tls_record.cc:134-136)`,
         );
     }
     void onVersion;

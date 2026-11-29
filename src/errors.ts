@@ -76,6 +76,30 @@ export class TlsHandshakeError extends Error {
 }
 
 /**
+ * A record/handshake FRAMING fault (RFC 8446 §5, §5.1): a record that exceeds
+ * its length limit, a handshake message that exceeds the reassembly cap, or a
+ * record type that violates the handshake-interleaving rules. A subclass of
+ * {@link TlsHandshakeError} so the phase attribution and the handshake-failure
+ * teardown path keep working; `alertDescription` carries the IANA alert the
+ * connection sends for the fault — the same alert BoringSSL sends for the
+ * corresponding condition (record_overflow at ssl/tls_record.cc:132-137 and
+ * :202-210; illegal_parameter at ssl/s3_both.cc:418-436; unexpected_message at
+ * ssl/tls_record.cc:251-254; decode_error at ssl/tls_record.cc:212-218). The
+ * connection's error-to-alert mapping reads this property instead of guessing
+ * from the message text.
+ */
+export class TlsHandshakeFramingError extends TlsHandshakeError {
+    /** IANA alert description to send before teardown (RFC 8446 §6). */
+    public readonly alertDescription: number;
+
+    constructor(phase: HandshakePhase, alertDescription: number, message: string) {
+        super(phase, { cause: new Error(message) });
+        this.name = "TlsHandshakeFramingError";
+        this.alertDescription = alertDescription;
+    }
+}
+
+/**
  * Why certificate validation failed. One reason per failure decision in the
  * certificate path (RFC 5280 §6.1), at the granularity a caller matching on
  * the error needs: which rule failed, and (through the message) which
@@ -224,23 +248,23 @@ export const AlertDescription = {
     CLOSE_NOTIFY: 0,
     /** An AEAD record failed authentication — tag mismatch, tampering or a replayed/out-of-order sequence number (RFC 5246 §6.2.3.3; BoringSSL SSL_AD_BAD_RECORD_MAC, include/openssl/ssl3.h SSL3_AD_BAD_RECORD_MAC 20, sent from tls_record.cc:188-192). */
     BAD_RECORD_MAC: 20,
-    /** A message arrived out of the negotiated sequence, or one the current key exchange requires was missing (RFC 5246 §7.4; BoringSSL SSL_AD_UNEXPECTED_MESSAGE, include/openssl/ssl3.h SSL3_AD_UNEXPECTED_MESSAGE 10). */
+    /** A message arrived out of the negotiated sequence, or one the current state cannot process (out of sequence, interleaved with a fragmented handshake message per RFC 8446 §5.1; BoringSSL SSL_AD_UNEXPECTED_MESSAGE, include/openssl/ssl3.h SSL3_AD_UNEXPECTED_MESSAGE 10). */
     UNEXPECTED_MESSAGE: 10,
     /** Unacceptable cipher suite or version negotiation. */
     HANDSHAKE_FAILURE: 40,
     /** Certificate chain validation or hostname check failed. */
     BAD_CERTIFICATE: 42,
-    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel). */
+    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel, ALPS ack without ALPN). */
     ILLEGAL_PARAMETER: 47,
-    /** A handshake message was malformed and could not be decoded (e.g. a TLS 1.2 CertificateRequest with an empty/odd signature-algorithms list). */
+    /** A handshake message was malformed and could not be decoded (a TLS 1.2 CertificateRequest with an empty/odd signature-algorithms list; a protected record whose outer type is not application_data in the reassembly reader). */
     DECODE_ERROR: 50,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
-    /** A record exceeded the RFC 5246 §6.2.1 size limits (ciphertext 2^14+2048, plaintext 2^14; BoringSSL SSL_AD_RECORD_OVERFLOW, include/openssl/ssl3.h SSL_AD_RECORD_OVERFLOW 22, sent from tls_record.cc:134-136 and :203-208). */
+    /** A record exceeds the RFC 5246 §6.2.1 size limits (ciphertext 2^14+2048, plaintext 2^14; BoringSSL SSL_AD_RECORD_OVERFLOW = 22, include/openssl/ssl3.h, sent from tls_record.cc:134-136 and :203-208 — NOT 52, which would collide with an unassigned code point). */
     RECORD_OVERFLOW: 22,
     /** The negotiated protocol version is not one this client supports (BoringSSL SSL_AD_PROTOCOL_VERSION, include/openssl/tls1.h TLS1_AD_PROTOCOL_VERSION 70). */
     PROTOCOL_VERSION: 70,
-    /** The ServerHello carried an extension this client cannot accept (BoringSSL SSL_AD_UNSUPPORTED_EXTENSION, include/openssl/tls1.h TLS1_AD_UNSUPPORTED_EXTENSION 110). */
+    /** The ServerHello carried an extension this client cannot accept (BoringSSL SSL_AD_UNSUPPORTED_EXTENSION, include/openssl/tls1.h TLS1_AD_UNSUPPORTED_EXTENSION 110; an unsolicited ALPS ack takes the same alert). */
     UNSUPPORTED_EXTENSION: 110,
     /** Unexpected exception not covered by a more specific alert. */
     INTERNAL_ERROR: 80,

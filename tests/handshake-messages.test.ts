@@ -13,11 +13,16 @@ const crypto = createTestCryptoProvider();
 import { generateKeyPairSync, createSign, constants } from "node:crypto";
 import {
     parseAlpnFromEncryptedExtensions,
+    parseApplicationSettingsAckFromEncryptedExtensions,
+    offeredApplicationSettingsCodepoint,
+    validateApplicationSettingsAck,
+    buildClientApplicationSettingsMessage,
     parseCertificateMessage,
     validateCertificateChain,
     buildClientFinishedMessage,
     readEncryptedHandshakeMessage,
     splitHandshakeMessages,
+    HandshakeMessageReassembler,
     certificateVerifySignedContent,
     verifyCertificateVerify,
 } from "../src/connection/handshake-messages.js";
@@ -163,6 +168,132 @@ describe("parseAlpnFromEncryptedExtensions", () => {
     it("returns undefined when the declared name length exceeds the data", () => {
         const body = extBlock(ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION, new Uint8Array([0x00, 0x01, 99]));
         expect(parseAlpnFromEncryptedExtensions(body)).toBeUndefined();
+    });
+});
+
+// ---------------------------------------------------------------------------
+// ALPS: ack parsing, offer computation, ack validation, client message bytes
+// ---------------------------------------------------------------------------
+
+describe("parseApplicationSettingsAckFromEncryptedExtensions", () => {
+    it("returns an empty list when EE carries no application_settings extension", () => {
+        const body = extBlock(ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION, alpnBody("h2"));
+        expect(parseApplicationSettingsAckFromEncryptedExtensions(body)).toEqual([]);
+    });
+
+    it("returns [17613] for a new-codepoint ack", () => {
+        const body = extBlock(ExtensionType.APPLICATION_SETTINGS, new Uint8Array(0));
+        expect(parseApplicationSettingsAckFromEncryptedExtensions(body)).toEqual([17613]);
+    });
+
+    it("returns [17513] for a legacy-codepoint ack", () => {
+        const body = extBlock(ExtensionType.APPLICATION_SETTINGS_OLD, new Uint8Array(0));
+        expect(parseApplicationSettingsAckFromEncryptedExtensions(body)).toEqual([17513]);
+    });
+
+    it("returns BOTH codepoints for a double ack", () => {
+        // One EE extensions block carrying two application_settings extensions.
+        const old = extBlock(ExtensionType.APPLICATION_SETTINGS_OLD, new Uint8Array(0)).subarray(2);
+        const neu = extBlock(ExtensionType.APPLICATION_SETTINGS, new Uint8Array(0)).subarray(2);
+        const inner = concatBytes(old, neu);
+        const body = concatBytes(new Uint8Array([0x00, inner.length]), inner);
+        expect(parseApplicationSettingsAckFromEncryptedExtensions(body)).toEqual([17613, 17513]);
+    });
+});
+
+describe("offeredApplicationSettingsCodepoint", () => {
+    it("returns 17613 when the extension order lists the new codepoint", () => {
+        expect(offeredApplicationSettingsCodepoint([0, 10, 17613, 43], ["h2", "http/1.1"])).toBe(17613);
+    });
+
+    it("returns 17513 when the extension order lists ONLY the legacy codepoint", () => {
+        expect(offeredApplicationSettingsCodepoint([0, 10, 17513, 43], ["h2"])).toBe(17513);
+    });
+
+    it("returns undefined when the extension order lists neither codepoint", () => {
+        expect(offeredApplicationSettingsCodepoint([0, 10, 43], ["h2"])).toBeUndefined();
+    });
+
+    it("returns undefined when the ALPN list has no h2 (the encoder omits the extension)", () => {
+        expect(offeredApplicationSettingsCodepoint([0, 10, 17613, 43], ["http/1.1"])).toBeUndefined();
+    });
+
+    it("defaults the ALPN list to h2 when the profile lists none", () => {
+        expect(offeredApplicationSettingsCodepoint([0, 10, 17613, 43], undefined)).toBe(17613);
+    });
+});
+
+describe("validateApplicationSettingsAck", () => {
+    it("accepts a matching ack and returns the OFFERED codepoint to send", () => {
+        expect(
+            validateApplicationSettingsAck({
+                ackedCodepoints: [17613],
+                offeredCodepoint: 17613,
+                negotiatedAlpn: "h2",
+            }),
+        ).toBe(17613);
+    });
+
+    it("accepts a legacy (17513) ack but still returns the offered 17613", () => {
+        expect(
+            validateApplicationSettingsAck({
+                ackedCodepoints: [17513],
+                offeredCodepoint: 17613,
+                negotiatedAlpn: "h2",
+            }),
+        ).toBe(17613);
+    });
+
+    it("throws unsupported_extension (110) when the ClientHello offered no application_settings", () => {
+        try {
+            validateApplicationSettingsAck({ ackedCodepoints: [17613], offeredCodepoint: undefined, negotiatedAlpn: "h2" });
+            expect.unreachable("expected the unsolicited ack to be rejected");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsHandshakeError);
+            expect((e as TlsHandshakeError).phase).toBe("encrypted_extensions");
+            expect((e as TlsHandshakeError).cause?.message).toMatch(/unsupported_extension \(110\)/);
+        }
+    });
+
+    it("throws unsupported_extension (110) when BOTH codepoints are acked", () => {
+        try {
+            validateApplicationSettingsAck({ ackedCodepoints: [17513, 17613], offeredCodepoint: 17613, negotiatedAlpn: "h2" });
+            expect.unreachable("expected the double ack to be rejected");
+        } catch (e) {
+            expect((e as TlsHandshakeError).cause?.message).toMatch(/unsupported_extension \(110\)/);
+        }
+    });
+
+    it("throws illegal_parameter (47) when the ack arrives without ALPN", () => {
+        try {
+            validateApplicationSettingsAck({ ackedCodepoints: [17613], offeredCodepoint: 17613, negotiatedAlpn: undefined });
+            expect.unreachable("expected the ack-without-ALPN to be rejected");
+        } catch (e) {
+            expect((e as TlsHandshakeError).cause?.message).toMatch(/illegal_parameter \(47\)/);
+        }
+    });
+
+    it("throws illegal_parameter (47) when the negotiated protocol is outside the offered ALPS list", () => {
+        try {
+            validateApplicationSettingsAck({ ackedCodepoints: [17613], offeredCodepoint: 17613, negotiatedAlpn: "http/1.1" });
+            expect.unreachable("expected the non-h2 ack to be rejected");
+        } catch (e) {
+            expect((e as TlsHandshakeError).cause?.message).toMatch(/illegal_parameter \(47\)/);
+        }
+    });
+});
+
+describe("buildClientApplicationSettingsMessage", () => {
+    it("emits the Chrome-exact h2 bytes: type 8, offered codepoint 17613, empty settings", () => {
+        expect(Array.from(buildClientApplicationSettingsMessage(17613, new Uint8Array(0)))).toEqual([
+            0x08, 0x00, 0x00, 0x06, 0x00, 0x04, 0x44, 0xcd, 0x00, 0x00,
+        ]);
+    });
+
+    it("emits the legacy codepoint bytes when THAT codepoint is offered", () => {
+        expect(Array.from(buildClientApplicationSettingsMessage(17513, new Uint8Array(0)))).toEqual([
+            0x08, 0x00, 0x00, 0x06, 0x00, 0x04, 0x44, 0x69, 0x00, 0x00,
+        ]);
     });
 });
 
@@ -680,7 +811,7 @@ describe("readEncryptedHandshakeMessage", () => {
         whole.set(body, 4);
 
         const record = encryptHandshakeRecord(whole, 0);
-        const result = await readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto);
+        const result = await readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions");
         expect(result.whole).toEqual(whole);
         expect(result.body).toEqual(body);
         expect(result.readBuffer.length).toBe(0);
@@ -690,7 +821,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const header = serializeRecordHeader(ContentType.HANDSHAKE, 4);
         const buf = concatBytes(header, new Uint8Array(4));
         await expect(
-            readEncryptedHandshakeMessage(buf, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto),
+            readEncryptedHandshakeMessage(buf, new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -703,7 +834,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const nonce = xorNonce(HS_TRAFFIC.iv, 0);
         const ciphertext = encryptRecord(plaintext, HS_TRAFFIC.key, nonce, header, "AES-128-GCM", crypto);
         await expect(
-            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto),
+            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -713,7 +844,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const nonce = xorNonce(HS_TRAFFIC.iv, 0);
         const ciphertext = encryptRecord(zeros, HS_TRAFFIC.key, nonce, header, "AES-128-GCM", crypto);
         await expect(
-            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto),
+            readEncryptedHandshakeMessage(concatBytes(header, ciphertext), new FakeTransport(), "AES-128-GCM", HS_TRAFFIC, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -722,7 +853,7 @@ describe("readEncryptedHandshakeMessage", () => {
         const record = encryptHandshakeRecord(whole, 0);
         const wrong = { key: new Uint8Array(16).fill(0x00), iv: HS_TRAFFIC.iv };
         await expect(
-            readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", wrong, 0, crypto),
+            readEncryptedHandshakeMessage(record, new FakeTransport(), "AES-128-GCM", wrong, 0, crypto, new HandshakeMessageReassembler(), "encrypted_extensions"),
         ).rejects.toThrow(TlsDecryptError);
     });
 });

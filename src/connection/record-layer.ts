@@ -16,13 +16,39 @@
 import type { Transport } from "@browsercore/transport";
 import type { CryptoProvider } from "@browsercore/contracts";
 import type { TrafficSecrets } from "../types.js";
-import { TlsDecryptError, TlsHandshakeError } from "../errors.js";
-import { ContentType, decryptRecord, encryptRecord, parseRecordHeader, readContentType, serializeRecordHeader } from "../record/record.js";
+import { AlertDescription, TlsDecryptError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
+import { ContentType, MAX_PLAINTEXT_FRAGMENT, decryptRecord, encryptRecord, parseRecordHeader, readContentType, serializeRecordHeader } from "../record/record.js";
 // Re-exported so the version-specific drivers consume the whole record surface
 // (frame constants + content types + header serializer) from this one module.
-export { CLIENT_HELLO_RECORD_VERSION, cipherSuiteToAead, ContentType, serializeRecordHeader } from "../record/record.js";
+export {
+    CLIENT_HELLO_RECORD_VERSION,
+    cipherSuiteToAead,
+    ContentType,
+    MAX_PLAINTEXT_FRAGMENT,
+    serializeRecordHeader,
+} from "../record/record.js";
+export type { encryptRecord } from "../record/record.js";
 /** AEAD authentication tag length for every cipher we support (bytes). */
 export const AEAD_TAG_LENGTH = 16;
+
+/**
+ * Maximum TLSCiphertext fragment length, in bytes (RFC 8446 §5 / BoringSSL
+ * SSL3_RT_MAX_ENCRYPTED_LENGTH): SSL3_RT_MAX_ENCRYPTED_OVERHEAD (256 +
+ * SSL3_RT_MAX_MD_SIZE = 320, include/openssl/ssl3.h:144) plus
+ * SSL3_RT_MAX_PLAIN_LENGTH (16384, ssl3.h:133) = 320 + 16384 (ssl3.h:157-158).
+ * A record header declaring more is rejected with a record_overflow alert
+ * before its fragment is read (BoringSSL ssl/tls_record.cc:132-137; the RFC
+ * caps TLSPlaintext.length at 2^14 and mandates the record_overflow alert).
+ */
+export const MAX_ENCRYPTED_RECORD_LENGTH = 16_704 as const;
+
+/**
+ * Maximum decrypted TLS 1.3 record payload INCLUDING the inner content type
+ * byte: SSL3_RT_MAX_PLAIN_LENGTH + 1 (BoringSSL checks the plaintext against
+ * this limit while the type byte is still attached and rejects with
+ * record_overflow, ssl/tls_record.cc:202-210).
+ */
+export const MAX_TLS13_PLAINTEXT_RECORD: number = MAX_PLAINTEXT_FRAGMENT + 1;
 
 /** Concatenate byte chunks into a single buffer. */
 export function concat(...chunks: readonly Uint8Array[]): Uint8Array {
@@ -94,16 +120,79 @@ export async function ensureBytes(
 /**
  * Read the 5-byte record header and return it raw (needed as AEAD AAD) plus the
  * parsed length and the buffer left after consuming the header.
+ *
+ * A header declaring more than {@link MAX_ENCRYPTED_RECORD_LENGTH} ciphertext
+ * bytes is rejected with a record_overflow alert (RFC 8446 §5.1 caps
+ * TLSPlaintext.length at 2^14; BoringSSL enforces the same bound at
+ * ssl/tls_record.cc:132-137) — before the (possibly hostile) fragment is read.
  */
 export async function readHeaderBytes(
     readBuffer: Uint8Array,
     transport: RecordTransport,
     onDebug?: (msg: string) => void,
+    phase: HandshakePhase = "application",
 ): Promise<{ raw: Uint8Array; length: number; readBuffer: Uint8Array }> {
     const buffer = await ensureBytes(readBuffer, transport, 5, onDebug);
     const raw = buffer.subarray(0, 5);
     const parsed = parseRecordHeader(raw);
+    if (parsed.length > MAX_ENCRYPTED_RECORD_LENGTH) {
+        throw new TlsHandshakeFramingError(
+            phase,
+            AlertDescription.RECORD_OVERFLOW,
+            `record header declares ${parsed.length} ciphertext bytes, above the ` +
+                `${MAX_ENCRYPTED_RECORD_LENGTH}-byte limit (record_overflow)`,
+        );
+    }
     return { raw, length: parsed.length, readBuffer: buffer };
+}
+
+/**
+ * Strip the TLS 1.3 record payload protection remnants: find the inner content
+ * type byte (the last non-zero byte of the plaintext), validate it, and return
+ * it together with the content that precedes it.
+ *
+ * The plaintext — content || inner type || optional zero padding — is checked
+ * against {@link MAX_TLS13_PLAINTEXT_RECORD} while the type byte is still
+ * attached and rejected with a record_overflow alert (BoringSSL
+ * ssl/tls_record.cc:202-210). An all-zero plaintext has no type byte at all;
+ * BoringSSL's padding-strip loop rejects the same fault with decrypt_error
+ * (ssl/tls_record.cc:220-225).
+ */
+export function stripInnerContentType(
+    plaintext: Uint8Array,
+    phase: HandshakePhase,
+): { innerType: ContentType; content: Uint8Array } {
+    if (plaintext.length > MAX_TLS13_PLAINTEXT_RECORD) {
+        throw new TlsHandshakeFramingError(
+            phase,
+            AlertDescription.RECORD_OVERFLOW,
+            `decrypted record plaintext is ${plaintext.length} bytes, above the ` +
+                `${MAX_TLS13_PLAINTEXT_RECORD}-byte limit (record_overflow)`,
+        );
+    }
+    // plaintext = content || innerType || optional zero padding. Find the type.
+    let end = plaintext.length;
+    while (end > 0 && plaintext[end - 1] === 0) {
+        end--;
+    }
+    if (end === 0) {
+        throw new TlsHandshakeFramingError(
+            phase,
+            AlertDescription.DECRYPT_ERROR,
+            "encrypted record plaintext is all zero padding",
+        );
+    }
+    const innerTypeByte = plaintext[end - 1];
+    if (innerTypeByte === undefined) {
+        // end > 0 above guarantees the index is in bounds.
+        throw new TlsHandshakeFramingError(
+            phase,
+            AlertDescription.DECODE_ERROR,
+            "encrypted record plaintext ended before the inner content type byte",
+        );
+    }
+    const innerType = readContentType(innerTypeByte);
+    return { innerType, content: plaintext.subarray(0, end - 1) };
 }
 
 /** Read a complete record given its already-consumed header. Returns the new buffer. */
@@ -143,32 +232,21 @@ export async function readEncryptedRecord(
     const header = await readHeaderBytes(readBuffer, transport, onDebug);
     const record = await readRawRecord(header.readBuffer, transport, header, onDebug);
     if (record.type !== ContentType.APPLICATION_DATA) {
-        throw new TlsHandshakeError("application", {
-            cause: new Error(`expected encrypted APPLICATION_DATA record, got ${record.type}`),
-        });
+        // A protected TLS 1.3 record must carry the outer type application_data;
+        // BoringSSL rejects any other outer type with decode_error
+        // (ssl/tls_record.cc:212-218).
+        throw new TlsHandshakeFramingError(
+            "application",
+            AlertDescription.DECODE_ERROR,
+            `expected encrypted APPLICATION_DATA record, got ${record.type}`,
+        );
     }
     const nonce = xorNonce(traffic.iv, seq);
     onDebug?.(`AEAD decrypt: algorithm=${aead}, seq=${seq}, ciphertext_len=${record.fragment.length}`);
     const plaintext = decryptRecord(record.fragment, traffic.key, nonce, header.raw, aead, provider);
     onDebug?.(`AEAD decrypt: success, plaintext_len=${plaintext.length}`);
-    // plaintext = content || innerType || optional zero padding. Find the type.
-    let end = plaintext.length;
-    while (end > 0 && plaintext[end - 1] === 0) {
-        end--;
-    }
-    if (end === 0) {
-        throw new TlsHandshakeError("application", {
-            cause: new Error("encrypted record plaintext is all zero padding"),
-        });
-    }
-    const innerTypeByte = plaintext[end - 1];
-    if (innerTypeByte === undefined) {
-        throw new TlsHandshakeError("application", {
-            cause: new Error("encrypted record plaintext ended before the inner content type byte"),
-        });
-    }
-    const innerType = readContentType(innerTypeByte);
-    return { innerType, content: plaintext.subarray(0, end - 1), readBuffer: record.readBuffer };
+    const { innerType, content } = stripInnerContentType(plaintext, "application");
+    return { innerType, content, readBuffer: record.readBuffer };
 }
 
 /**
