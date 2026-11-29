@@ -56,6 +56,8 @@ interface LoopbackServerOptions {
     readonly ciphers: string;
     /** Request a client certificate (accepting clients that send none). */
     readonly requestCert?: boolean;
+    /** Echo every data chunk instead of only the first. */
+    readonly echoAll?: boolean;
     readonly alpn?: readonly string[];
 }
 
@@ -82,9 +84,15 @@ async function startLoopbackServer(options: LoopbackServerOptions): Promise<Loop
                 // Client-side aborts (negative tests) close the socket from
                 // under the server — not a test failure by itself.
             });
-            socket.once("data", (chunk: Buffer) => {
-                socket.write(chunk);
-            });
+            if (options.echoAll === true) {
+                socket.on("data", (chunk: Buffer) => {
+                    socket.write(chunk);
+                });
+            } else {
+                socket.once("data", (chunk: Buffer) => {
+                    socket.write(chunk);
+                });
+            }
         },
     );
     await new Promise<void>((resolve) => {
@@ -119,7 +127,11 @@ function tls12Profile(suite: ClientHelloConfig["cipherSuites"][number], signatur
         cipherSuites: [suite],
         extensionOrder: [0, 10, 11, 13, 16, 18, 23, 35, 43, 51, 5, 65281],
         keyShareGroups: ["x25519"],
-        supportedGroups: ["x25519", "secp256r1"],
+        // secp384r1 is required for the AES-256-GCM suites: OpenSSL's TLS 1.2
+        // server pairs the ECDHE curve strength with the cipher, so
+        // AES-256-GCM needs a curve in the client's supported_groups that
+        // carries ≥192-bit security (the same list real Chrome advertises).
+        supportedGroups: ["x25519", "secp256r1", "secp384r1"],
         signatureAlgorithms,
         supportedVersions: [TLS_1_3],
         serverName: "example.com",
@@ -156,6 +168,86 @@ async function connectToLoopback(server: LoopbackServer, profile: ClientHelloCon
     });
     return { transport, connection };
 }
+
+// ---------------------------------------------------------------------------
+// L6 end-to-end matrix: the six offered ECDHE AEAD suites × the RSA-2048 and
+// ECDSA P-256/P-384 key types, with/without ALPN, client-certificate request,
+// session tickets (the profile advertises ext 35, node sends one, the client
+// discards it) and renegotiation_info (node echoes RI in every TLS 1.2
+// ServerHello — every happy path here exercises it).
+// ---------------------------------------------------------------------------
+
+const SUITE_MATRIX: readonly {
+    readonly suite: ClientHelloConfig["cipherSuites"][number];
+    readonly serverCipher: string;
+    readonly pair: string;
+    readonly signatureAlgorithms: ClientHelloConfig["signatureAlgorithms"];
+}[] = [
+    { suite: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", serverCipher: "ECDHE-RSA-AES128-GCM-SHA256", pair: "rsa-pss-sha384", signatureAlgorithms: ["rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384"] },
+    { suite: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", serverCipher: "ECDHE-RSA-AES256-GCM-SHA384", pair: "rsa-pss-sha384", signatureAlgorithms: ["rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384"] },
+    { suite: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", serverCipher: "ECDHE-RSA-CHACHA20-POLY1305", pair: "rsa-pss-sha384", signatureAlgorithms: ["rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384"] },
+    { suite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", serverCipher: "ECDHE-ECDSA-AES128-GCM-SHA256", pair: "ecdsa-p256", signatureAlgorithms: ["ecdsa_secp256r1_sha256"] },
+    { suite: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", serverCipher: "ECDHE-ECDSA-AES256-GCM-SHA384", pair: "ecdsa-p384", signatureAlgorithms: ["ecdsa_secp384r1_sha384"] },
+    { suite: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", serverCipher: "ECDHE-ECDSA-CHACHA20-POLY1305", pair: "ecdsa-p256", signatureAlgorithms: ["ecdsa_secp256r1_sha256"] },
+];
+
+describe("L6 matrix — six ECDHE AEAD suites on loopback TLS 1.2", () => {
+    for (const entry of SUITE_MATRIX) {
+        it(`completes ${entry.suite} against node:tls`, async () => {
+            const server = await startLoopbackServer({
+                pair: entry.pair,
+                ciphers: entry.serverCipher,
+            });
+            try {
+                const profile = tls12Profile(entry.suite, entry.signatureAlgorithms);
+                const { transport, connection } = await connectToLoopback(server, profile, entry.pair);
+                expect(connection.state.state).toBe("open");
+                expect(connection.protocolVersion).toEqual(TLS_1_2);
+                expect(connection.cipherSuite).toBe(entry.suite);
+                await connection.write(new TextEncoder().encode("matrix"));
+                const echoed = await connection.read();
+                expect(new TextDecoder().decode(echoed.payload)).toBe("matrix");
+                await connection.close();
+                await transport.close();
+            } finally {
+                await server.close();
+            }
+        }, 20_000);
+    }
+
+    it("completes a large response spanning many records (100 KB echo across ~7 records)", async () => {
+        const server = await startLoopbackServer({
+            pair: RSA_PAIR,
+            ciphers: "ECDHE-RSA-AES128-GCM-SHA256",
+            echoAll: true,
+        });
+        try {
+            const { transport, connection } = await connectToLoopback(server, RSA_PROFILE, RSA_PAIR);
+            // 100 KB: the server's response spans ~7 records at the 2^14 cap;
+            // consecutive read() calls reassemble it.
+            const payload = new Uint8Array(100_000).map((_, i) => i & 0xff);
+            await connection.write(payload);
+            const chunks: Uint8Array[] = [];
+            let received = 0;
+            while (received < payload.length) {
+                const data = await connection.read();
+                chunks.push(data.payload);
+                received += data.payload.length;
+            }
+            const combined = new Uint8Array(received);
+            let offset = 0;
+            for (const chunk of chunks) {
+                combined.set(chunk, offset);
+                offset += chunk.length;
+            }
+            expect(combined).toEqual(payload);
+            await connection.close();
+            await transport.close();
+        } finally {
+            await server.close();
+        }
+    }, 30_000);
+});
 
 describe("TLS 1.2 handshake over loopback TCP (node:tls server, TLSv1.2)", () => {
     it("completes the RSA ECDHE handshake, exchanges application data, and closes", async () => {

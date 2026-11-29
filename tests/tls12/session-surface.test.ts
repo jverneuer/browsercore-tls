@@ -8,14 +8,23 @@
 import { describe, expect, it } from "vitest";
 import { FakeTransport } from "../fake-transport.js";
 import { createTestCryptoProvider, createMockEventProvider } from "../test-helpers.js";
+import { createCipheriv } from "node:crypto";
 import { connectTls, generateKeyShares, TlsConnectionImpl } from "../../src/tls.js";
 import { runHandshake, type HandshakeContext } from "../../src/connection/handshake-driver.js";
-import { TlsHandshakeError } from "../../src/errors.js";
+import { Tls12BadRecordMacError, Tls12ProtocolVersionError, Tls12RecordOverflowError, TlsError, TlsHandshakeError } from "../../src/errors.js";
 import type { CipherSuite } from "../../src/types.js";
 import { TLS_1_2, TLS_1_3, type ClientHelloConfig } from "../../src/types.js";
 import { handshakeToRecord, Tls12ServerSim } from "./tls12-server-sim.js";
 
 /** Wrap a sealed fragment in the 5-byte TLS 1.2 record header the reader frames. */
+function concatBytes(...chunks: readonly Uint8Array[]): Uint8Array {
+    const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
+    return out;
+}
+
 function frame(contentType: number, fragment: Uint8Array): Uint8Array {
     const out = new Uint8Array(5 + fragment.length);
     out[0] = contentType;
@@ -209,6 +218,151 @@ describe("TLS 1.2 session surface (read / write / alerts / close)", () => {
         // The peer opens a warning close_notify.
         const plaintext = session.protection.openClient(0n, 21, recordBytes.subarray(5));
         expect(Array.from(plaintext)).toEqual([1, 0]);
+    });
+
+    it("read() sends fatal bad_record_mac (20) and tears down on a REPLAYED record", async () => {
+        // A replayed record is sealed against the OLD sequence: after the
+        // counter moved, the tag (whose AAD embeds the sequence) cannot
+        // verify. BoringSSL answers every AEAD Open failure with
+        // SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC + bad_record_mac (20) and
+        // tears the connection down (ssl/tls_record.cc:188-192).
+        const { connection, transport, session } = makeOpenConnection();
+        const sealed = frame(23, session.protection.sealServer(0n, 23, new TextEncoder().encode("first")));
+        transport.readQueue.push(sealed);
+        const data = await connection.read();
+        expect(new TextDecoder().decode(data.payload)).toBe("first");
+        // The SAME record again — a replay.
+        transport.readQueue.push(sealed);
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12BadRecordMacError);
+        expect(connection.state.state).toBe("closed");
+        // The fatal bad_record_mac alert reached the wire as a PROTECTED
+        // record (type 21); open it with the client write keys and check the
+        // plaintext: fatal (2) / bad_record_mac (20).
+        const alert = transport.written[transport.written.length - 1];
+        if (alert === undefined) {
+            throw new Error("no alert record written");
+        }
+        expect(alert[0]).toBe(21);
+        const alertPlaintext = session.protection.openClient(0n, 21, alert.subarray(5));
+        expect(Array.from(alertPlaintext)).toEqual([2, 20]);
+        void session;
+    });
+
+    it("read() sends fatal bad_record_mac on TAMPERED ciphertext", async () => {
+        const { connection, transport, session } = makeOpenConnection();
+        const sealed = frame(23, session.protection.sealServer(0n, 23, new TextEncoder().encode("untampered")));
+        const tamperOffset = sealed.length - 18;
+        if (tamperOffset < 5 || sealed[tamperOffset] === undefined) {
+            throw new Error("sealed fragment too short to tamper");
+        }
+        sealed[tamperOffset] ^= 0xff; // flip one ciphertext byte (inside the tag-covered region)
+        transport.readQueue.push(sealed);
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12BadRecordMacError);
+        expect(connection.state.state).toBe("closed");
+        const alert = transport.written[transport.written.length - 1];
+        if (alert === undefined) {
+            throw new Error("no alert record written");
+        }
+        expect(alert[0]).toBe(21);
+        const alertPlaintext = session.protection.openClient(0n, 21, alert.subarray(5));
+        expect(Array.from(alertPlaintext)).toEqual([2, 20]);
+    });
+
+    it("read() sends record_overflow (22) for a ciphertext fragment over 2^14+2048", async () => {
+        const { connection, transport, session } = makeOpenConnection();
+        // A header claiming a ciphertext fragment beyond the RFC 5246 §6.2.1
+        // maximum (BoringSSL SSL_R_ENCRYPTED_LENGTH_TOO_LONG →
+        // record_overflow, ssl/tls_record.cc:134-136). Checked BEFORE
+        // decryption, so no valid ciphertext is needed.
+        const header = new Uint8Array([23, 0x03, 0x03, (20000 >> 8) & 0xff, 20000 & 0xff]);
+        transport.readQueue.push(header);
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12RecordOverflowError);
+        expect((error as Tls12RecordOverflowError).cause?.message).toMatch(/ENCRYPTED_LENGTH_TOO_LONG/);
+        const alert = transport.written[transport.written.length - 1];
+        if (alert === undefined) {
+            throw new Error("no alert record written");
+        }
+        expect(alert[0]).toBe(21);
+        const alertPlaintext = session.protection.openClient(0n, 21, alert.subarray(5));
+        expect(Array.from(alertPlaintext)).toEqual([2, 22]);
+        expect(connection.state.state).toBe("closed");
+    });
+
+    it("read() sends record_overflow (22) for plaintext over 2^14 after opening", async () => {
+        // A record that frames within the ciphertext limit but decrypts to
+        // plaintext beyond 2^14 (BoringSSL SSL_R_DATA_LENGTH_TOO_LONG →
+        // record_overflow, ssl/tls_record.cc:203-208). A compliant server can
+        // never send this, so the record is sealed with the node:crypto
+        // oracle directly (which has no seal-side cap) — exactly what a
+        // hostile peer would do.
+        const { connection, transport } = makeOpenConnection();
+        const key = KEYS.server.key;
+        const fixedIv = KEYS.server.fixedIv;
+        const oversized = new Uint8Array(16_385).fill(0x01);
+        const explicit = new Uint8Array(8); // seq 0
+        const aad = new Uint8Array(13);
+        aad[8] = 23;
+        aad[9] = 0x03;
+        aad[10] = 0x03;
+        aad[11] = (oversized.length >> 8) & 0xff;
+        aad[12] = oversized.length & 0xff;
+        const nonce = new Uint8Array(12);
+        nonce.set(fixedIv, 0);
+        nonce.set(explicit, 4);
+        const cipher = createCipheriv("aes-128-gcm", key, Buffer.from(nonce));
+        cipher.setAAD(Buffer.from(aad));
+        const sealed = new Uint8Array(concatBytes(explicit, new Uint8Array(Buffer.concat([cipher.update(Buffer.from(oversized)), cipher.final()])), new Uint8Array(cipher.getAuthTag())));
+        transport.readQueue.push(frame(23, sealed));
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12RecordOverflowError);
+        expect((error as Tls12RecordOverflowError).cause?.message).toMatch(/DATA_LENGTH_TOO_LONG/);
+    });
+
+    it("read() sends protocol_version (70) for a protected record with a wrong version", async () => {
+        // BoringSSL checks the record version ONCE KEYS ARE ACTIVE
+        // (ssl/tls_record.cc:108-120): != 0x0303 →
+        // SSL_R_WRONG_VERSION_NUMBER + protocol_version. The check fires
+        // BEFORE decryption, so the version test uses the session's keys only
+        // to build a realistic fragment.
+        const { connection, transport, session } = makeOpenConnection();
+        const sealed = frame(23, session.protection.sealServer(0n, 23, new TextEncoder().encode("x")));
+        sealed[1] = 0x02; // version 0x0203
+        transport.readQueue.push(sealed);
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12ProtocolVersionError);
+        expect((error as Tls12ProtocolVersionError).versionWire).toBe(0x0203);
+        const alert = transport.written[transport.written.length - 1];
+        if (alert === undefined) {
+            throw new Error("no alert record written");
+        }
+        expect(alert[0]).toBe(21);
+        const alertPlaintext = session.protection.openClient(0n, 21, alert.subarray(5));
+        expect(Array.from(alertPlaintext)).toEqual([2, 70]);
+    });
+
+    it("write() refuses to seal at the top of the uint64 sequence range without an alert", async () => {
+        // RFC 5246 §6.1 forbids wrapping; BoringSSL refuses to seal with
+        // ERR_R_OVERFLOW and NO alert (ssl/tls_record.cc:300-304) — the
+        // record is not sent and the connection fails locally.
+        const { connection, transport, session } = makeOpenConnection();
+        session.clientWriteSeq = 0xffff_ffff_ffff_ffffn;
+        const error = await connection.write(new Uint8Array([1])).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsError);
+        expect((error as TlsError).message).toContain("ERR_R_OVERFLOW");
+        expect(transport.written.length).toBe(0);
+    });
+
+    it("read() reassembles application data delivered in odd transport chunks", async () => {
+        // Record boundaries vs transport boundaries: one record delivered in
+        // three arbitrary chunks (5, 3, rest) — the framing layer buffers.
+        const { connection, transport, session } = makeOpenConnection();
+        const sealed = frame(23, session.protection.sealServer(0n, 23, new TextEncoder().encode("chunked delivery")));
+        transport.readQueue.push(sealed.subarray(0, 5), sealed.subarray(5, 8), sealed.subarray(8));
+        const data = await connection.read();
+        expect(new TextDecoder().decode(data.payload)).toBe("chunked delivery");
     });
 
     it("handshake() is idempotent on an already-open connection", async () => {

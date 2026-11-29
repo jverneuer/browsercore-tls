@@ -516,12 +516,41 @@ shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
 extension is emitted and the ClientHello is byte-identical to the
 non-resuming build.
 
+## TLS 1.2 support (server-negotiated fallback)
+
+When the ServerHello negotiates TLS 1.2, the handshake driver branches to
+`runTls12Handshake()` and completes the full RFC 5246 flight through the same
+`connectTls` API:
+
+- The six ECDHE AEAD suites (RFC 5288 §8 / RFC 7905 §4: ECDHE_RSA and
+  ECDHE_ECDSA × AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), the AES-GCM
+  records with the RFC 5288 §3 nonce and the RFC 5246 §6.2.3.3 additional
+  data, ChaCha20-Poly1305 records per RFC 7905 §2.
+- The RFC 5246 §6.3 key block and the RFC 7627 extended master secret (the
+  `extended_master_secret` echo switches the derivation).
+- ServerKeyExchange signatures verified against the certificate key with the
+  offered-scheme gate (BoringSSL `tls12_check_peer_sigalg`); SHA-1
+  ServerKeyExchange signatures are accepted as a last resort (BoringSSL's
+  default verify list ends with them, ssl/extensions.cc:305-318) while SHA-1
+  certificate signatures stay rejected.
+- The downgrade sentinel (RFC 8446 §4.1.3), the empty client `Certificate`
+  reply when the server requests a client certificate (BoringSSL
+  `ssl_send_tls12_certificate`), session tickets received and discarded, and
+  bad_record_mac/record_overflow teardowns (ssl/tls_record.cc:188-192,
+  :134-136).
+
+Where it stops (tracked in #59): no TLS 1.2 session resumption (session
+tickets are parsed and discarded), no client certificates, no static-RSA /
+DHE / CBC suites, no renegotiation, no record splitting for CBC.
+
 ## Not implemented
 
 - Session resumption / PSK / 0-RTT — NewSessionTickets are parsed and cached
   (`TlsConnection.getResumptionTicket()`), but the PSK is never offered in a
   subsequent ClientHello (tracked in #91)
-- Mutual TLS (client certificate)
+- Mutual TLS (client certificate) — a TLS 1.2 server that requests a client
+  certificate gets the empty-Certificate reply (no CertificateVerify) and the
+  handshake completes; configuring a client certificate is not supported yet
 - Key-share groups beyond X25519, secp256r1, secp384r1, X25519MLKEM768, Secp256r1MLKEM768 and Secp384r1MLKEM1024: groups without a crypto backend (secp521r1, x448, FFDHE) are skipped — supported_groups keeps the full profile list — and only a profile whose key-share groups are ALL unsupported fails the handshake with a typed error. X25519Kyber768 sends a classical-only X25519 share under the hybrid group id (strict peers may reject it)
 
 ## Development

@@ -50,11 +50,11 @@
  */
 
 import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
-import { Tls12UnexpectedMessageError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
+import { Tls12BadRecordMacError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
 import { validateParsedCertificateChain, type Certificate } from "../connection/handshake-messages.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
 import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage } from "./messages.js";
-import { createTls12RecordProtection, type Tls12RecordProtection } from "./record-protection.js";
+import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection, type Tls12RecordProtection } from "./record-protection.js";
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
 import { verifyServerKeyExchange, type Tls12ServerHelloAccepted } from "./server-key-exchange.js";
 
@@ -62,6 +62,7 @@ import { verifyServerKeyExchange, type Tls12ServerHelloAccepted } from "./server
 // consumes alongside this driver, routed through ONE tls12 import.
 export { parseTls12ServerHello } from "./server-hello.js";
 export { isTls12AeadCipherSuite } from "./record-types.js";
+export { assertTls12IncomingRecord, assertTls12OpenedPlaintext } from "./record-protection.js";
 export type { Tls12AeadCipherSuite };
 import { deriveTls12KeyBlock, deriveTls12MasterSecret, tls12FinishedVerifyData } from "./key-derivation.js";
 import { generateTls12KeyShare, tls12PreMasterSecret } from "./key-agreement.js";
@@ -269,6 +270,16 @@ class PlaintextFlightReader {
         return this.readBuffer;
     }
 
+    /** Read one record with the BoringSSL open-side guards at the reader's phase. */
+    private async readTls12Record(): Promise<{ type: ContentType; fragment: Uint8Array; readBuffer: Uint8Array }> {
+        const header = await readHeaderBytes(this.readBuffer, this.transport, this.onDebug);
+        // ssl/tls_record.cc: the version check applies once keys are active,
+        // the ciphertext limit always — both before any decryption
+        // (assertTls12IncomingRecord holds the citations).
+        assertTls12IncomingRecord(this.phase, header.raw);
+        return readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
+    }
+
     setPhase(phase: HandshakePhase): void {
         this.phase = phase;
     }
@@ -299,9 +310,7 @@ class PlaintextFlightReader {
             // readBuffer and the loop decides on the record type just read,
             // so the reads cannot be parallelized.
             // eslint-disable-next-line no-await-in-loop
-            const header = await readHeaderBytes(this.readBuffer, this.transport, this.onDebug);
-            // eslint-disable-next-line no-await-in-loop
-            const record = await readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
+            const record = await this.readTls12Record();
             this.readBuffer = record.readBuffer;
             if (record.type === ContentType.HANDSHAKE) {
                 this.buffered = concatBytes(this.buffered, record.fragment);
@@ -426,6 +435,15 @@ export async function writeProtectedRecord(
             cause: new Error(`TLS 1.2 record plaintext too large: ${plaintext.length} bytes`),
         });
     }
+    // RFC 5246 §6.1: sequence numbers are uint64 and MUST NOT wrap. BoringSSL
+    // refuses to seal at the top of the range with ERR_R_OVERFLOW — the record
+    // is NOT sent and the connection fails locally, WITHOUT an alert
+    // (ssl/tls_record.cc:300-304).
+    if (session.clientWriteSeq === 0xffff_ffff_ffff_ffffn) {
+        throw new TlsError("TLS 1.2 write sequence number exhausted (2^64-1) — BoringSSL ERR_R_OVERFLOW, ssl/tls_record.cc:300-304", {
+            contentType,
+        });
+    }
     const sealed = session.protection.sealClient(session.clientWriteSeq, contentType, plaintext);
     const header = serializeRecordHeader(contentType, sealed.length, 0x0303);
     await transport.write(concatBytes(header, sealed));
@@ -443,9 +461,25 @@ async function readProtectedRecord(
     onDebug: ((msg: string) => void) | undefined,
 ): Promise<{ type: ContentType; plaintext: Uint8Array; readBuffer: Uint8Array }> {
     const header = await readHeaderBytes(readBuffer, transport, onDebug);
+    assertTls12IncomingRecord("finished", header.raw);
     const record = await readRawRecord(header.readBuffer, transport, header, onDebug);
-    const plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
+    let plaintext: Uint8Array;
+    try {
+        plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
+    } catch (cause) {
+        // BoringSSL answers EVERY AEAD Open failure — tag mismatch (tampering)
+        // or a replayed/out-of-order sequence (the sequence feeds the nonce and
+        // the AAD) — with bad_record_mac and tears the connection down
+        // (ssl/tls_record.cc:188-192); decrypt_error is reserved for
+        // handshake-cryptographic failures.
+        throw new Tls12BadRecordMacError(
+            "finished",
+            "TLS 1.2 record authentication failed (tampered ciphertext, replayed or out-of-order record — BoringSSL SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC, ssl/tls_record.cc:188-192)",
+            cause instanceof Error ? { cause } : undefined,
+        );
+    }
     session.serverReadSeq += 1n;
+    assertTls12OpenedPlaintext("finished", plaintext.length);
     return { type: record.type, plaintext, readBuffer: record.readBuffer };
 }
 
@@ -725,6 +759,7 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
 
     input.setPhase("finished");
     const ccsHeader = await readHeaderBytes(reader.currentBuffer(), transport, onDebug);
+    assertTls12IncomingRecord("finished", ccsHeader.raw);
     const ccs = await readRawRecord(ccsHeader.readBuffer, transport, ccsHeader, onDebug);
     if (ccs.type !== ContentType.CHANGE_CIPHER_SPEC) {
         throw new Tls12UnexpectedMessageError(

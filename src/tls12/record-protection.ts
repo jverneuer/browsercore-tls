@@ -49,7 +49,7 @@
  */
 
 import type { CryptoProvider } from "@browsercore/contracts";
-import { TlsDecryptError, TlsError } from "../errors.js";
+import { Tls12ProtocolVersionError, Tls12RecordOverflowError, TlsDecryptError, TlsError, type HandshakePhase } from "../errors.js";
 import { assertNever } from "../utils.js";
 import {
     MAX_PLAINTEXT_FRAGMENT,
@@ -290,6 +290,68 @@ function openTls12ChaChaFragment(
     const plaintextLength = fragment.length - TLS12_AEAD_TAG_LENGTH;
     const aad = buildTls12Aad(seq, contentType, plaintextLength);
     return decryptRecord(fragment, key, nonce, aad, "CHACHA20-POLY1305", crypto);
+}
+
+/** The RFC 5246 §6.2.1 limits: TLSCompressed.fragment ≤ 2^14, TLSCiphertext.fragment ≤ 2^14 + 2048. */
+const TLS12_MAX_PLAINTEXT_LENGTH = 16_384 as const;
+const TLS12_MAX_ENCRYPTED_LENGTH = 18_432 as const;
+
+/**
+ * Validate one INCOMING record header before decryption (the five raw header
+ * bytes as they arrived). BoringSSL's tls_open_record enforces both rules
+ * BEFORE touching the AEAD:
+ *
+ * - version: a protected record carries exactly the negotiated version
+ *   0x0303; a mismatch is WRONG_VERSION_NUMBER + protocol_version
+ *   (ssl/tls_record.cc:108-120 — while the null cipher is installed only the
+ *   version MAJOR byte is checked, so version-negotiation failure alerts
+ *   remain decodable before the keys change, exactly as here: this guard runs
+ *   only once the keys are active).
+ * - ciphertext fragment: over SSL3_RT_MAX_ENCRYPTED_LENGTH (2^14 + 2048) is
+ *   SSL_R_ENCRYPTED_LENGTH_TOO_LONG + record_overflow (:134-136).
+ *
+ * CBC suites never negotiate with this client (the six in-scope suites are
+ * AEAD per RFC 5288 §3 / RFC 7905 §2), so there is no padding-related
+ * plaintext limit and no CBC record splitting to model.
+ */
+export function assertTls12IncomingRecord(
+    phase: HandshakePhase,
+    raw: Uint8Array,
+    onVersion?: (versionWire: number) => void,
+): void {
+    const version = raw[1] === undefined || raw[2] === undefined ? 0 : (raw[1] << 8) | raw[2];
+    if (version !== TLS12_RECORD_VERSION) {
+        // BoringSSL: SSL_R_WRONG_VERSION_NUMBER + SSL_AD_PROTOCOL_VERSION
+        // (ssl/tls_record.cc:117-120). The Tls12ProtocolVersionError class
+        // routes protocol_version by type.
+        throw new Tls12ProtocolVersionError(
+            version,
+            `TLS 1.2 protected record version must be 0x0303, got 0x${version.toString(16).padStart(4, "0")} (BoringSSL SSL_R_WRONG_VERSION_NUMBER, ssl/tls_record.cc:117-120)`,
+        );
+    }
+    const length = raw[3] === undefined || raw[4] === undefined ? 0 : (raw[3] << 8) | raw[4];
+    if (length > TLS12_MAX_ENCRYPTED_LENGTH) {
+        throw new Tls12RecordOverflowError(
+            phase,
+            `TLS 1.2 ciphertext fragment length ${length} exceeds the RFC 5246 §6.2.1 maximum of ${TLS12_MAX_ENCRYPTED_LENGTH} (BoringSSL SSL_R_ENCRYPTED_LENGTH_TOO_LONG, ssl/tls_record.cc:134-136)`,
+        );
+    }
+    void onVersion;
+}
+
+/**
+ * Validate one decrypted record's plaintext against the 2^14 TLSCompressed
+ * limit — the OPEN-side rule BoringSSL applies after decryption
+ * (ssl/tls_record.cc:203-208: `out->size() > SSL3_RT_MAX_PLAIN_LENGTH` →
+ * SSL_R_DATA_LENGTH_TOO_LONG + record_overflow).
+ */
+export function assertTls12OpenedPlaintext(phase: HandshakePhase, plaintextLength: number): void {
+    if (plaintextLength > TLS12_MAX_PLAINTEXT_LENGTH) {
+        throw new Tls12RecordOverflowError(
+            phase,
+            `TLS 1.2 opened plaintext length ${plaintextLength} exceeds the RFC 5246 §6.2.1 maximum of ${TLS12_MAX_PLAINTEXT_LENGTH} (BoringSSL SSL_R_DATA_LENGTH_TOO_LONG, ssl/tls_record.cc:203-208)`,
+        );
+    }
 }
 
 /**

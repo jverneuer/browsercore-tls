@@ -222,6 +222,8 @@ export type AlertLevel = "warning" | "fatal";
 export const AlertDescription = {
     /** Graceful close (RFC 8446 §6.1). */
     CLOSE_NOTIFY: 0,
+    /** An AEAD record failed authentication — tag mismatch, tampering or a replayed/out-of-order sequence number (RFC 5246 §6.2.3.3; BoringSSL SSL_AD_BAD_RECORD_MAC, include/openssl/ssl3.h SSL3_AD_BAD_RECORD_MAC 20, sent from tls_record.cc:188-192). */
+    BAD_RECORD_MAC: 20,
     /** A message arrived out of the negotiated sequence, or one the current key exchange requires was missing (RFC 5246 §7.4; BoringSSL SSL_AD_UNEXPECTED_MESSAGE, include/openssl/ssl3.h SSL3_AD_UNEXPECTED_MESSAGE 10). */
     UNEXPECTED_MESSAGE: 10,
     /** Unacceptable cipher suite or version negotiation. */
@@ -234,6 +236,8 @@ export const AlertDescription = {
     DECODE_ERROR: 50,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
+    /** A record exceeded the RFC 5246 §6.2.1 size limits (ciphertext 2^14+2048, plaintext 2^14; BoringSSL SSL_AD_RECORD_OVERFLOW, include/openssl/ssl3.h SSL_AD_RECORD_OVERFLOW 22, sent from tls_record.cc:134-136 and :203-208). */
+    RECORD_OVERFLOW: 22,
     /** The negotiated protocol version is not one this client supports (BoringSSL SSL_AD_PROTOCOL_VERSION, include/openssl/tls1.h TLS1_AD_PROTOCOL_VERSION 70). */
     PROTOCOL_VERSION: 70,
     /** The ServerHello carried an extension this client cannot accept (BoringSSL SSL_AD_UNSUPPORTED_EXTENSION, include/openssl/tls1.h TLS1_AD_UNSUPPORTED_EXTENSION 110). */
@@ -698,6 +702,64 @@ export class Tls13WrongSignatureSchemeError extends TlsHandshakeError {
         super("certificate_verify", { cause });
         this.name = "Tls13WrongSignatureSchemeError";
         this.schemeWire = schemeWire;
+    }
+}
+
+/**
+ * A TLS 1.2 record failed AEAD authentication — an authentication-tag
+ * mismatch (tampered ciphertext), a replayed or out-of-order record (the
+ * sequence number feeds the nonce and the AAD, so a record replayed against a
+ * moved counter fails the tag), or a truncated fragment. BoringSSL answers
+ * every Open failure the same way:
+ *
+ * ```
+ * if (!ssl->s3->aead_read_ctx->Open(...)) {
+ *   OPENSSL_PUT_ERROR(SSL, SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC);
+ *   *out_alert = SSL_AD_BAD_RECORD_MAC;
+ *   return ssl_open_record_error;
+ * }
+ * ```
+ * (tls_open_record, ssl/tls_record.cc:188-192) — bad_record_mac (20), NOT
+ * decrypt_error: decrypt_error is reserved for handshake-cryptographic
+ * failures (Finished, CertificateVerify), never record protection. The
+ * connection is torn down.
+ *
+ * WHY a dedicated class: the error-to-alert mapping routes by class identity
+ * BEFORE the phase fallback, so this error sends bad_record_mac by TYPE. A
+ * subclass of {@link TlsHandshakeError}; `phase` names the record position.
+ */
+export class Tls12BadRecordMacError extends TlsHandshakeError {
+    constructor(phase: HandshakePhase, message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super(phase, { cause });
+        this.name = "Tls12BadRecordMacError";
+    }
+}
+
+/**
+ * A TLS 1.2 record exceeded the RFC 5246 §6.2.1 size limits: the ciphertext
+ * fragment (which includes the AEAD tag and the GCM explicit nonce) over
+ * 2^14 + 2048, or the opened plaintext over 2^14. BoringSSL answers both with
+ * record_overflow:
+ *
+ * ```
+ * if (ciphertext_len > SSL3_RT_MAX_ENCRYPTED_LENGTH) {
+ *   OPENSSL_PUT_ERROR(SSL, SSL_R_ENCRYPTED_LENGTH_TOO_LONG);
+ *   *out_alert = SSL_AD_RECORD_OVERFLOW;            // tls_record.cc:134-136
+ * ```
+ * and after decryption `out->size() > SSL3_RT_MAX_PLAIN_LENGTH` →
+ * SSL_R_DATA_LENGTH_TOO_LONG + SSL_AD_RECORD_OVERFLOW (:203-208).
+ *
+ * WHY a dedicated class: the error-to-alert mapping routes by class identity
+ * BEFORE the phase fallback, so this error sends record_overflow (22) by
+ * TYPE. A subclass of {@link TlsHandshakeError}; `phase` names the record
+ * position.
+ */
+export class Tls12RecordOverflowError extends TlsHandshakeError {
+    constructor(phase: HandshakePhase, message: string, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super(phase, { cause });
+        this.name = "Tls12RecordOverflowError";
     }
 }
 

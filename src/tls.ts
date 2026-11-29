@@ -40,7 +40,7 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13CertificateVerifyDecodeError, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadRecordMacError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12RecordOverflowError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13CertificateVerifyDecodeError, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, MAX_PLAINTEXT_FRAGMENT, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -59,7 +59,7 @@ import {
     type Certificate,
     type HandshakeContext,
 } from "./connection/index.js";
-import { writeProtectedRecord as writeTls12ProtectedRecord, type Tls12SessionState } from "./tls12/driver.js";
+import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, writeProtectedRecord as writeTls12ProtectedRecord, type Tls12SessionState } from "./tls12/driver.js";
 import { SessionCache, parseNewSessionTicket, type ResumptionTicket } from "./session/session-cache.js";
 
 /** Default handshake timeout in milliseconds. */
@@ -447,15 +447,61 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             });
         }
         for (;;) {
-            // Sequential by necessity: each record mutates readBuffer and
-            // serverHsSeq-equivalent state in order.
+            // Sequential by necessity: each record mutates readBuffer and the
+            // read sequence in order.
             // eslint-disable-next-line no-await-in-loop
             const header = await readHeaderBytes(this.readBuffer, this.transport, this.onDebug);
+            // The BoringSSL open-side guards run BEFORE decryption: the
+            // version check (ssl/tls_record.cc:108-120 — a protected record
+            // carries exactly 0x0303; mismatch → protocol_version) and the
+            // ciphertext limit (:134-136 — over 2^14+2048 → record_overflow).
+            try {
+                assertTls12IncomingRecord("application", header.raw);
+            } catch (cause) {
+                // `cause` already carries the typed record-layer class
+                // (protocol_version or record_overflow); map and rethrow it so
+                // the alert matches the failure exactly.
+                const mapped = ensureTlsError(cause);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw cause;
+            }
             // eslint-disable-next-line no-await-in-loop
             const record = await readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
             this.readBuffer = record.readBuffer;
-            const plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
+            let plaintext: Uint8Array;
+            try {
+                plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
+            } catch (cause) {
+                // An AEAD Open failure — tampered ciphertext, a replayed or
+                // out-of-order record — is bad_record_mac, NOT decrypt_error:
+                // BoringSSL answers every Open failure with
+                // SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC + bad_record_mac
+                // and tears the connection down (ssl/tls_record.cc:188-192).
+                const typed = new Tls12BadRecordMacError(
+                    "application",
+                    "TLS 1.2 record authentication failed (tampered ciphertext, replayed or out-of-order record — BoringSSL SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC, ssl/tls_record.cc:188-192)",
+                    cause instanceof Error ? { cause } : undefined,
+                );
+                const mapped = ensureTlsError(typed);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw typed;
+            }
             session.serverReadSeq += 1n;
+            // The OPEN-side plaintext limit (ssl/tls_record.cc:203-208): over
+            // 2^14 → record_overflow, also alerted and torn down.
+            try {
+                assertTls12OpenedPlaintext("application", plaintext.length);
+            } catch (cause) {
+                const mapped = ensureTlsError(cause);
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
+                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                throw cause;
+            }
             if (record.type === ContentType.APPLICATION_DATA) {
                 return { payload: plaintext };
             }
@@ -756,6 +802,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             if (cause instanceof Tls12BadSignatureError) {
                 // SSL_R_BAD_SIGNATURE → SSL_AD_DECRYPT_ERROR.
                 return AlertDescription.DECRYPT_ERROR;
+            }
+            if (cause instanceof Tls12BadRecordMacError) {
+                // An AEAD record-authentication failure → bad_record_mac,
+                // NEVER decrypt_error: ssl/tls_record.cc:188-192 answers every
+                // aead_read_ctx->Open failure (tag mismatch, tampering, a
+                // replayed or out-of-order record — the sequence feeds the
+                // nonce and the AAD) with SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC
+                // + SSL_AD_BAD_RECORD_MAC.
+                return AlertDescription.BAD_RECORD_MAC;
+            }
+            if (cause instanceof Tls12RecordOverflowError) {
+                // RFC 5246 §6.2.1 size limits → record_overflow
+                // (ssl/tls_record.cc:134-136 ciphertext over 2^14+2048;
+                // :203-208 plaintext over 2^14).
+                return AlertDescription.RECORD_OVERFLOW;
             }
             if (cause instanceof Tls12ProtocolVersionError) {
                 // SSL_R_UNSUPPORTED_PROTOCOL → SSL_AD_PROTOCOL_VERSION
