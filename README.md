@@ -64,6 +64,7 @@ await tls.close();
 | `ProtocolVersion` | discriminated union | `TLS 1.2` / `TLS 1.3` with wire codes |
 | `CipherSuite` | string-literal union | Negotiated AEAD + hash |
 | `ClientHelloConfig` | interface | ClientHello configuration (placeholder for @browsercore/profiles) |
+| `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
 | `TlsProfile` | interface | Named, reusable ClientHello config |
 | `resolveProfile()` | function | Look up a profile by name and fill in serverName |
 | `TlsError` | class | Base typed error |
@@ -445,10 +446,53 @@ the next batch: `@browsercore/quic` stops importing `@browsercore/tls`
 directly and receives the engine via injection, exactly like crypto/transport
 (no-hard-wires invariant).
 
+## Session resumption offer (wire level)
+
+`buildClientHello` takes an optional `psk` argument (`PskIdentity`) that turns
+the ClientHello into a TLS 1.3 resumption offer (RFC 8446 §4.2.11). The caller
+supplies the identity: the ticket bytes verbatim, the ticket's resumption PSK
+(the binder input — it never crosses the wire), the hash of the TICKET's
+cipher suite (it sizes the binder), and the `obfuscatedTicketAge` u32. The
+`src/session/` helpers (package-internal) cover the rest of the caller's job:
+`mayOfferTicket` gates the offer on the ticket's suite being among the offered
+suites, `obfuscatedTicketAge` computes the u32 age
+(`(nowMs − receivedAt + ticketAgeAdd) mod 2^32`), and `buildPskIdentity`
+converts a stored ticket into the wire-ready identity.
+
+On the wire, a PSK-offering ClientHello carries:
+
+- `psk_key_exchange_modes` with the single `psk_dhe_ke` value;
+- `pre_shared_key` as the last extension — after the trailing GREASE and the
+  padding extension — with ONE identity (`ticket<16>` +
+  `obfuscated_ticket_age` u32) and ONE zero-placeholder binder sized by the
+  ticket hash. The padding probe counts the PSK bytes, and servers reject a
+  `pre_shared_key` that is not last with `illegal_parameter`.
+- the placeholder binder is then computed (`computePskBinder`,
+  RFC 8446 §4.2.11.2) as `HMAC(finished_key, Hash(transcript ‖ truncated
+  ClientHello))`, keyed through `HKDF-Extract(0, psk)` → `"res binder"` →
+  `"finished"`, and patched over the last `Hash.length` bytes of the message
+  (`truncateClientHelloForBinder` + `patchPskBinder`).
+
+Invalid inputs fail with the typed `TlsPskError`: a ticket outside the u16
+identity range, a binder longer than the ClientHello, or a ClientHello
+shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
+extension is emitted and the ClientHello is byte-identical to the
+non-resuming build.
+
 ## Not implemented
 
-- NewSessionTicket / session resumption / PSK / 0-RTT
+- Session resumption from `connectTls` — no connection offers a PSK. The
+  connection does receive and store tickets: NewSessionTicket post-handshake
+  messages are parsed, the resumption PSK is derived and kept in a
+  per-connection `SessionCache`, and `getResumptionTicket(serverName)` hands
+  the stored ticket to the caller. What the client does not do is offer one:
+  the handshake driver never consults the store, so every ClientHello it
+  emits is a fresh full handshake — no `pre_shared_key`, no PSK-aware key
+  schedule, no resumed state machine. Tickets received today reach the wire
+  only when a caller feeds one back into `buildClientHello`'s `psk` argument
+  (tracked in #91).
 - Mutual TLS (client certificate)
+- 0-RTT early data (never offered; `max_early_data_size` from a ticket is stored informationally only)
 - Certificate compression
 - Key-share groups beyond X25519, secp256r1, secp384r1, and the X25519MLKEM768 hybrid (secp521r1 / x448 / FFDHE fail with a typed error — the crypto backend does not expose them)
 

@@ -7,7 +7,7 @@
  * but NEVER imports node:crypto directly — that boundary is @browsercore/crypto's job.
  */
 
-import type { Clock, CompressionProvider, CryptoProvider, EventProvider } from "@browsercore/contracts";
+import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId } from "@browsercore/contracts";
 
 export type { Clock, CompressionProvider };
 import type { Transport } from "@browsercore/transport";
@@ -334,6 +334,34 @@ export interface ResumptionTicket {
     readonly cipherSuite: CipherSuite;
     /** Epoch milliseconds when the ticket was received (for TTL enforcement). */
     readonly receivedAt: number;
+}
+
+/**
+ * One offered PSK identity in wire-ready form — the value `buildClientHello`
+ * consumes to append the `pre_shared_key` extension (RFC 8446 §4.2.11) as the
+ * LAST ClientHello extension, after the trailing GREASE. Produced from a
+ * stored ticket by `buildPskIdentity` (`session/psk-offer.ts`); the extension
+ * body is laid out by `session/psk-extension.ts`.
+ */
+export interface PskIdentity {
+    /** The opaque ticket bytes, echoed verbatim as the server's lookup key. */
+    readonly ticket: Uint8Array;
+    /**
+     * Obfuscated ticket age placed in the identity —
+     * `age_ms + ticketAgeAdd mod 2^32` (RFC 8446 §4.2.11;
+     * bssl:extensions.cc `obfuscated_ticket_age = ticket_age +
+     * ticket_age_add`). Hides the ticket's true age from observers.
+     */
+    readonly obfuscatedTicketAge: number;
+    /** The resumption PSK (secret) — feeds the binder, never the wire. */
+    readonly psk: Uint8Array;
+    /**
+     * The hash of the TICKET's cipher suite. The binder placeholder length
+     * and the binder computation follow it — NOT the hash of an offered
+     * suite (bssl:extensions.cc `binder_len =
+     * EVP_MD_size(ssl_session_get_digest(ssl->session.get()))`).
+     */
+    readonly hash: HashId;
 }
 
 /**

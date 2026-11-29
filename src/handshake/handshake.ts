@@ -31,6 +31,7 @@ export {
     GREASE_VALUES,
     generateGreaseValue,
     isGreaseValue,
+    type PskIdentity,
 } from "./client-hello.js";
 export { parseServerHello, type ServerHelloValidation } from "./server-hello.js";
 export {

@@ -15,6 +15,7 @@ import {
     TlsHandshakeError,
     TlsDecryptError,
     TlsAlertError,
+    TlsPskError,
     ensureTlsError,
     ContentType,
     parseRecordHeader,
@@ -81,6 +82,13 @@ describe("barrel re-exports (values)", () => {
         expect(TlsHandshakeError).toBeInstanceOf(Function);
         expect(TlsDecryptError).toBeInstanceOf(Function);
         expect(TlsAlertError).toBeInstanceOf(Function);
+        expect(TlsPskError).toBeInstanceOf(Function);
+    });
+
+    it("re-exports TlsPskError for the public PSK-offer path", () => {
+        const err = new TlsPskError("bound");
+        expect(err).toBeInstanceOf(TlsPskError);
+        expect(err.kind).toBe("TlsPskError");
     });
 
     it("re-exports the record-layer API", () => {
