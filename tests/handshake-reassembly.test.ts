@@ -13,14 +13,15 @@
  * 0a0009998fa180695f3e2071805dc03c9a5f3124): illegal_parameter for a declared
  * length above the reassembly cap (ssl/s3_both.cc:429-433), record_overflow
  * for oversized records (ssl/tls_record.cc:132-137, :202-210),
- * unexpected_message for interleaved records (ssl/tls_record.cc:249-255) and
- * for more than 32 consecutive empty records (ssl/tls_record.cc:34/:232-243).
+ * unexpected_message for interleaved records (ssl/tls_record.cc:251-254) and
+ * for more than 32 consecutive empty records (ssl/tls_record.cc:34/:229-239).
  */
 
 import { describe, it, expect } from "vitest";
 import { connectTls, generateKeyShares, runHandshake, TlsConnectionImpl } from "../src/index.js";
 import {
     AlertDescription,
+    TlsDecryptError,
     TlsHandshakeError,
     TlsHandshakeFramingError,
 } from "../src/errors.js";
@@ -38,7 +39,7 @@ import {
     buildClientFinishedMessage,
     splitHandshakeMessages,
 } from "../src/connection/handshake-messages.js";
-import { MAX_TLS13_PLAINTEXT_RECORD, stripInnerContentType, xorNonce, AEAD_TAG_LENGTH, writeEncryptedRecord } from "../src/connection/record-layer.js";
+import { stripInnerContentType, xorNonce, AEAD_TAG_LENGTH, writeEncryptedRecord } from "../src/connection/record-layer.js";
 import type { HandshakeContext } from "../src/connection/index.js";
 import { transcriptHash } from "../src/connection/key-exchange.js";
 import { deriveApplicationSecrets } from "../src/crypto/keySchedule.js";
@@ -345,6 +346,44 @@ describe("HandshakeMessageReassembler (RFC 8446 §5.1)", () => {
         expect(() => r.feed(header, "certificate")).toThrow(TlsHandshakeFramingError);
     });
 
+    it("accepts a declared length of exactly 102400 bytes at the reassembly cap", () => {
+        // Absolute BoringSSL bound: ssl_max_handshake_message_len for a TLS 1.3
+        // client = max(16384, SSL_MAX_CERT_LIST_DEFAULT = 102400)
+        // (ssl/handshake.cc:147-153, ssl.h:4863) — 102400 is the last accepted
+        // declared length (asserted as a literal, not the exported constant).
+        const r = new HandshakeMessageReassembler();
+        const header = new Uint8Array([8, 0x01, 0x90, 0x00]); // 0x019000 = 102400
+        expect(r.feed(header, "encrypted_extensions")).toHaveLength(0);
+        expect(r.bufferedLength).toBe(4);
+    });
+
+    it("rejects a declared length of 102401 bytes with illegal_parameter", () => {
+        // 0x019001 = 102401 — one above the absolute cap; rejected before any
+        // of its bytes are buffered (BoringSSL ssl/s3_both.cc:429-433).
+        const r = new HandshakeMessageReassembler();
+        const header = new Uint8Array([8, 0x01, 0x90, 0x01]);
+        expect(() => r.feed(header, "certificate")).toThrow(TlsHandshakeFramingError);
+        try {
+            r.feed(header, "certificate");
+            expect.unreachable();
+        } catch (e) {
+            const framing = e as TlsHandshakeFramingError;
+            expect(framing.phase).toBe("certificate");
+            expect(framing.alertDescription).toBe(AlertDescription.ILLEGAL_PARAMETER);
+            expect(framing.cause?.message).toMatch(/declares 102401 body bytes/);
+        }
+    });
+
+    it("rejects the theoretical 2^24-1 declared length the same way", () => {
+        // A 24-bit length cannot exceed 0xFFFFFF; anything above the cap is
+        // rejected before buffering, so 0xFFFFFF (and every value above the
+        // cap) fails with illegal_parameter like BoringSSL
+        // (ssl/s3_both.cc:429-433).
+        const r = new HandshakeMessageReassembler();
+        const header = new Uint8Array([8, 0xff, 0xff, 0xff]);
+        expect(() => r.feed(header, "certificate")).toThrow(TlsHandshakeFramingError);
+    });
+
     it("tolerates up to 32 consecutive empty records and resets on a non-empty one", () => {
         const r = new HandshakeMessageReassembler();
         for (let i = 0; i < MAX_EMPTY_HANDSHAKE_RECORDS; i++) {
@@ -357,6 +396,44 @@ describe("HandshakeMessageReassembler (RFC 8446 §5.1)", () => {
         for (let i = 0; i < MAX_EMPTY_HANDSHAKE_RECORDS; i++) {
             expect(r.feed(new Uint8Array(0), "certificate")).toHaveLength(0);
         }
+    });
+
+    it("shares the 32-record budget between empty records and CCS (a CCS never resets the streak)", () => {
+        // BoringSSL's shared empty_record_count: skipped CCS records increment
+        // it (ssl/tls_record.cc:151-164) but NEVER reset it — the reset runs
+        // only in the else-branch of the decrypted-record emptiness check
+        // (ssl/tls_record.cc:241-243), which the CCS branch returns before
+        // reaching. Only a non-empty decrypted record resets.
+        const r = new HandshakeMessageReassembler();
+        const phase = "certificate" as const;
+        // 16 empty handshake records + 16 CCS-equivalent no-progress counts.
+        for (let i = 0; i < 16; i++) {
+            expect(r.feed(new Uint8Array(0), phase)).toHaveLength(0);
+            r.noteEmptyRecord(phase);
+        }
+        // 32 no-progress records so far — still tolerated.
+        const msg = hsMessage(8, new Uint8Array([0x01]));
+        expect(r.feed(msg, phase)).toEqual([msg]); // non-empty feed resets
+        // A CCS midway does NOT reset: 32 counts again, then the 33rd (CCS)
+        // throws.
+        for (let i = 0; i < 32; i++) {
+            r.noteEmptyRecord(phase);
+        }
+        try {
+            r.noteEmptyRecord(phase); // 33rd no-progress record (CCS)
+            expect.unreachable();
+        } catch (e) {
+            const framing = e as TlsHandshakeFramingError;
+            expect(framing.alertDescription).toBe(AlertDescription.UNEXPECTED_MESSAGE);
+            expect(framing.cause?.message).toMatch(/too many consecutive empty handshake records/);
+        }
+        // The budget is shared: an empty record after 32 CCS counts is also
+        // rejected without any feed in between.
+        const r2 = new HandshakeMessageReassembler();
+        for (let i = 0; i < 32; i++) {
+            r2.noteEmptyRecord(phase);
+        }
+        expect(() => r2.feed(new Uint8Array(0), phase)).toThrow(TlsHandshakeFramingError);
     });
 
     it("rejects more than 32 consecutive empty records with unexpected_message", () => {
@@ -498,7 +575,7 @@ describe("fragmented server flights (RFC 8446 §5.1)", () => {
         // RFC 8446 §5.1 forbids SENDING zero-length handshake fragments, and
         // BoringSSL still processes them: empty records are counted (limit 32,
         // ssl/tls_record.cc:34) and otherwise ignored (ssl/tls_record.cc
-        // :232-243) — the handshake buffer gains nothing and the reader waits.
+        // :229-239) — the handshake buffer gains nothing and the reader waits.
         // The client matches: the empty record is skipped, the fragmented
         // message reassembles normally.
         await expectFragmentedHandshakeToMatchSim(([ee, cert, cv, fin]) => [
@@ -632,24 +709,108 @@ describe("reassembly bounds and alerts (BoringSSL parity)", () => {
         expect(plaintext[1]).toBe(AlertDescription.RECORD_OVERFLOW);
     });
 
-    it("rejects an oversized decrypted plaintext with record_overflow", () => {
-        // BoringSSL checks the plaintext (inner content type still attached)
-        // against SSL3_RT_MAX_PLAIN_LENGTH + 1 = 16385
-        // (ssl/tls_record.cc:202-210).
-        const oversized = new Uint8Array(MAX_TLS13_PLAINTEXT_RECORD + 1).fill(0x42);
+    /** Inject one raw record into the flight right after the first encrypted record. */
+    async function handshakeWithInjectedRecord(injected: Uint8Array): Promise<{
+        error: unknown;
+        transport: HandshakeTransport;
+        provider: ReturnType<typeof createTestCryptoProvider>;
+        conn: TlsConnectionImpl;
+    }> {
+        const sim = new TlsServerSim();
+        const transport = new HandshakeTransport(sim);
+        const provider = createTestCryptoProvider();
+        const conn = new TlsConnectionImpl(
+            { transport, crypto: provider, serverName: "example.com", profile: PROFILE, events: createMockEventProvider() },
+            provider,
+        );
+        const origWrite = transport.write.bind(transport);
+        let injectedOnce = false;
+        transport.write = async (data: Uint8Array): Promise<void> => {
+            await origWrite(data);
+            if (data.length > 0 && data[0] === ContentType.HANDSHAKE && !injectedOnce) {
+                injectedOnce = true;
+                transport.readQueue.splice(2, 0, injected);
+            }
+        };
+        let error: unknown;
+        try {
+            await conn.handshake();
+            expect.unreachable("handshake should have failed on the injected record");
+        } catch (e) {
+            error = e;
+        }
+        return { error, transport, provider, conn };
+    }
+
+    it("rejects a record header of exactly 16705 ciphertext bytes with record_overflow on the wire", async () => {
+        // Absolute BoringSSL bound, pinned as a literal: SSL3_RT_MAX_ENCRYPTED_LENGTH
+        // = SSL3_RT_MAX_ENCRYPTED_OVERHEAD (320) + SSL3_RT_MAX_PLAIN_LENGTH (16384)
+        // = 16704 (ssl3.h:133/:144/:157-158); 16705 is the first rejected length
+        // (ssl/tls_record.cc:132-137).
+        const { error, transport, provider, conn } = await handshakeWithInjectedRecord(
+            serializeRecordHeader(ContentType.APPLICATION_DATA, 16_705),
+        );
+        const framing = error as TlsHandshakeFramingError;
+        expect(framing).toBeInstanceOf(TlsHandshakeFramingError);
+        expect(framing.alertDescription).toBe(AlertDescription.RECORD_OVERFLOW);
+        expect(framing.cause?.message).toMatch(/declares 16705 ciphertext bytes/);
+
+        // The same fault surfaces as a fatal record_overflow alert on the wire.
+        const internals = conn as unknown as AlertInternals;
+        const alertRecord = transport.written[transport.written.length - 1]!;
+        const plaintext = decryptRecord(
+            alertRecord.subarray(5),
+            internals.clientHsTraffic.key,
+            xorNonce(internals.clientHsTraffic.iv, internals.clientHsSeq - 1),
+            alertRecord.subarray(0, 5),
+            "AES-128-GCM",
+            provider,
+        );
+        expect(plaintext[0]).toBe(0x02); // fatal
+        expect(plaintext[1]).toBe(AlertDescription.RECORD_OVERFLOW);
+    });
+
+    it("accepts a record header of exactly 16704 ciphertext bytes (the limit) and proceeds to AEAD", async () => {
+        // 16704 — the last accepted length. The gate must NOT fire; the
+        // crafted garbage fragment then fails AEAD authentication, which
+        // proves the record reached decryption (a framing error here would
+        // mean the length gate fired).
+        const { error } = await handshakeWithInjectedRecord(
+            concatBytes(
+                serializeRecordHeader(ContentType.APPLICATION_DATA, 16_704),
+                new Uint8Array(16_704).fill(0x5a),
+            ),
+        );
+        expect(error).toBeInstanceOf(TlsDecryptError);
+        expect(error).not.toBeInstanceOf(TlsHandshakeFramingError);
+    });
+
+    it("rejects a decrypted plaintext of exactly 16386 bytes with record_overflow", () => {
+        // Absolute BoringSSL bound, pinned as a literal: the plaintext is
+        // checked while the inner content type byte is still attached, against
+        // SSL3_RT_MAX_PLAIN_LENGTH + 1 = 16385 (ssl/tls_record.cc:202-210);
+        // 16386 is the first rejected length.
+        const oversized = new Uint8Array(16_386).fill(0x42);
         oversized[oversized.length - 1] = ContentType.HANDSHAKE;
         expect(() => stripInnerContentType(oversized, "application")).toThrow(TlsHandshakeFramingError);
         try {
             stripInnerContentType(oversized, "application");
+            expect.unreachable();
         } catch (e) {
-            expect((e as TlsHandshakeFramingError).alertDescription).toBe(AlertDescription.RECORD_OVERFLOW);
+            const framing = e as TlsHandshakeFramingError;
+            expect(framing.alertDescription).toBe(AlertDescription.RECORD_OVERFLOW);
+            expect(framing.cause?.message).toMatch(/is 16386 bytes, above the 16385-byte limit/);
         }
-        // At the limit (16384 content + 1 type byte) the strip succeeds.
-        const atLimit = new Uint8Array(MAX_TLS13_PLAINTEXT_RECORD).fill(0x42);
+    });
+
+    it("accepts a decrypted plaintext of exactly 16385 bytes (the limit)", () => {
+        // 16385 = 16384 content bytes + 1 inner content type byte — the last
+        // accepted length (ssl/tls_record.cc:202-210).
+        const atLimit = new Uint8Array(16_385).fill(0x42);
         atLimit[atLimit.length - 1] = ContentType.ALERT;
         const stripped = stripInnerContentType(atLimit, "application");
         expect(stripped.innerType).toBe(ContentType.ALERT);
-        expect(stripped.content).toHaveLength(MAX_TLS13_PLAINTEXT_RECORD - 1);
+        expect(stripped.content).toHaveLength(16_384);
     });
 
     it("rejects a plaintext of all zero padding with decrypt_error", () => {
@@ -849,7 +1010,7 @@ describe("post-handshake reassembly (RFC 8446 §4.6 + §5.1)", () => {
     it("rejects an application-data record interleaved with an incomplete ticket (unexpected_message)", async () => {
         // RFC 8446 §5.1 forbids interleaving; BoringSSL rejects a record of
         // another type while handshake bytes are buffered with
-        // unexpected_message (ssl/tls_record.cc:249-255).
+        // unexpected_message (ssl/tls_record.cc:251-254).
         const sim = new TlsServerSim();
         const transport = new HandshakeTransport(sim);
         const conn = await connectTls({
@@ -1000,5 +1161,126 @@ describe("reassembly does not disturb wire encoding", () => {
         expect(second.queued).toEqual([msg3]);
         expect(second.nextSeq).toBe(2);
         expect(r.bufferedLength).toBe(0);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// CCS records share the empty-record budget (BoringSSL ssl/tls_record.cc
+// :151-164, :229-239, kMaxEmptyRecords = 32 at :34)
+// ---------------------------------------------------------------------------
+
+describe("CCS records count against the shared no-progress budget", () => {
+    /** Build a minimal change_cipher_spec record (type 20, fragment [0x01]). */
+    function buildCcsRecord(): Uint8Array {
+        return concatBytes(
+            serializeRecordHeader(ContentType.CHANGE_CIPHER_SPEC, 1),
+            new Uint8Array([0x01]),
+        );
+    }
+
+    it("tolerates 32 mixed CCS and empty handshake records, then completes on real data", async () => {
+        const provider = createTestCryptoProvider();
+        const traffic: TrafficSecrets = {
+            key: new Uint8Array(16).fill(0xde),
+            iv: new Uint8Array(12).fill(0xf0),
+        };
+        const msg = hsMessage(8, new Uint8Array([0x01]));
+        const encrypted = (content: Uint8Array, seq: number): Uint8Array => {
+            const plaintext = concatBytes(content, new Uint8Array([ContentType.HANDSHAKE]));
+            const header = serializeRecordHeader(ContentType.APPLICATION_DATA, plaintext.length + AEAD_TAG_LENGTH);
+            const ciphertext = encryptRecord(plaintext, traffic.key, xorNonce(traffic.iv, seq), header, "AES-128-GCM", provider);
+            return concatBytes(header, ciphertext);
+        };
+        // 16 CCS records (no seq) + 16 EMPTY encrypted handshake records
+        // (plaintext is just the inner type byte; each consumes one seq) —
+        // 32 no-progress records total, all tolerated.
+        const parts: Uint8Array[] = [];
+        for (let seq = 0; seq < 16; seq++) {
+            parts.push(buildCcsRecord());
+            parts.push(encrypted(new Uint8Array(0), seq));
+        }
+        parts.push(encrypted(msg, 16));
+        const { readEncryptedHandshakeMessage } = await import("../src/connection/handshake-messages.js");
+        const r = new HandshakeMessageReassembler();
+        const result = await readEncryptedHandshakeMessage(
+            concatBytes(...parts),
+            new FakeTransport(),
+            "AES-128-GCM",
+            traffic,
+            0,
+            provider,
+            r,
+            "certificate",
+        );
+        expect(result.whole).toEqual(msg);
+        // CCS consumed no sequence numbers; the 16 empty encrypted records
+        // plus the real one consumed 17 (0..16).
+        expect(result.nextSeq).toBe(17);
+        expect(r.bufferedLength).toBe(0);
+    });
+
+    it("rejects the 33rd no-progress record (CCS) with unexpected_message", async () => {
+        const provider = createTestCryptoProvider();
+        // 33 consecutive CCS records: the shared budget counts each skip; the
+        // 33rd (index 32) exceeds kMaxEmptyRecords = 32 exactly like BoringSSL
+        // (ssl/tls_record.cc:158-162).
+        const stream = concatBytes(...Array.from({ length: 33 }, () => buildCcsRecord()));
+        const { readEncryptedHandshakeMessage } = await import("../src/connection/handshake-messages.js");
+        const r = new HandshakeMessageReassembler();
+        try {
+            await readEncryptedHandshakeMessage(
+                stream,
+                new FakeTransport(),
+                "AES-128-GCM",
+                { key: new Uint8Array(16).fill(0xde), iv: new Uint8Array(12).fill(0xf0) },
+                0,
+                provider,
+                r,
+                "certificate",
+            );
+            expect.unreachable("the 33rd CCS record must be rejected");
+        } catch (e) {
+            const framing = e as TlsHandshakeFramingError;
+            expect(framing).toBeInstanceOf(TlsHandshakeFramingError);
+            expect(framing.alertDescription).toBe(AlertDescription.UNEXPECTED_MESSAGE);
+            expect(framing.cause?.message).toMatch(/too many consecutive empty handshake records/);
+        }
+    });
+
+    it("rejects the 33rd empty handshake record after 32 CCS records (shared, not separate)", async () => {
+        // The budget is ONE counter: 32 CCS skips leave no room for empty
+        // records (BoringSSL increments the same empty_record_count in both
+        // branches — ssl/tls_record.cc:157 and :233).
+        const provider = createTestCryptoProvider();
+        const traffic: TrafficSecrets = {
+            key: new Uint8Array(16).fill(0xde),
+            iv: new Uint8Array(12).fill(0xf0),
+        };
+        const encryptedEmpty = (seq: number): Uint8Array => {
+            const plaintext = new Uint8Array([ContentType.HANDSHAKE]);
+            const header = serializeRecordHeader(ContentType.APPLICATION_DATA, plaintext.length + AEAD_TAG_LENGTH);
+            const ciphertext = encryptRecord(plaintext, traffic.key, xorNonce(traffic.iv, seq), header, "AES-128-GCM", provider);
+            return concatBytes(header, ciphertext);
+        };
+        const parts: Uint8Array[] = [];
+        for (let i = 0; i < 32; i++) {
+            parts.push(buildCcsRecord());
+        }
+        parts.push(encryptedEmpty(0)); // 33rd no-progress record — rejected
+        parts.push(encryptedEmpty(1)); // never reached
+        const { readEncryptedHandshakeMessage } = await import("../src/connection/handshake-messages.js");
+        const r = new HandshakeMessageReassembler();
+        await expect(
+            readEncryptedHandshakeMessage(
+                concatBytes(...parts),
+                new FakeTransport(),
+                "AES-128-GCM",
+                traffic,
+                0,
+                provider,
+                r,
+                "certificate",
+            ),
+        ).rejects.toThrow(/too many consecutive empty handshake records/);
     });
 });

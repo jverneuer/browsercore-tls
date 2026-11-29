@@ -9,7 +9,7 @@
  * - record-layer.ts:109 — readRawRecord: header.raw[0] === undefined (empty raw)
  * - handshake-driver.ts:248 — second ServerHello after HRR is not HANDSHAKE type
  * - an empty handshake record between ServerHello and the flight (BoringSSL
- *   tolerance, ssl/tls_record.cc:34/:232-243)
+ *   tolerance, ssl/tls_record.cc:34/:229-239)
  * - handshake-driver.ts:420 — CertificateVerify received before Certificate consumed
  * - handshake-driver.ts:433 — server sends CompressedCertificate (type 25) instead of Certificate
  * - handshake-driver.ts:168 — profile keyShareGroups yields no supported key shares
@@ -127,7 +127,7 @@ describe("runHandshake — decrypted record with no handshake messages", () => {
     it("skips an empty handshake record and completes the handshake (BoringSSL tolerance)", async () => {
         // RFC 8446 §5.1 forbids SENDING zero-length handshake fragments, but
         // BoringSSL tolerates receiving them: the record layer counts empty
-        // records (kMaxEmptyRecords = 32, ssl/tls_record.cc:34/:232-243) and
+        // records (kMaxEmptyRecords = 32, ssl/tls_record.cc:34/:229-239) and
         // otherwise returns them to the caller, where an empty body appended
         // to the handshake buffer is a no-op. The client therefore skips the
         // empty record, keeps the reassembly buffer untouched, and completes

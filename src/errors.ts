@@ -73,7 +73,7 @@ export class TlsHandshakeError extends Error {
  * connection sends for the fault — the same alert BoringSSL sends for the
  * corresponding condition (record_overflow at ssl/tls_record.cc:132-137 and
  * :202-210; illegal_parameter at ssl/s3_both.cc:418-436; unexpected_message at
- * ssl/tls_record.cc:249-255; decode_error at ssl/tls_record.cc:212-218). The
+ * ssl/tls_record.cc:251-254; decode_error at ssl/tls_record.cc:212-218). The
  * connection's error-to-alert mapping reads this property instead of guessing
  * from the message text.
  */

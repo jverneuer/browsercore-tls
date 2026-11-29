@@ -479,7 +479,7 @@ export const MAX_HANDSHAKE_MESSAGE_LEN = 102_400 as const;
  * RFC 8446 §5.1 forbids SENDING zero-length handshake fragments, but BoringSSL
  * tolerates receiving them: the record layer counts empty records, resets the
  * count on any non-empty record, and rejects with unexpected_message beyond
- * kMaxEmptyRecords = 32 (ssl/tls_record.cc:34, enforced at :232-243).
+ * kMaxEmptyRecords = 32 (ssl/tls_record.cc:34, enforced at :229-239).
  */
 export const MAX_EMPTY_HANDSHAKE_RECORDS = 32 as const;
 
@@ -501,12 +501,45 @@ export const MAX_EMPTY_HANDSHAKE_RECORDS = 32 as const;
 export class HandshakeMessageReassembler {
     /** Trailing bytes of the message currently spanning a record boundary. */
     private buffered: Uint8Array = new Uint8Array(0);
-    /** Consecutive empty handshake records seen (BoringSSL empty_record_count). */
+    /**
+     * No-progress records seen since the last non-empty one — BoringSSL's
+     * shared `empty_record_count` (skipped CCS records and zero-length
+     * handshake records both increment it; see {@link noteEmptyRecord}).
+     */
     private emptyRecordCount = 0;
 
     /** Bytes of the incomplete trailing message waiting for the next record. */
     public get bufferedLength(): number {
         return this.buffered.length;
+    }
+
+    /**
+     * Count one no-progress record against the shared empty-record budget.
+     *
+     * BoringSSL shares ONE `empty_record_count` between change_cipher_spec
+     * records and zero-length records: every skipped CCS increments it
+     * (ssl/tls_record.cc:151-164), every zero-length decrypted record
+     * increments it (ssl/tls_record.cc:229-239), ONLY a decrypted record with
+     * non-empty content resets it (ssl/tls_record.cc:241-243 — the CCS branch
+     * returns before that point, so a CCS never resets the streak), and the
+     * 33rd is rejected with unexpected_message (kMaxEmptyRecords = 32,
+     * ssl/tls_record.cc:34). This bounds a peer that streams no-progress
+     * records forever.
+     *
+     * @param phase  Handshake phase for error attribution.
+     * @throws TlsHandshakeFramingError beyond {@link MAX_EMPTY_HANDSHAKE_RECORDS}
+     *         (unexpected_message, BoringSSL ssl/tls_record.cc:158-162,
+     *         :234-238).
+     */
+    public noteEmptyRecord(phase: HandshakePhase): void {
+        this.emptyRecordCount++;
+        if (this.emptyRecordCount > MAX_EMPTY_HANDSHAKE_RECORDS) {
+            throw new TlsHandshakeFramingError(
+                phase,
+                AlertDescription.UNEXPECTED_MESSAGE,
+                `too many consecutive empty handshake records (limit ${MAX_EMPTY_HANDSHAKE_RECORDS})`,
+            );
+        }
     }
 
     /**
@@ -523,19 +556,12 @@ export class HandshakeMessageReassembler {
      *         {@link MAX_HANDSHAKE_MESSAGE_LEN} (illegal_parameter, matching
      *         BoringSSL tls_can_accept_handshake_data, ssl/s3_both.cc:429-433)
      *         or when more than {@link MAX_EMPTY_HANDSHAKE_RECORDS} consecutive
-     *         empty records arrive (unexpected_message, BoringSSL
-     *         ssl/tls_record.cc:232-243).
+     *         no-progress records arrive (unexpected_message, BoringSSL
+     *         ssl/tls_record.cc:229-239).
      */
     public feed(content: Uint8Array, phase: HandshakePhase): Uint8Array[] {
         if (content.length === 0) {
-            this.emptyRecordCount++;
-            if (this.emptyRecordCount > MAX_EMPTY_HANDSHAKE_RECORDS) {
-                throw new TlsHandshakeFramingError(
-                    phase,
-                    AlertDescription.UNEXPECTED_MESSAGE,
-                    `too many consecutive empty handshake records (limit ${MAX_EMPTY_HANDSHAKE_RECORDS})`,
-                );
-            }
+            this.noteEmptyRecord(phase);
             return [];
         }
         this.emptyRecordCount = 0;
@@ -669,6 +695,11 @@ export async function readEncryptedHandshakeMessage(
         let record = await readRawRecordFromRecord(header.readBuffer, transport, header, onDebug);
         while (record.type === ContentType.CHANGE_CIPHER_SPEC) {
             onDebug?.(`CCS record detected (middlebox compatibility) — skipping, seq not advanced`);
+            // Every skipped CCS counts against the same budget as zero-length
+            // handshake records (BoringSSL's shared empty_record_count,
+            // ssl/tls_record.cc:151-164) — without this bound each CCS record
+            // would trigger another transport read with zero progress, forever.
+            reassembly.noteEmptyRecord(phase);
             // eslint-disable-next-line no-await-in-loop
             header = await readHeaderBytesFromRecord(record.readBuffer, transport, onDebug, phase);
             // eslint-disable-next-line no-await-in-loop
@@ -693,7 +724,7 @@ export async function readEncryptedHandshakeMessage(
         if (innerType !== ContentType.HANDSHAKE) {
             // BoringSSL hands the stripped inner type to tls_open_handshake,
             // which rejects any non-handshake type with unexpected_message
-            // (ssl/s3_both.cc:513-517).
+            // (ssl/s3_both.cc:509-514).
             throw new TlsHandshakeFramingError(
                 phase,
                 AlertDescription.UNEXPECTED_MESSAGE,

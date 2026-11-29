@@ -393,7 +393,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.readBuffer = readBuffer;
             this.serverAppSeq++;
             if (innerType === ContentType.APPLICATION_DATA) {
-                // RFC 8446 §5.1 / BoringSSL ssl/tls_record.cc:249-255: while a
+                // RFC 8446 §5.1 / BoringSSL ssl/tls_record.cc:251-254: while a
                 // handshake message is still being reassembled, no other record
                 // type may interleave with it.
                 if (this.postHandshakeReassembly.bufferedLength > 0) {
