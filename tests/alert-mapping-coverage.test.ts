@@ -10,6 +10,7 @@
  * - errorToAlertDescription: cause message includes "downgrade" → ILLEGAL_PARAMETER
  * - errorToAlertDescription: cause message includes "illegal" → ILLEGAL_PARAMETER
  * - errorToAlertDescription: TlsHandshakeError phase "certificate" → BAD_CERTIFICATE
+ * - errorToAlertDescription: cause message includes "unsupported_extension" → UNSUPPORTED_EXTENSION
  * - errorToAlertDescription: cause is TlsDecryptError → DECRYPT_ERROR
  * - handleKeyUpdate: body.length === 0 → throws TlsHandshakeError
  */
@@ -79,6 +80,20 @@ describe("errorToAlertDescription — BAD_CERTIFICATE for certificate phase", ()
             }),
         });
         expect(errorToAlertDescription(error)).toBe(AlertDescription.BAD_CERTIFICATE);
+    });
+});
+
+describe("errorToAlertDescription — UNSUPPORTED_EXTENSION for unsolicited server extensions", () => {
+    it("maps an 'unsupported_extension' cause message to UNSUPPORTED_EXTENSION (110)", () => {
+        const error = new TlsError("unsolicited ALPS ack", {}, {
+            cause: new TlsHandshakeError("encrypted_extensions", {
+                cause: new Error(
+                    "server sent an unsolicited application_settings (ALPS) ack — aborting with fatal " +
+                    "unsupported_extension (110)",
+                ),
+            }),
+        });
+        expect(errorToAlertDescription(error)).toBe(AlertDescription.UNSUPPORTED_EXTENSION);
     });
 });
 

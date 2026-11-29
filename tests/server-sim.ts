@@ -20,6 +20,7 @@ import {
     ContentType,
     serializeRecordHeader,
     encryptRecord,
+    decryptRecord,
 } from "../src/record/record.js";
 import { ExtensionType, namedGroupToWire, parseExtensions, findExtension } from "../src/extensions/extensions.js";
 import { HandshakeType, HELLO_RETRY_REQUEST_RANDOM, buildMessageHashMessage } from "../src/handshake/handshake.js";
@@ -151,9 +152,36 @@ export interface ServerOptions {
         readonly der: Uint8Array;
         /** PEM private key matching the leaf certificate's public key. */
         readonly privateKeyPem: string;
-        /** Scheme used to sign the CertificateVerify message. */
+        /** Scheme used to sign the CertificateVerify signature. */
         readonly certificateVerifyScheme: SignatureScheme;
     };
+    /**
+     * Negotiate ALPS (draft-ietf-tls-alps): the EncryptedExtensions carries the
+     * application_settings extension with this codepoint (17613 new / 17513
+     * old), mirroring a BoringSSL server that acked the ClientHello's
+     * application_settings extension. When set, the sim enforces the server's
+     * side of the contract STRICTLY, byte-for-byte like BoringSSL's
+     * tls13_server.cc `do_read_client_encrypted_extensions`:
+     * the FIRST message of the client's second flight MUST be an
+     * EncryptedExtensions (type 8) handshake message carrying that same
+     * application_settings extension; a client that sends anything else (e.g.
+     * its Finished directly) makes the handshake fail with
+     * "unexpected message" — the exact fatal unexpected_message (10) alert a
+     * real Google Front End sends against a client that omits the message.
+     * The client Finished is verified over the transcript INCLUDING the client's
+     * application_settings message, exactly as BoringSSL does.
+     */
+    alpsCodepoint?: number;
+    /**
+     * Override the application_settings codepoints the sim ACKS in its
+     * EncryptedExtensions (ignoring `alpsCodepoint` for the EE construction).
+     * The list may carry BOTH codepoints (17613 and 17513) to simulate the
+     * double ack a conforming client must reject with fatal
+     * unsupported_extension (110): a BoringSSL client sends only its configured
+     * codepoint, so the other codepoint's ack is always unsolicited
+     * (ssl/extensions.cc ssl_scan_serverhello_tlsext `hs->extensions.sent`).
+     */
+    alpsAckCodepoints?: readonly number[];
 }
 
 /**
@@ -371,7 +399,7 @@ export class TlsServerSim {
 
     /** Build the EncryptedExtensions handshake message. */
     private buildEncryptedExtensionsMessage(): Uint8Array {
-        let extBytes: Uint8Array;
+        const parts: Uint8Array[] = [];
         if (this.opts.alpn !== undefined) {
             const name = new TextEncoder().encode(this.opts.alpn);
             // ALPN ext body: list_len(2) + name_len(1) + name.
@@ -380,10 +408,21 @@ export class TlsServerSim {
             alpnData[1] = (1 + name.length) & 0xff;
             alpnData[2] = name.length;
             alpnData.set(name, 3);
-            extBytes = this.extension(ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION, alpnData);
-        } else {
-            extBytes = new Uint8Array(0);
+            parts.push(this.extension(ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION, alpnData));
         }
+        if (this.opts.alpsAckCodepoints !== undefined) {
+            // ALPS ack (explicit codepoint list — may ack BOTH codepoints).
+            for (const codepoint of this.opts.alpsAckCodepoints) {
+                parts.push(this.extension(codepoint, new Uint8Array(0)));
+            }
+        } else if (this.opts.alpsCodepoint !== undefined) {
+            // ALPS ack: application_settings extension whose body is the
+            // server's settings — an empty blob for h2, like real GFE flight
+            // bytes observed against http2.golang.org (the EE grows by exactly
+            // the 6-byte empty extension when ALPN picks h2).
+            parts.push(this.extension(this.opts.alpsCodepoint, new Uint8Array(0)));
+        }
+        const extBytes = concatBytes(...parts);
         const body = new Uint8Array(2 + extBytes.length);
         body[0] = (extBytes.length >> 8) & 0xff;
         body[1] = extBytes.length & 0xff;
@@ -642,7 +681,160 @@ export class TlsServerSim {
         this.responses = this.opts.sendCcs
             ? [shRecord, ccsRecord, ...encrypted]
             : [shRecord, ...encrypted];
-        // Reference unused values to satisfy strict linters under esbuild.
-        void clientTrafficSecret;
+
+        // When ALPS is negotiated, remember the client-flight verification
+        // state: the client's application_settings + Finished arrive AFTER the
+        // ClientHello, encrypted under the CLIENT handshake traffic key, and
+        // must satisfy the strict BoringSSL order (see onClientFlightRecord).
+        if (this.opts.alpsCodepoint !== undefined || this.opts.alpsAckCodepoints !== undefined) {
+            this.pendingFlight = {
+                clientHsTraffic: deriveTrafficSecrets(clientTrafficSecret, cipherSuite, "SHA-256", crypto),
+                clientHsTrafficSecret: clientTrafficSecret,
+                transcriptAfterServerFlight: [...helloTranscript, ee, cert, cv, fin],
+                verified: false,
+            };
+            this.clientFlightSeq = 0;
+        }
+    }
+
+    /** Decryption state for the client's second flight (ALPS mode only). */
+    private pendingFlight: {
+        clientHsTraffic: { key: Uint8Array; iv: Uint8Array };
+        clientHsTrafficSecret: Uint8Array;
+        transcriptAfterServerFlight: Uint8Array[];
+        verified: boolean;
+    } | undefined;
+    /** AEAD sequence counter for client-flight records. */
+    private clientFlightSeq = 0;
+    /** The client's application_settings extension body, once verified. */
+    public clientApplicationSettings: Uint8Array | undefined;
+    /** The full client application_settings handshake message bytes, once received. */
+    public clientApplicationSettingsMessage: Uint8Array | undefined;
+    /** True once the client's Finished verified over the transcript incl. its application_settings. */
+    public clientFlightVerified = false;
+    /** True when the sim acked ALPS and expects the client's second flight records. */
+    public get expectsClientFlight(): boolean {
+        return this.pendingFlight !== undefined;
+    }
+    /** Transcript as the server sees it after the client's application_settings message. */
+    private lastTranscript: Uint8Array[] | undefined;
+
+    /**
+     * Decrypt one APPLICATION_DATA record of the client's second flight and
+     * enforce the strict BoringSSL ALPS order:
+     *
+     *   first flight message → EncryptedExtensions (type 8) carrying an
+     *                  application_settings codepoint (the client's own offered
+     *                  one). Anything else here is the "unexpected message"
+     *                  rejection a real GFE/BoringSSL server sends (fatal
+     *                  alert 10).
+     *   Finished → verify_data = HMAC over the transcript INCLUDING the
+     *                  client's application_settings message.
+     */
+    public onClientFlightRecord(record: Uint8Array): void {
+        const flight = this.pendingFlight;
+        if (flight === undefined) {
+            throw new Error("server sim: onClientFlightRecord called without ALPS negotiation");
+        }
+        const ciphertext = record.subarray(5);
+        const nonce = xorNonce(flight.clientHsTraffic.iv, this.clientFlightSeq);
+        const plaintext = decryptRecord(
+            ciphertext,
+            flight.clientHsTraffic.key,
+            nonce,
+            record.subarray(0, 5),
+            "AES-128-GCM",
+            crypto,
+        );
+        this.clientFlightSeq += 1;
+        const innerType = plaintext[plaintext.length - 1];
+        const content = plaintext.subarray(0, plaintext.length - 1);
+        if (innerType !== ContentType.HANDSHAKE) {
+            throw new Error(`server sim: expected handshake inner type in client flight, got ${innerType}`);
+        }
+        const messages = this.splitHandshakeMessages(content);
+        const finishedIndex = messages.findIndex((m) => m[0] === HandshakeType.FINISHED);
+        // Every message BEFORE the Finished must be the application_settings
+        // EncryptedExtensions (BoringSSL accepts no other client EE extension
+        // use today — tls13_server.cc parses exactly that one extension).
+        const limit = finishedIndex === -1 ? messages.length : finishedIndex;
+        for (let i = 0; i < limit; i += 1) {
+            const msg = messages[i]!;
+            const type = msg[0];
+            const body = msg.subarray(4);
+            if (type !== HandshakeType.ENCRYPTED_EXTENSIONS) {
+                // BoringSSL tls13_server.cc do_read_client_encrypted_extensions:
+                // ssl_check_message_type fails → the server aborts the
+                // connection with fatal unexpected_message (10).
+                throw new Error(
+                    `server sim (ALPS): expected client EncryptedExtensions (application_settings) as the first ` +
+                        `message of the second flight, got handshake type ${type} — a real BoringSSL server ` +
+                        `answers this with a fatal unexpected_message alert`,
+                );
+            }
+            // Parse the client EE: uint16 extensions length, then extensions.
+            const extLen = (body[0]! << 8) | body[1]!;
+            const extBlock = body.subarray(2, 2 + extLen);
+            // The client sends its OWN OFFERED codepoint (17613 for these
+            // profiles) regardless of which codepoint the sim acked —
+            // BoringSSL's client likewise emits its configured codepoint
+            // (ssl/tls13_client.cc do_send_client_encrypted_extensions) — so
+            // the sim accepts either application_settings codepoint here.
+            let found: number | undefined;
+            let o = 0;
+            while (o + 4 <= extBlock.length) {
+                const t = (extBlock[o]! << 8) | extBlock[o + 1]!;
+                const l = (extBlock[o + 2]! << 8) | extBlock[o + 3]!;
+                if (t === ExtensionType.APPLICATION_SETTINGS || t === ExtensionType.APPLICATION_SETTINGS_OLD) {
+                    this.clientApplicationSettings = extBlock.subarray(o + 4, o + 4 + l);
+                    found = t;
+                }
+                o += 4 + l;
+            }
+            if (found === undefined) {
+                throw new Error(
+                    `server sim (ALPS): client EncryptedExtensions lacks the application_settings extension ` +
+                        `(17613/17513) — BoringSSL requires its presence`,
+                );
+            }
+            // The EE is part of the handshake transcript.
+            this.lastTranscript = [...flight.transcriptAfterServerFlight, msg];
+            this.clientApplicationSettingsMessage = msg;
+        }
+        if (finishedIndex !== -1) {
+            const transcript = this.lastTranscript;
+            if (transcript === undefined) {
+                throw new Error("server sim (ALPS): Finished received before client application_settings");
+            }
+            const hash = "SHA-256" as const;
+            const hashLen = hashLengthFor(hash);
+            const finishedKey = hkdfExpandLabel(flight.clientHsTrafficSecret, "finished", new Uint8Array(0), hashLen, hash, crypto);
+            const expected = crypto.hmac(hash, finishedKey, transcriptHash(transcript, hash, crypto));
+            const verifyData = messages[finishedIndex]!.subarray(4);
+            const ok = expected.length === verifyData.length && expected.every((b, i) => b === verifyData[i]);
+            if (!ok) {
+                throw new Error(
+                    "server sim (ALPS): client Finished verify_data mismatch — the client's Finished did not " +
+                        "cover its application_settings message (transcript divergence)",
+                );
+            }
+            flight.verified = true;
+            this.clientFlightVerified = true;
+        }
+    }
+
+    /** Handshake-message splitter (mirrors connection/handshake-messages.ts). */
+    private splitHandshakeMessages(content: Uint8Array): Uint8Array[] {
+        const messages: Uint8Array[] = [];
+        let offset = 0;
+        while (offset < content.length) {
+            const b1 = content[offset + 1]!;
+            const b2 = content[offset + 2]!;
+            const b3 = content[offset + 3]!;
+            const length = (b1 << 16) | (b2 << 8) | b3;
+            messages.push(content.subarray(offset, offset + 4 + length));
+            offset += 4 + length;
+        }
+        return messages;
     }
 }
