@@ -49,13 +49,16 @@ import type {
 import { computeSharedSecret, transcriptHash, verifyServerFinished } from "./key-exchange.js";
 import {
     buildClientFinishedMessage,
+    buildClientApplicationSettingsMessage,
     parseAlpnFromEncryptedExtensions,
+    parseApplicationSettingsAckFromEncryptedExtensions,
     readEncryptedHandshakeMessage,
     splitHandshakeMessages,
     validateCertificateChain,
     verifyCertificateVerify,
     expandCompressedCertificate,
     parseCertCompressionFromEncryptedExtensions,
+    type AlpsCodepoint,
     type BrotliDecompressor,
 } from "./handshake-messages.js";
 import {
@@ -108,6 +111,17 @@ export interface HandshakeContext {
     hsTrafficReady: boolean;
     /** Set when the server negotiates ALPN in EncryptedExtensions. */
     alpnProtocol?: string | undefined;
+    /**
+     * Mutable: the ALPS codepoint the server ACKED in its EncryptedExtensions
+     * (17613 new / 17513 old), set during the server-flight consumption.
+     * Undefined → ALPS not negotiated → the client sends NO
+     * application_settings message. Set → the driver MUST emit the client's
+     * application_settings message as the first message of the client's second
+     * flight (before the client Finished): strict ALPS servers — Google Front
+     * Ends for google.com / youtube.com / http2.golang.org — abort the
+     * connection with a fatal unexpected_message (10) alert otherwise.
+     */
+    applicationSettingsCodepoint?: AlpsCodepoint | undefined;
     /**
      * Set to the validated leaf once the Certificate message is consumed.
      * Typed as THE canonical contract `Certificate` (contracts 0.2.8 carries
@@ -337,6 +351,41 @@ export async function runHandshake(
     ctx.serverAppSecret = applicationSecrets.serverSecret;
     ctx.onDebug?.("phase: client_finished — application traffic secrets derived");
 
+    // 7.5. ALPS (draft-ietf-tls-alps): when the server acked the
+    // application_settings extension in its EncryptedExtensions, the client
+    // MUST send its application_settings message as the FIRST message of the
+    // second flight — before the client Finished, under the same client
+    // handshake traffic key. The message reuses the EncryptedExtensions
+    // handshake type on the wire and carries the acked codepoint with the
+    // protocol's settings; Chromium enables ALPS for h2 with EMPTY settings
+    // (net/http/http_network_session.cc application_settings_[kProtoHTTP2] = {}),
+    // and BoringSSL servers (tls13_server.cc do_read_client_encrypted_extensions)
+    // require only the extension's presence — its absence makes strict servers
+    // (Google Front Ends) abort with fatal unexpected_message (10).
+    // The message is part of the handshake transcript: the client Finished
+    // verify_data below covers it (and so does the server's verification).
+    if (ctx.applicationSettingsCodepoint !== undefined) {
+        ctx.onDebug?.(
+            `phase: client_application_settings — sending application_settings (codepoint ${ctx.applicationSettingsCodepoint}) before Finished`,
+        );
+        const applicationSettingsMessage = buildClientApplicationSettingsMessage(
+            ctx.applicationSettingsCodepoint,
+            new Uint8Array(0),
+        );
+        ctx.transcript.push(applicationSettingsMessage);
+        await writeEncryptedRecord(
+            ctx.transport,
+            ctx.aead,
+            ctx.clientHsTraffic,
+            ContentType.HANDSHAKE,
+            applicationSettingsMessage,
+            ctx.clientHsSeq,
+            ctx.crypto,
+            ctx.onDebug,
+        );
+        ctx.clientHsSeq++;
+    }
+
     // 8. Send the client Finished under the client handshake traffic key.
     ctx.onDebug?.("phase: client_finished — building and sending client Finished");
     const finishedMessage = buildClientFinishedMessage(ctx.hash, ctx.clientHsTrafficSecret, ctx.transcript, ctx.crypto)
@@ -437,8 +486,16 @@ async function consumeServerFlight(
         ctx.alpnProtocol = alpn;
     }
     const certCompression = parseCertCompressionFromEncryptedExtensions(message.body);
+    // ALPS ack (draft-ietf-tls-alps): when the server echoes an
+    // application_settings extension here, it obligates the client to send its
+    // own application_settings message in the second flight (runHandshake step
+    // 7.5). The acked codepoint is echoed back — a BoringSSL server parses only
+    // the codepoint it configured.
+    ctx.applicationSettingsCodepoint = parseApplicationSettingsAckFromEncryptedExtensions(message.body);
     ctx.onDebug?.(
-        `consumeServerFlight: EncryptedExtensions consumed (alpn=${alpn ?? "none"}, certCompression=${certCompression === undefined ? "none" : `0x${certCompression.toString(16)}`})`,
+        `consumeServerFlight: EncryptedExtensions consumed (alpn=${alpn ?? "none"}, ` +
+            `alps=${ctx.applicationSettingsCodepoint ?? "none"}, ` +
+            `certCompression=${certCompression === undefined ? "none" : `0x${certCompression.toString(16)}`})`,
     );
 
     // Certificate.

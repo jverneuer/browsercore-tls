@@ -71,6 +71,13 @@ class HandshakeTransport extends FakeTransport {
             for (const resp of this.sim.responses) {
                 this.readQueue.push(resp);
             }
+        } else if (data.length > 0 && data[0] === ContentType.APPLICATION_DATA && this.sim.expectsClientFlight) {
+            // In ALPS mode the sim acts as a strict BoringSSL server for the
+            // client's second flight: it decrypts each record (client handshake
+            // traffic key) and enforces the application_settings-before-Finished
+            // order. Throws (killing the handshake) on any violation — the
+            // programmatic equivalent of GFE's fatal unexpected_message alert.
+            this.sim.onClientFlightRecord(data);
         }
     }
 }
@@ -128,6 +135,96 @@ describe("connectTls full handshake (runHandshake)", () => {
             events: createMockEventProvider(),
         });
         expect(conn.alpnProtocol).toBe("h2");
+    });
+
+    it("answers an ALPS ack with the client application_settings message before Finished (GFE contract)", async () => {
+        // Regression: Google Front Ends (google.com, youtube.com,
+        // http2.golang.org) ack the ClientHello's application_settings
+        // extension (17613) in EncryptedExtensions and then REQUIRE the
+        // client's application_settings message — an EncryptedExtensions
+        // (type 8) handshake message carrying that same extension — as the
+        // FIRST message of the client's second flight, before its Finished
+        // (BoringSSL tls13_server.cc do_read_client_encrypted_extensions).
+        // Before the fix the client sent its Finished directly and GFE aborted
+        // the connection with a fatal unexpected_message (10) TLS alert the
+        // moment the first application data (the h2 preface) arrived — every
+        // GFE-hosted h2 site failed with "remote closed before read delivered".
+        // The sim enforces the same contract strictly.
+        const sim = new TlsServerSim({ alpn: "h2", alpsCodepoint: 17613 });
+        const transport = new HandshakeTransport(sim);
+        const conn = await connectTls({
+            transport,
+            crypto,
+            serverName: "example.com",
+            profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            events: createMockEventProvider(),
+        });
+        expect(conn.state.state).toBe("open");
+        expect(conn.alpnProtocol).toBe("h2");
+        // The sim's strict checks passed: client EE carried the codepoint, and
+        // the Finished verified over the transcript including the EE.
+        expect(sim.clientFlightVerified).toBe(true);
+        // Chrome-true settings content: Chromium enables ALPS for h2 with EMPTY
+        // data (net/http/http_network_session.cc application_settings_[kProtoHTTP2] = {}).
+        expect(sim.clientApplicationSettings?.length).toBe(0);
+
+        // Byte-exact message shape (BoringSSL do_send_client_encrypted_extensions):
+        // msg_type=8 (EncryptedExtensions) | uint24 len=6 | uint16 extensions
+        // len=4 | ext type 0x44cd (17613) | ext body len=0 (empty settings).
+        expect(Array.from(sim.clientApplicationSettingsMessage ?? [])).toEqual([
+            0x08, 0x00, 0x00, 0x06, 0x00, 0x04, 0x44, 0xcd, 0x00, 0x00,
+        ]);
+
+        // Flight order on the wire: ClientHello (plaintext), client
+        // application_settings record, client Finished record.
+        expect(transport.written.length).toBe(3);
+        expect(transport.written[0]![0]).toBe(ContentType.HANDSHAKE);
+        expect(transport.written[1]![0]).toBe(ContentType.APPLICATION_DATA);
+        expect(transport.written[2]![0]).toBe(ContentType.APPLICATION_DATA);
+        // The application_settings record is the FIRST encrypted handshake
+        // record (client AEAD seq 0) and Finished the second (seq 1) — the
+        // server reads EE first (its absence is the GFE rejection).
+        const eeRecord = transport.written[1]!;
+        const finRecord = transport.written[2]!;
+        expect(eeRecord.length).toBe(5 + 10 + 1 + 16); // header + EE msg + inner type + AEAD tag
+        expect(finRecord.length).toBe(5 + 36 + 1 + 16); // header + Finished msg + inner type + AEAD tag
+    });
+
+    it("echoes the legacy ALPS codepoint (17513) when the server acks with it", async () => {
+        // Older BoringSSL servers configured with alps_use_new_codepoint=false
+        // ack with application_settings_old (17513) and parse only that
+        // codepoint in the client EE — the client must mirror what was acked.
+        const sim = new TlsServerSim({ alpn: "h2", alpsCodepoint: 17513 });
+        const transport = new HandshakeTransport(sim);
+        const conn = await connectTls({
+            transport,
+            crypto,
+            serverName: "example.com",
+            profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            events: createMockEventProvider(),
+        });
+        expect(conn.state.state).toBe("open");
+        expect(sim.clientFlightVerified).toBe(true);
+        expect(Array.from(sim.clientApplicationSettingsMessage ?? [])).toEqual([
+            0x08, 0x00, 0x00, 0x06, 0x00, 0x04, 0x44, 0x69, 0x00, 0x00,
+        ]);
+    });
+
+    it("sends no application_settings message when the server does not negotiate ALPS", async () => {
+        // A server without the ALPS ack gets the historical flight: ClientHello
+        // + Finished only. Adding nothing keeps pre-ALPS peers byte-identical.
+        const sim = new TlsServerSim({ alpn: "h2" });
+        const transport = new HandshakeTransport(sim);
+        const conn = await connectTls({
+            transport,
+            crypto,
+            serverName: "example.com",
+            profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            events: createMockEventProvider(),
+        });
+        expect(conn.state.state).toBe("open");
+        expect(transport.written.length).toBe(2);
+        expect(sim.clientApplicationSettingsMessage).toBeUndefined();
     });
 
     it("leaves alpnProtocol unset when the server sends no ALPN extension", async () => {

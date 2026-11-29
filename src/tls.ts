@@ -55,6 +55,9 @@ import {
     type Certificate,
     type HandshakeContext,
 } from "./connection/index.js";
+// Type-only direct import (erased at runtime — no dependency-cycle risk): the
+// ALPS codepoint union the handshake driver stores on the connection.
+import type { AlpsCodepoint } from "./connection/handshake-messages.js";
 import { SessionCache, parseNewSessionTicket, type ResumptionTicket } from "./session/session-cache.js";
 
 /** Default handshake timeout in milliseconds. */
@@ -213,6 +216,13 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public serverAppSecret!: Uint8Array;
     /** True once handshake traffic keys are derived — gates sendAlert during handshake. */
     public hsTrafficReady = false;
+    /**
+     * The ALPS codepoint the server acked in EncryptedExtensions
+     * (HandshakeContext). Set by the driver during the server flight; the
+     * driver then emits the client's application_settings message before the
+     * client Finished. Undefined → ALPS not negotiated → no message sent.
+     */
+    public applicationSettingsCodepoint: AlpsCodepoint | undefined;
     /** Mutable: current handshake phase, updated by the driver for timeout attribution. */
     public currentPhase: HandshakePhase = "init";
     /** Optional debug trace callback, set from TlsOptions.onDebug. */
