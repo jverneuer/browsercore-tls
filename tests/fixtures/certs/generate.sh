@@ -1534,6 +1534,10 @@ gen_weak_rsa() {
 #                              wildcard, never matched by Chrome
 #   ip-san/                    IP:192.0.2.5 — iPAddress SAN matched for the
 #                              IP-literal host
+#   ip-san-v6/                 IP:0:0:0:0:0:0:0:1 + IP:2001:db8::1 — the IPv6
+#                              forms of the iPAddress SAN
+#   ip-san-mapped/             IP:::ffff:192.0.2.9 — the 16-octet IPv4-mapped
+#                              form (never folds to a 4-octet comparison)
 #   san-email-only/            email:admin@example.com — a SAN extension
 #                              with no dNSName/iPAddress: fails with no
 #                              CommonName fallback (Chromium's rule)
@@ -1695,6 +1699,18 @@ keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
 subjectAltName = IP:192.0.2.5
 
+[ v3_leaf_ip_san_v6 ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:0:0:0:0:0:0:0:1,IP:2001:0db8:0000:0000:0000:0000:0000:0001
+
+[ v3_leaf_ip_san_mapped ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:::ffff:192.0.2.9
+
 [ v3_leaf_email_san ]
 basicConstraints = CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
@@ -1813,6 +1829,8 @@ main() {
     gen_leaf_variant wildcard-public-suffix v3_leaf_wild_ps
     gen_leaf_variant wildcard-partial v3_leaf_wild_partial
     gen_leaf_variant ip-san v3_leaf_ip_san
+    gen_leaf_variant ip-san-v6 v3_leaf_ip_san_v6
+    gen_leaf_variant ip-san-mapped v3_leaf_ip_san_mapped
     gen_leaf_variant san-email-only v3_leaf_email_san
     gen_sha1_intermediate
     gen_short_validity

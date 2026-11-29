@@ -48,9 +48,15 @@ describe("parseIpLiteral", () => {
     it("parses dotted-quad IPv4 and rejects malformed forms", () => {
         expect(Array.from(parseIpLiteral("192.0.2.5")!)).toEqual([192, 0, 2, 5]);
         expect(Array.from(parseIpLiteral("255.255.255.255")!)).toEqual([255, 255, 255, 255]);
+        // BROKEN per the canonicalizer (url/url_canon_ip.cc): not a usable literal.
         expect(parseIpLiteral("256.1.1.1")).toBeUndefined();
-        expect(parseIpLiteral("1.2.3")).toBeUndefined();
-        expect(parseIpLiteral("01.2.3.4")).toBeUndefined(); // leading zero
+        // Chromium accepts the short form — "1.2.3" rewrites to "1.2.0.3"
+        // (url/url_canon_ip.h DoIPv4AddressToNumber), it is not a hostname.
+        expect(Array.from(parseIpLiteral("1.2.3")!)).toEqual([1, 2, 0, 3]);
+        // "01" is VALID octal (1) — Chrome rewrites "01.2.3.4" to "1.2.3.4";
+        // it is "08"/"0190" (digit 8/9 after the octal prefix) that are BROKEN.
+        expect(Array.from(parseIpLiteral("01.2.3.4")!)).toEqual([1, 2, 3, 4]);
+        expect(parseIpLiteral("08.2.3.4")).toBeUndefined();
         expect(parseIpLiteral("example.com")).toBeUndefined();
     });
 

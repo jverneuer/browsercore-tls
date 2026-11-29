@@ -186,7 +186,7 @@ transport I/O.
 
 | Mode | Verifies against | Checks |
 | --- | --- | --- |
-| absent (default) | nothing (or `trustAnchors` for path validation) | hostname (RFC 6125 matcher with CommonName fallback) + signature-algorithm sweep; anchored path validation only when `trustAnchors` are supplied — the pre-mode behaviour |
+| absent (default) | nothing (or `trustAnchors` for path validation) | hostname (RFC 6125 matcher with CommonName fallback for DNS hosts; IP-literal hosts match iPAddress SANs byte-exactly) + signature-algorithm sweep; anchored path validation only when `trustAnchors` are supplied — the pre-mode behaviour |
 | `"none"` | — | NOTHING: no hostname check, no signature-algorithm sweep, no path validation, no policy. The Certificate message must still parse (a structurally invalid list aborts) and the CertificateVerify signature over the transcript is still verified (proof of possession of the leaf key is protocol, not policy) |
 | `"chrome"` | `trustAnchors` (required, else `TlsOptionsError`) | the Chromium-parity hostname matcher, the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value; `certificatePolicy` must be absent or empty — chrome pins every field |
 | `"custom"` | `certificatePolicy.trustAnchors ?? trustAnchors` (required; both set = `TlsOptionsError`) | the same engine with the same defaults, each sub-policy overridable below |
@@ -227,18 +227,35 @@ the default `bad_certificate`), and a public key below the strength floor
 fails with `weak-key` (RSA modulus ≥ `minimumRsaKeyBits`; ECDSA restricted to
 P-256/P-384/P-521 — the anchor is checked like any other certificate).
 
-### Hostname matching (`"chrome"`/`"custom"` modes)
+### Hostname matching (IP-literal hosts — every verifying mode)
 
-The modes run Chromium 140's matcher (`X509Certificate::VerifyHostname`,
-net/cert/x509_certificate.cc), which BoringSSL matches with
-`X509_CHECK_FLAG_NEVER_CHECK_SUBJECT` (crypto/x509/v3_utl.cc:975): the
-subject CommonName is NEVER consulted — an empty SAN set fails outright
-(unless `allowCommonNameFallback` restores the fallback). IP-literal hosts
-match ONLY against iPAddress SAN entries, byte-compared within the address
-family (IPv4 and IPv6 textual forms parse, including `::` compression and an
-embedded IPv4 tail). dNSNames are compared ASCII-case-insensitively with one
-trailing dot stripped from both sides. A wildcard is the WHOLE left-most
-label (`*.example.com` matches `a.example.com`, not `a.b.example.com` and not
+An IP-LITERAL reference identity follows Chromium's IP rule in EVERY mode that
+checks the hostname — the absent/default mode's legacy RFC 6125 matcher and the
+`"chrome"`/`"custom"` Chromium-parity matcher share it
+(`X509Certificate::VerifyHostname`, net/cert/x509_certificate.cc:462-467): the
+host is compared ONLY against the leaf's `iPAddress` SAN entries, byte-exact
+within the address family (IPv4 = 4 octets, IPv6 = 16 octets, network order;
+the IPv4-mapped textual form `::ffff:a.b.c.d` is a 16-octet IPv6 comparison
+and never folds to 4 octets). The subject CommonName is never consulted for an
+IP host — even a CN holding the literal itself — and dNSNames (wildcards
+included) never match one. No matching IP SAN is the typed
+`hostname-mismatch` failure (Chrome: `ERR_CERT_COMMON_NAME_INVALID`). The
+IPv6 reference is accepted bare (`::1`) and in the bracketed WHATWG URL form
+(`[::1]`); both canonicalize identically
+(CanonicalizeHostSupportsBareIPV6, net/base/url_util.cc:360-366). An
+`iPAddress` SAN whose octet length is not 4 or 16 is a parse-time rejection
+(kFailedParsingIp) and can never match.
+
+### Hostname matching (DNS hosts)
+
+The `"chrome"`/`"custom"` modes run Chromium 140's matcher
+(`X509Certificate::VerifyHostname`, net/cert/x509_certificate.cc), which
+BoringSSL matches with `X509_CHECK_FLAG_NEVER_CHECK_SUBJECT`
+(crypto/x509/v3_utl.cc:975): the subject CommonName is NEVER consulted — an
+empty SAN set fails outright (unless `allowCommonNameFallback` restores the
+fallback). dNSNames are compared ASCII-case-insensitively with one trailing
+dot stripped from both sides. A wildcard is the WHOLE left-most label
+(`*.example.com` matches `a.example.com`, not `a.b.example.com` and not
 `example.com`); partial-label patterns (`w*.example.com`) never match; a
 wildcard is refused when the reference host's domain is registry-controlled
 or the host is purely numeric. The public-suffix DATASET is not shipped: the
@@ -247,7 +264,18 @@ reference host must carry at least three labels for any wildcard to match
 (`*.com` never matches; a multi-label public suffix like `co.uk` is not
 recognized, tracked in #98). The ABSENT mode keeps the legacy RFC 6125
 matcher (SAN DNS names, then CommonName, one-label wildcard without these
-restrictions) unchanged.
+restrictions) for DNS hosts, unchanged.
+
+### ClientHello: no SNI for IP-literal hosts
+
+The `server_name` extension is OMITTED from the ClientHello when the
+connected host is an IP literal — IPv4 dotted-quad, IPv6 bare, or the
+bracketed WHATWG form. RFC 6066 §3 forbids IP literals in `HostName`, and
+Chrome sends no SNI for an IP-literal host
+(`SSLClientSocketImpl::Init`, net/socket/ssl_client_socket_impl.cc:667-676 —
+`HostIsIPAddressNoBrackets` gates `SSL_set_tlsext_host_name` off). The name
+still drives the certificate identity check; only the wire extension is
+suppressed.
 
 ## Certificate chain validation
 
@@ -302,13 +330,15 @@ no (real) issuer, so it fails with `no-issuer`.
 
 Exactly what is checked, and when:
 
-1. **Hostname** — always, first. The ABSENT mode matches SAN DNS names, then
-   the legacy CommonName (RFC 6125); the `"chrome"`/`"custom"` modes run the
-   Chromium-parity matcher (see [Certificate verification modes](#certificate-
-   verification-modes)). A mismatch fails before anything else (before even
-   the no-anchors guard in `verifyChain`) with the typed reason
-   `hostname-mismatch`; `certificatePolicy.verifyHostname: false` (custom
-   only) skips the check entirely.
+1. **Hostname** — always, first. An IP-literal host is matched against the
+   leaf's iPAddress SAN entries byte-exactly, in every verifying mode (see
+   [Hostname matching (IP-literal hosts)](#hostname-matching-ip-literal-hosts--every-verifying-mode)).
+   DNS hosts: the ABSENT mode matches SAN DNS names, then the legacy
+   CommonName (RFC 6125); the `"chrome"`/`"custom"`
+   modes run the Chromium-parity matcher. A mismatch fails before anything
+   else (before even the no-anchors guard in `verifyChain`) with the typed
+   reason `hostname-mismatch`; `certificatePolicy.verifyHostname: false`
+   (custom only) skips the check entirely.
 2. **Signature-algorithm policy** — always: a `rejected` algorithm on a
    non-self-signed chain certificate fails the handshake (see the previous
    section). Self-signed certificates are exempt.
@@ -490,8 +520,9 @@ values are parsed per rule 10 — but the policy GRAPH is not evaluated, exactly
 like BoringSSL's own policy processing which this verifier does not implement;
 under Chrome's SERVER_AUTH verification the initial policy set is {anyPolicy},
 so these cannot make Chrome reject a path this verifier would accept); the
-ABSENT mode has no IP-address SAN matching for the HOSTNAME check (the
-`"chrome"`/`"custom"` modes match iPAddress SANs; name-constraint iPAddress
+ABSENT mode keeps the legacy CommonName fallback for DNS hosts (the
+`"chrome"`/`"custom"` modes never consult it; IP-literal hosts match
+iPAddress SANs byte-exactly in EVERY mode; name-constraint iPAddress
 checking is implemented — rule 9). Additionally, DN comparison for path
 BUILDING is byte-exact: a path whose issuer/subject encodings differ for the
 same DN (rare; real CAs copy the DER bytes) fails with `no-issuer` rather than

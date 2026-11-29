@@ -549,7 +549,10 @@ export async function validateParsedCertificateChainForPolicy(
     if (policy.mode === "legacy") {
         // The resolved legacy policy's flag drives the RFC 6125 matcher's
         // CommonName fallback (always true there — the pre-mode behaviour).
-        if (!validateHostname(chain.leaf, serverName, policy.allowCommonNameFallback)) {
+        // The leaf's iPAddress SAN octets ride along: an IP-literal serverName
+        // is matched against them per Chromium's rule (#114), in the default
+        // mode exactly as the chrome/custom matcher already does.
+        if (!validateHostname(chain.leaf, serverName, policy.allowCommonNameFallback, chain.leaf.sanNames?.ipAddresses)) {
             throw new TlsCertificateError(
                 "hostname-mismatch",
                 `hostname "${serverName}" does not match the leaf certificate`,
