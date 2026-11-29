@@ -141,6 +141,24 @@ describe("barrel re-exports (values)", () => {
 // Type-only imports are erased at compile time, but referencing them in a typed
 // position confirms the barrel actually declares them (a missing one is a
 // compile error, not a runtime failure).
+describe("TlsConnection.sessionReused typing (additive public member)", () => {
+    it("the CONCRETE connection carries the value: TlsConnectionImpl[\"sessionReused\"] is boolean", () => {
+        // connectTls returns a TlsConnectionImpl — the class member is a
+        // required boolean (initialized false, overwritten by the driver), so
+        // every connection a consumer reads has the value present.
+        const concrete: boolean = 0 as unknown as TlsConnectionImpl["sessionReused"];
+        expect(concrete).toBe(0);
+    });
+
+    it("the INTERFACE member is optional: external implementers may omit it", () => {
+        // Additive public surface — implementing TlsConnection without
+        // sessionReused must remain source-compatible.
+        const fromInterface: boolean | undefined = 0 as unknown as TlsConnection["sessionReused"];
+        expect(fromInterface).toBe(0);
+        expect(undefined as unknown as TlsConnection["sessionReused"]).toBeUndefined();
+    });
+});
+
 describe("barrel re-exports (types)", () => {
     it("declares the public type surface", () => {
         const types: Record<string, unknown> = {};

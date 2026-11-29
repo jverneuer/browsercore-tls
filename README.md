@@ -591,9 +591,11 @@ drives the outcome end to end:
 - After a HelloRetryRequest the offer is re-sent only while the newly
   selected cipher's PRF hash still matches the ticket's; on a mismatch the
   PSK is dropped and the handshake continues full.
-- The outcome is exposed as `TlsConnection.sessionReused` (false after every
-  full handshake, including a declined offer); the negotiated suite of the
-  resumed session is `TlsConnection.cipherSuite` as always.
+- The outcome is exposed as `TlsConnection.sessionReused` — optional on the
+  interface (so external implementations stay source-compatible) and always
+  set by `connectTls`: false after every full handshake, including a declined
+  offer; the negotiated suite of the resumed session is
+  `TlsConnection.cipherSuite` as always.
 - A resumed connection gets the same post-ServerHello machinery as a full
   one: the server flight is consumed through the reassembly buffer
   (coalesced or fragmented records alike), an ALPS ack in the resumed

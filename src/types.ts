@@ -388,8 +388,15 @@ export interface TlsConnection extends EventProvider {
      * including when a `resumptionTicket` was offered and declined. The
      * negotiated suite of the resumed session is {@link cipherSuite}, as on any
      * connection.
+     *
+     * Optional on the INTERFACE so external implementations stay source-
+     * compatible (additive member): `connectTls` ALWAYS sets it on every
+     * connection it returns, so consumers reading a `connectTls` result can
+     * rely on the value being present; an implementation of this interface
+     * from another source may omit it, and consumers must treat an absent
+     * value as "not resumed".
      */
-    readonly sessionReused: boolean;
+    readonly sessionReused?: boolean;
     /**
      * The validated peer (server) certificate, once the Certificate message
      * has been consumed. Undefined during the handshake and on connections

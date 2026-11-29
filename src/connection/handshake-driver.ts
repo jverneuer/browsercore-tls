@@ -149,9 +149,12 @@ export interface HandshakeContext {
     /**
      * Mutable: whether the server accepted the ClientHello's PSK offer — the
      * present-fact handshake outcome (RFC 8446 §2.2 resumption). False after a
-     * full handshake, including the server-declined case.
+     * full handshake, including the server-declined case. Optional so the
+     * exported engine-surface interface stays additive for external
+     * implementers; the in-repo connection always assigns it (the driver
+     * writes it before the flight is consumed).
      */
-    sessionReused: boolean;
+    sessionReused?: boolean;
     /**
      * Mutable: the handshake phase currently in progress. Updated by the driver
      * before each step so {@link withTimeout} can report the true stall location
