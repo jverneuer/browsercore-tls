@@ -50,10 +50,12 @@ import { computeSharedSecret, transcriptHash, verifyServerFinished } from "./key
 import {
     buildClientFinishedMessage,
     buildClientApplicationSettingsMessage,
+    offeredApplicationSettingsCodepoint,
     parseAlpnFromEncryptedExtensions,
     parseApplicationSettingsAckFromEncryptedExtensions,
     readEncryptedHandshakeMessage,
     splitHandshakeMessages,
+    validateApplicationSettingsAck,
     validateCertificateChain,
     verifyCertificateVerify,
     expandCompressedCertificate,
@@ -112,14 +114,18 @@ export interface HandshakeContext {
     /** Set when the server negotiates ALPN in EncryptedExtensions. */
     alpnProtocol?: string | undefined;
     /**
-     * Mutable: the ALPS codepoint the server ACKED in its EncryptedExtensions
-     * (17613 new / 17513 old), set during the server-flight consumption.
-     * Undefined → ALPS not negotiated → the client sends NO
-     * application_settings message. Set → the driver MUST emit the client's
-     * application_settings message as the first message of the client's second
-     * flight (before the client Finished): strict ALPS servers — Google Front
-     * Ends for google.com / youtube.com / http2.golang.org — abort the
-     * connection with a fatal unexpected_message (10) alert otherwise.
+     * Mutable: the application_settings codepoint the CLIENT must send (its own
+     * OFFERED codepoint, 17613 new / 17513 old), set during the server-flight
+     * consumption once the server's ALPS ack passes the BoringSSL validation
+     * gates (an unsolicited or double ack aborts with unsupported_extension
+     * (110), an ack without a matching h2 ALPN with illegal_parameter (47) —
+     * handshake-messages.ts validateApplicationSettingsAck). Undefined → ALPS
+     * not negotiated → the client sends NO application_settings message. Set →
+     * the driver MUST emit the client's application_settings message as the
+     * first message of the client's second flight (before the client
+     * Finished): strict ALPS servers — Google Front Ends for google.com /
+     * youtube.com / http2.golang.org — abort the connection with a fatal
+     * unexpected_message (10) alert otherwise.
      */
     applicationSettingsCodepoint?: AlpsCodepoint | undefined;
     /**
@@ -340,7 +346,7 @@ export async function runHandshake(
     ctx.hsTrafficReady = true;
 
     // 6. Consume the server's encrypted flight.
-    await consumeServerFlight(ctx, serverName, trustAnchors, now);
+    await consumeServerFlight(ctx, profile, serverName, trustAnchors, now);
 
     // 7. Derive application traffic secrets from the full transcript.
     ctx.currentPhase = "client_finished";
@@ -356,12 +362,15 @@ export async function runHandshake(
     // MUST send its application_settings message as the FIRST message of the
     // second flight — before the client Finished, under the same client
     // handshake traffic key. The message reuses the EncryptedExtensions
-    // handshake type on the wire and carries the acked codepoint with the
-    // protocol's settings; Chromium enables ALPS for h2 with EMPTY settings
-    // (net/http/http_network_session.cc application_settings_[kProtoHTTP2] = {}),
-    // and BoringSSL servers (tls13_server.cc do_read_client_encrypted_extensions)
-    // require only the extension's presence — its absence makes strict servers
-    // (Google Front Ends) abort with fatal unexpected_message (10).
+    // handshake type on the wire and carries the client's OWN OFFERED codepoint
+    // (the codepoint the ClientHello sent — BoringSSL reads
+    // hs->config->alps_use_new_codepoint here, ssl/tls13_client.cc:873-876, not
+    // the acked one) with the protocol's settings; Chromium enables ALPS for h2
+    // with EMPTY settings (net/http/http_network_session.cc
+    // application_settings_[kProtoHTTP2] = {}), and BoringSSL servers
+    // (tls13_server.cc do_read_client_encrypted_extensions) require only the
+    // extension's presence — its absence makes strict servers (Google Front
+    // Ends) abort with fatal unexpected_message (10).
     // The message is part of the handshake transcript: the client Finished
     // verify_data below covers it (and so does the server's verification).
     if (ctx.applicationSettingsCodepoint !== undefined) {
@@ -425,6 +434,7 @@ export async function runHandshake(
  */
 async function consumeServerFlight(
     ctx: HandshakeContext,
+    profile: ClientHelloConfig,
     serverName: string,
     trustAnchors: readonly Uint8Array[],
     now: number,
@@ -489,9 +499,34 @@ async function consumeServerFlight(
     // ALPS ack (draft-ietf-tls-alps): when the server echoes an
     // application_settings extension here, it obligates the client to send its
     // own application_settings message in the second flight (runHandshake step
-    // 7.5). The acked codepoint is echoed back — a BoringSSL server parses only
-    // the codepoint it configured.
-    ctx.applicationSettingsCodepoint = parseApplicationSettingsAckFromEncryptedExtensions(message.body);
+    // 7.5). The ack is validated with BoringSSL's serverhello gates FIRST
+    // (ssl/extensions.cc, pin 0a0009998fa180695f3e2071805dc03c9a5f3124):
+    //
+    // - an ack with no ClientHello offer, or an ack in BOTH codepoints (one of
+    //   the two was never sent by a BoringSSL client, so it is always
+    //   unsolicited) is fatal unsupported_extension (110) — the
+    //   `hs->extensions.sent` check in ssl_scan_serverhello_tlsext
+    //   (ssl/extensions.cc:4147-4152, bits set only when bytes were written,
+    //   ssl/extensions.cc:3920-3923);
+    // - an ack with no ALPN, or with a protocol outside the ClientHello's
+    //   application_settings list ("h2"), is fatal illegal_parameter (47) —
+    //   ssl_check_serverhello_tlsext (ssl/extensions.cc:4221-4236,
+    //   SSL_R_NEGOTIATED_ALPS_WITHOUT_ALPN / SSL_R_INVALID_ALPN_PROTOCOL);
+    // - a single ack in EITHER codepoint is accepted (a 17513 ack works on a
+    //   17613-offering client), but the client SENDS its own offered codepoint,
+    //   never the acked one (ssl/tls13_client.cc:873-876,
+    //   do_send_client_encrypted_extensions reads alps_use_new_codepoint).
+    //
+    // On any violation the typed error names the alert, so the connection's
+    // teardown sends the matching fatal alert (errors.ts AlertDescription).
+    const ackedAlpsCodepoints = parseApplicationSettingsAckFromEncryptedExtensions(message.body);
+    if (ackedAlpsCodepoints.length > 0) {
+        ctx.applicationSettingsCodepoint = validateApplicationSettingsAck({
+            ackedCodepoints: ackedAlpsCodepoints,
+            offeredCodepoint: offeredApplicationSettingsCodepoint(profile.extensionOrder, profile.alpnProtocols),
+            negotiatedAlpn: alpn,
+        });
+    }
     ctx.onDebug?.(
         `consumeServerFlight: EncryptedExtensions consumed (alpn=${alpn ?? "none"}, ` +
             `alps=${ctx.applicationSettingsCodepoint ?? "none"}, ` +

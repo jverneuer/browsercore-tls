@@ -215,8 +215,10 @@ export const AlertDescription = {
     HANDSHAKE_FAILURE: 40,
     /** Certificate chain validation or hostname check failed. */
     BAD_CERTIFICATE: 42,
-    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel). */
+    /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel, ALPS ack without ALPN). */
     ILLEGAL_PARAMETER: 47,
+    /** A server extension the ClientHello never offered (e.g. an unsolicited ALPS ack). */
+    UNSUPPORTED_EXTENSION: 110,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
     /** Unexpected exception not covered by a more specific alert. */

@@ -172,6 +172,16 @@ export interface ServerOptions {
      * application_settings message, exactly as BoringSSL does.
      */
     alpsCodepoint?: number;
+    /**
+     * Override the application_settings codepoints the sim ACKS in its
+     * EncryptedExtensions (ignoring `alpsCodepoint` for the EE construction).
+     * The list may carry BOTH codepoints (17613 and 17513) to simulate the
+     * double ack a conforming client must reject with fatal
+     * unsupported_extension (110): a BoringSSL client sends only its configured
+     * codepoint, so the other codepoint's ack is always unsolicited
+     * (ssl/extensions.cc ssl_scan_serverhello_tlsext `hs->extensions.sent`).
+     */
+    alpsAckCodepoints?: readonly number[];
 }
 
 /**
@@ -400,7 +410,12 @@ export class TlsServerSim {
             alpnData.set(name, 3);
             parts.push(this.extension(ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION, alpnData));
         }
-        if (this.opts.alpsCodepoint !== undefined) {
+        if (this.opts.alpsAckCodepoints !== undefined) {
+            // ALPS ack (explicit codepoint list — may ack BOTH codepoints).
+            for (const codepoint of this.opts.alpsAckCodepoints) {
+                parts.push(this.extension(codepoint, new Uint8Array(0)));
+            }
+        } else if (this.opts.alpsCodepoint !== undefined) {
             // ALPS ack: application_settings extension whose body is the
             // server's settings — an empty blob for h2, like real GFE flight
             // bytes observed against http2.golang.org (the EE grows by exactly
@@ -671,7 +686,7 @@ export class TlsServerSim {
         // state: the client's application_settings + Finished arrive AFTER the
         // ClientHello, encrypted under the CLIENT handshake traffic key, and
         // must satisfy the strict BoringSSL order (see onClientFlightRecord).
-        if (this.opts.alpsCodepoint !== undefined) {
+        if (this.opts.alpsCodepoint !== undefined || this.opts.alpsAckCodepoints !== undefined) {
             this.pendingFlight = {
                 clientHsTraffic: deriveTrafficSecrets(clientTrafficSecret, cipherSuite, "SHA-256", crypto),
                 clientHsTrafficSecret: clientTrafficSecret,
@@ -708,10 +723,11 @@ export class TlsServerSim {
      * Decrypt one APPLICATION_DATA record of the client's second flight and
      * enforce the strict BoringSSL ALPS order:
      *
-     *   first flight message → EncryptedExtensions (type 8) carrying the SAME
-     *                  application_settings codepoint the sim acked. Anything
-     *                  else here is the "unexpected message" rejection a real
-     *                  GFE/BoringSSL server sends (fatal alert 10).
+     *   first flight message → EncryptedExtensions (type 8) carrying an
+     *                  application_settings codepoint (the client's own offered
+     *                  one). Anything else here is the "unexpected message"
+     *                  rejection a real GFE/BoringSSL server sends (fatal
+     *                  alert 10).
      *   Finished → verify_data = HMAC over the transcript INCLUDING the
      *                  client's application_settings message.
      */
@@ -759,22 +775,26 @@ export class TlsServerSim {
             // Parse the client EE: uint16 extensions length, then extensions.
             const extLen = (body[0]! << 8) | body[1]!;
             const extBlock = body.subarray(2, 2 + extLen);
-            const codepoint = this.opts.alpsCodepoint!;
-            let found = false;
+            // The client sends its OWN OFFERED codepoint (17613 for these
+            // profiles) regardless of which codepoint the sim acked —
+            // BoringSSL's client likewise emits its configured codepoint
+            // (ssl/tls13_client.cc do_send_client_encrypted_extensions) — so
+            // the sim accepts either application_settings codepoint here.
+            let found: number | undefined;
             let o = 0;
             while (o + 4 <= extBlock.length) {
                 const t = (extBlock[o]! << 8) | extBlock[o + 1]!;
                 const l = (extBlock[o + 2]! << 8) | extBlock[o + 3]!;
-                if (t === codepoint) {
+                if (t === ExtensionType.APPLICATION_SETTINGS || t === ExtensionType.APPLICATION_SETTINGS_OLD) {
                     this.clientApplicationSettings = extBlock.subarray(o + 4, o + 4 + l);
-                    found = true;
+                    found = t;
                 }
                 o += 4 + l;
             }
-            if (!found) {
+            if (found === undefined) {
                 throw new Error(
                     `server sim (ALPS): client EncryptedExtensions lacks the application_settings extension ` +
-                        `(codepoint ${codepoint}) — BoringSSL requires its presence`,
+                        `(17613/17513) — BoringSSL requires its presence`,
                 );
             }
             // The EE is part of the handshake transcript.
