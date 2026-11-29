@@ -143,16 +143,21 @@ describe("Chromium matcher — IP-literal hosts", () => {
     });
 
     it("never matches across address families even with a coinciding byte prefix", () => {
-        // A 16-byte IPv6 SAN whose first four bytes equal the IPv4 host's
-        // bytes must NOT match: families are compared by length first
-        // (Chromium compares cert_san_ip_addrs — a std::string of 4 or 16
-        // bytes — against the host_info.address span of the reference's
-        // family). Pinning this catches the mutation that drops the length
-        // check and compares only the reference's byte count.
-        const v6SanWithV4Prefix = new Uint8Array([192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        expect(validateHostnameChrome(certWith([]), "192.0.2.5", { ipAddresses: [v6SanWithV4Prefix] })).toBe(false);
-        // And the reverse family direction: a 4-byte SAN never matches a v6 host.
-        expect(validateHostnameChrome(certWith([]), "::192.0.2.5", { ipAddresses: [new Uint8Array([192, 0, 2, 5])] })).toBe(false);
+        // Both directions must compare FAMILIES (length) first: Chromium
+        // compares cert_san_ip_addrs — a std::string of 4 or 16 bytes —
+        // against the host_info.address span of the reference's family.
+        // The v4 SAN's four bytes are EXACTLY the v6 host's first four
+        // (0001:0002:0003:0004:: -> 00 01 00 02 00 03 00 04 00*8 vs
+        // 0.1.0.2 -> 00 01 00 02), so a matcher that drops the length check
+        // and compares only the reference's byte count returns true here.
+        const v6Host = "0001:0002:0003:0004::";
+        const v6Bytes = parseIpLiteral(v6Host)!;
+        const v4San = new Uint8Array(v6Bytes.subarray(0, 4)); // 00 01 00 02 = 0.1.0.2
+        // IPv4 host with an IPv6 SAN that starts with the host's bytes.
+        const v6San = new Uint8Array(v6Bytes);
+        expect(validateHostnameChrome(certWith([]), "0.1.0.2", { ipAddresses: [v6San] })).toBe(false);
+        // IPv6 host with an IPv4 SAN equal to the host's first four bytes.
+        expect(validateHostnameChrome(certWith([]), v6Host, { ipAddresses: [v4San] })).toBe(false);
     });
 
     it("matches IPv6 literals against the 16-byte SAN form", () => {

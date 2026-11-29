@@ -255,6 +255,40 @@ describe("absent mode = legacy behaviour (the transition default)", () => {
         ).rejects.toThrow(TlsCertificateError);
     });
 
+    it("anchors: no key-strength or leaf-keyUsage check exists — weak-RSA and keyEncipherment-only leaves are ACCEPTED (and rejected in the modes)", async () => {
+        // The two checks the verification modes add (weak-key,
+        // missing-digital-signature) do NOT exist in absent mode: with legacy
+        // trustAnchors and no mode, a 512-bit-RSA leaf and a leaf whose
+        // keyUsage lacks digitalSignature both verify (today's behaviour,
+        // bit-for-bit).
+        const weakBody = certMessageBody([fixtureDer("weak-rsa-512", "leaf.pem")]);
+        const weakAnchors = [fixtureDer("weak-rsa-512", "ca.pem")];
+        const noDsBody = certMessageBody([fixtureDer("no-digitalsignature", "leaf.pem")]);
+        const noDsAnchors = [fixtureDer("no-digitalsignature", "ca.pem")];
+        const legacyWeak = resolve({ trustAnchors: weakAnchors });
+        const legacyNoDs = resolve({ trustAnchors: noDsAnchors });
+        expect(legacyWeak.mode).toBe("legacy");
+        await validateCertificateChainForPolicy(weakBody, "example.com", legacyWeak, NOW, crypto);
+        await validateCertificateChainForPolicy(noDsBody, "example.com", legacyNoDs, NOW, crypto);
+
+        // The same two chains in the modes: rejected with the dedicated
+        // reasons — the gate is pinned in BOTH directions.
+        for (const mode of ["chrome", "custom"] as const) {
+            const weakPolicy = resolve(
+                mode === "chrome" ? { certificateVerification: mode, trustAnchors: weakAnchors } : { certificateVerification: mode, trustAnchors: weakAnchors, certificatePolicy: {} },
+            );
+            await expect(
+                validateCertificateChainForPolicy(weakBody, "example.com", weakPolicy, NOW, crypto),
+            ).rejects.toMatchObject({ reason: "weak-key" });
+            const noDsPolicy = resolve(
+                mode === "chrome" ? { certificateVerification: mode, trustAnchors: noDsAnchors } : { certificateVerification: mode, trustAnchors: noDsAnchors, certificatePolicy: {} },
+            );
+            await expect(
+                validateCertificateChainForPolicy(noDsBody, "example.com", noDsPolicy, NOW, crypto),
+            ).rejects.toMatchObject({ reason: "missing-digital-signature" });
+        }
+    });
+
     it("anchors: the caller's own store verifies the chain", async () => {
         const policy = resolve({ trustAnchors: [GOOD_CHAIN_ANCHOR] });
         const chain = await validateCertificateChainForPolicy(GOOD_BODY, "example.com", policy, NOW, crypto);
