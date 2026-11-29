@@ -3,15 +3,11 @@
 [![npm version](https://img.shields.io/npm/v/@browsercore/tls)](https://www.npmjs.com/package/@browsercore/tls)
 [![CI](https://img.shields.io/github/actions/workflow/status/jverneuer/browsercore-tls/ci.yml?label=ci)](https://github.com/jverneuer/browsercore-tls/actions/workflows/ci.yml)
 
-A TLS 1.3 client implemented entirely in TypeScript (RFC 8446). The
-ClientHello is always the TLS 1.3 offer, and a server that answers with a
-downgrade sentinel aborts the handshake with a typed `TlsHandshakeError`. A
-server that instead selects TLS 1.2 completes a full TLS 1.2 handshake
-(RFC 5246: ECDHE with the six AEAD suites, session tickets consumed, no
-renegotiation) through the same `connectTls` API — a profile that cannot
-negotiate TLS 1.3 at all is still rejected up front. Full TLS 1.2 feature
-parity (resumption, client certificates, static-RSA suites) is tracked in
-#59.
+A TLS 1.3-only client implemented entirely in TypeScript (RFC 8446). There is
+no TLS 1.2 fallback: a profile that cannot negotiate TLS 1.3 is rejected up
+front with a typed `TlsHandshakeError`, and a server that answers with a
+TLS 1.2 cipher suite or a downgrade sentinel aborts the handshake with the
+same typed error. TLS 1.2 support is tracked in #59.
 
 ## Responsibility
 
@@ -523,12 +519,7 @@ non-resuming build.
 - Session resumption / PSK / 0-RTT — NewSessionTickets are parsed and cached
   (`TlsConnection.getResumptionTicket()`), but the PSK is never offered in a
   subsequent ClientHello (tracked in #91)
-- Mutual TLS (client certificate) — a TLS 1.2 server that requests a client
-  certificate gets the empty-Certificate answer (no CertificateVerify) and the
-  handshake completes; configuring a client certificate is not supported yet
-- TLS 1.2 resumption (session tickets are parsed and discarded), TLS 1.2
-  renegotiation, and static-RSA key exchange (this client offers only the six
-  ECDHE AEAD suites)
+- Mutual TLS (client certificate)
 - Key-share groups beyond X25519, secp256r1, secp384r1, X25519MLKEM768, Secp256r1MLKEM768 and Secp384r1MLKEM1024: groups without a crypto backend (secp521r1, x448, FFDHE) are skipped — supported_groups keeps the full profile list — and only a profile whose key-share groups are ALL unsupported fails the handshake with a typed error. X25519Kyber768 sends a classical-only X25519 share under the hybrid group id (strict peers may reject it)
 
 ## Development
