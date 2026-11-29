@@ -350,6 +350,75 @@ describe("TLS 1.2 session surface (read / write / alerts / close)", () => {
         expect(Array.from(alertPlaintext)).toEqual([2, 70]);
     });
 
+    it("read() sends protocol_version (70) for a protected record with version 0x0301 (strict branch)", async () => {
+        // 0x0301 passes the MAJOR-byte null-cipher branch, so this pins the
+        // STRICT exact-0x0303 form the application read loop must apply once
+        // keys are active (ssl/tls_record.cc:117-125): a 0x0301 "TLS 1.0"
+        // version on a protected record is protocol_version (70), never a
+        // silent accept that would fail later as bad_record_mac.
+        const { connection, transport, session } = makeOpenConnection();
+        const sealed = frame(23, session.protection.sealServer(0n, 23, new TextEncoder().encode("x")));
+        sealed[1] = 0x03;
+        sealed[2] = 0x01; // version 0x0301
+        transport.readQueue.push(sealed);
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12ProtocolVersionError);
+        expect((error as Tls12ProtocolVersionError).versionWire).toBe(0x0301);
+        expect(connection.state.state).toBe("closed");
+        const alert = transport.written[transport.written.length - 1];
+        if (alert === undefined) {
+            throw new Error("no alert record written");
+        }
+        expect(alert[0]).toBe(21);
+        const alertPlaintext = session.protection.openClient(0n, 21, alert.subarray(5));
+        expect(Array.from(alertPlaintext)).toEqual([2, 70]);
+    });
+
+    it("read() sends internal_error (80) and tears down at the exhausted read sequence", async () => {
+        // RFC 5246 §6.1: the 64-bit read sequence MUST NOT wrap. BoringSSL's
+        // record layer refuses the record BEFORE decryption with ERR_R_OVERFLOW
+        // + SSL_AD_INTERNAL_ERROR (ssl/tls_record.cc:177-181) — a local limit,
+        // not a bad_record_mac authentication failure. The record below is
+        // genuinely sealed AT seq 2^64-1 (the protector accepts it), so the
+        // guard — not the AEAD — must reject it.
+        const { connection, transport, session } = makeOpenConnection();
+        session.serverReadSeq = 0xffff_ffff_ffff_ffffn;
+        transport.readQueue.push(frame(23, session.protection.sealServer(0xffff_ffff_ffff_ffffn, 23, new TextEncoder().encode("doomed"))));
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsError);
+        expect((error as TlsError).message).toContain("ERR_R_OVERFLOW");
+        expect(connection.state.state).toBe("closed");
+        // The wire alert is fatal internal_error (80) as a protected record.
+        const alert = transport.written[transport.written.length - 1];
+        if (alert === undefined) {
+            throw new Error("no alert record written");
+        }
+        expect(alert[0]).toBe(21);
+        const alertPlaintext = session.protection.openClient(0n, 21, alert.subarray(5));
+        expect(Array.from(alertPlaintext)).toEqual([2, 80]);
+    });
+
+    it("read() answers a post-handshake HelloRequest with fatal no_renegotiation (100) and tears down", async () => {
+        // Renegotiation is not supported: BoringSSL answers a HelloRequest with
+        // SSL3_AD_NO_RENEGOTIATION 100 (ssl_lib.cc:773-797). The 4-byte
+        // protected handshake message below is exactly hello_request(0) with an
+        // empty body.
+        const { connection, transport, session } = makeOpenConnection();
+        const helloRequest = new Uint8Array([0, 0, 0, 0]);
+        transport.readQueue.push(frame(22, session.protection.sealServer(0n, 22, helloRequest)));
+        const error = await connection.read().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        expect((error as TlsHandshakeError).cause?.message).toContain("HelloRequest");
+        expect(connection.state.state).toBe("closed");
+        const alert = transport.written[transport.written.length - 1];
+        if (alert === undefined) {
+            throw new Error("no alert record written");
+        }
+        expect(alert[0]).toBe(21);
+        const alertPlaintext = session.protection.openClient(0n, 21, alert.subarray(5));
+        expect(Array.from(alertPlaintext)).toEqual([2, 100]);
+    });
+
     it("write() refuses to seal at the top of the uint64 sequence range without an alert", async () => {
         // RFC 5246 §6.1 forbids wrapping; BoringSSL refuses to seal with
         // ERR_R_OVERFLOW and NO alert (ssl/tls_record.cc:300-304) — the

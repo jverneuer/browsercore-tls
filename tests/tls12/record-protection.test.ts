@@ -32,10 +32,10 @@ import type {
     DecipherGCM,
 } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createTls12RecordProtection } from "../../src/tls12/record-protection.js";
+import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection } from "../../src/tls12/record-protection.js";
 import type { Tls12KeyMaterial, Tls12RecordProtection } from "../../src/tls12/record-types.js";
 import { ContentType } from "../../src/record/record.js";
-import { TlsDecryptError, TlsError } from "../../src/errors.js";
+import { Tls12ProtocolVersionError, Tls12RecordOverflowError, TlsDecryptError, TlsError } from "../../src/errors.js";
 import { createTestCryptoProvider } from "../test-helpers.js";
 
 const provider = createTestCryptoProvider();
@@ -915,5 +915,76 @@ describe("plaintext size cap", () => {
             plaintextLength: ORACLE_MAX_PLAINTEXT + 1,
             maxPlaintextLength: ORACLE_MAX_PLAINTEXT,
         });
+    });
+});
+
+/* -------------------------------------------------------------------------
+ * h. Incoming record-header guards — assertTls12IncomingRecord is the TLS 1.2
+ *    reader's pre-decryption gate (called from the handshake flight reader,
+ *    readProtectedRecord and the application read loop). The boundary values
+ *    are driven DIRECTLY against this function so main's record-layer
+ *    readHeaderBytes (which enforces the same 16 704 ciphertext limit and
+ *    would otherwise intercept the input first) cannot mask them:
+ *    a header declaring exactly 16 704 is accepted, 16 705 is
+ *    SSL_R_ENCRYPTED_LENGTH_TOO_LONG → record_overflow
+ *    (ssl/tls_record.cc:134-136). The opened-plaintext guard mirrors
+ *    SSL3_RT_MAX_PLAIN_LENGTH (:203-208).
+ * ------------------------------------------------------------------------- */
+
+/** A synthetic 5-byte incoming record header (type || version || u16 length). */
+function incomingHeader(version: number, length: number): Uint8Array {
+    return new Uint8Array([ContentType.HANDSHAKE, (version >> 8) & 0xff, version & 0xff, (length >> 8) & 0xff, length & 0xff]);
+}
+
+describe("incoming record header guards (assertTls12IncomingRecord)", () => {
+    it("accepts a header declaring exactly the 16 704-byte ciphertext maximum", () => {
+        // SSL3_RT_MAX_ENCRYPTED_LENGTH = SSL3_RT_MAX_PLAIN_LENGTH 16 384 +
+        // SSL3_RT_MAX_ENCRYPTED_OVERHEAD 320 (include/openssl/ssl3.h) — at the
+        // limit, both in the strict (keys-active) and null-cipher form.
+        expect(() => assertTls12IncomingRecord("application", incomingHeader(0x0303, 16_704), { strictVersion: true })).not.toThrow();
+        expect(() => assertTls12IncomingRecord("application", incomingHeader(0x0301, 16_704))).not.toThrow();
+    });
+
+    it("rejects a header declaring 16 705 bytes with record_overflow", () => {
+        const error = (() => {
+            try {
+                assertTls12IncomingRecord("application", incomingHeader(0x0303, 16_705), { strictVersion: true });
+                return undefined;
+            } catch (e) {
+                return e;
+            }
+        })();
+        expect(error).toBeInstanceOf(Tls12RecordOverflowError);
+        expect((error as Tls12RecordOverflowError).cause?.message).toContain("ENCRYPTED_LENGTH_TOO_LONG");
+        expect((error as Tls12RecordOverflowError).cause?.message).toContain("16704");
+    });
+
+    it("checks only the version MAJOR byte while the null cipher is installed", () => {
+        // 0x0301 (major 3): accepted without strictVersion — version-negotiation
+        // failure alerts must stay decodable (ssl/tls_record.cc:117-125).
+        expect(() => assertTls12IncomingRecord("finished", incomingHeader(0x0301, 5))).not.toThrow();
+        expect(() => assertTls12IncomingRecord("finished", incomingHeader(0x0203, 5))).toThrow(Tls12ProtocolVersionError);
+    });
+
+    it("requires EXACTLY 0x0303 once keys are active (strictVersion)", () => {
+        // 0x0301 passes the major-byte branch but must fail the strict one —
+        // this is the branch the protected-record call sites install.
+        expect(() => assertTls12IncomingRecord("application", incomingHeader(0x0301, 5), { strictVersion: true })).toThrow(Tls12ProtocolVersionError);
+        expect(() => assertTls12IncomingRecord("application", incomingHeader(0x0203, 5), { strictVersion: true })).toThrow(Tls12ProtocolVersionError);
+        expect(() => assertTls12IncomingRecord("application", incomingHeader(0x0303, 5), { strictVersion: true })).not.toThrow();
+    });
+
+    it("rejects an opened plaintext above 16 384 with record_overflow (assertTls12OpenedPlaintext)", () => {
+        expect(() => assertTls12OpenedPlaintext("application", 16_384)).not.toThrow();
+        const error = (() => {
+            try {
+                assertTls12OpenedPlaintext("application", 16_385);
+                return undefined;
+            } catch (e) {
+                return e;
+            }
+        })();
+        expect(error).toBeInstanceOf(Tls12RecordOverflowError);
+        expect((error as Tls12RecordOverflowError).cause?.message).toContain("DATA_LENGTH_TOO_LONG");
     });
 });

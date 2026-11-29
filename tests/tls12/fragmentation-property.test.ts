@@ -3,18 +3,30 @@
  * record fragmentation of the server flights.
  *
  * RFC 5246 §6.2.1 lets a server split one handshake message across several
- * records and coalesce several messages into one record. For each seeded case
- * this test chops the genuine server flight (Certificate, SKE, ServerHelloDone)
- * into randomly sized plaintext records — including empty records, tiny
- * header-crossing splits and an > 18 KB Certificate delivered byte-per-record —
- * and, for the after-CCS flight, seals the server Finished into several
- * independently sealed records (the sim's finishedFragmentSeed option). The
- * pass criterion is twofold: the sim's independent verdict
- * (`clientFinishedVerified` — its own key schedule verified the client's
- * Finished) and the driver's own server-Finished verification.
+ * records and COALESCE several messages into one record. Every case derives
+ * its own LCG seed from the case index (no two cases share a pattern), and the
+ * plaintext family fragments ACROSS message boundaries: the whole server
+ * flight (Certificate … ServerHelloDone) is concatenated into ONE byte stream
+ * which is then cut at random points into random 1..400-byte records, with
+ * occasional empty records and message-header-crossing splits — so records
+ * that complete two or more handshake messages occur routinely.
  *
- * Seeded (LCG) and bounded (120 flight cases + 80 after-CCS cases + 1
- * byte-per-record case) so CI stays deterministic and fast.
+ * Families:
+ * - 120 randomly fragmented plaintext flights (seed = case index);
+ * - 80 flights whose after-CCS server Finished is split into several
+ *   independently sealed records (the sim's finishedFragmentSeed, again one
+ *   seed per case);
+ * - a FORCED-coalescing family with deterministic multi-message records
+ *   (ServerKeyExchange‖ServerHelloDone, and all three messages in one record)
+ *   — the shape that strands a COMPLETE message in the reassembly buffer once
+ *   the last flight record is consumed;
+ * - a > 18 KB plaintext flight (the genuine flight plus an exact-size opaque
+ *   CertificateStatus response) delivered ONE BYTE PER RECORD.
+ *
+ * The pass criterion is twofold: the sim's independent verdict
+ * (`clientFinishedVerified` — its own key schedule verified the client's
+ * Finished) and the driver's own server-Finished verification. Seeded (LCG)
+ * and bounded so CI stays deterministic and fast.
  */
 
 import { describe, expect, it } from "vitest";
@@ -82,7 +94,6 @@ function makeContext(transport: FakeTransport): HandshakeContext {
         serverHsTrafficSecret: new Uint8Array(0),
         masterSecret: new Uint8Array(0),
         clientAppSecret: new Uint8Array(0),
-        serverAppSecret: new Uint8Array(0),
         clientHsSeq: 0,
         serverHsSeq: 0,
         hsTrafficReady: false,
@@ -111,14 +122,30 @@ interface DriveResult {
 }
 
 /**
- * Drive the handshake with the sim answering through `flightChunks` (random
- * plaintext record fragments of the server flight) and, when
- * `finishedFragmentSeed` is set, an independently sealed multi-record server
- * Finished.
+ * How the sim's plaintext flight records are re-framed before the driver
+ * reads them.
  */
 interface DriveOptions {
+    /** Seed for the per-case random cut of the WHOLE flight stream. */
+    readonly plaintextSeed?: number | undefined;
+    /** Seed for the sim's independently sealed multi-record Finished. */
     readonly finishedFragmentSeed?: number | undefined;
+    /** Deliver the whole flight one byte per record. */
     readonly bytePerRecord?: boolean;
+    /**
+     * Re-frame the flight so several messages share ONE record: "ske-done"
+     * coalesces ServerKeyExchange‖ServerHelloDone, "all-three" puts
+     * Certificate‖ServerKeyExchange‖ServerHelloDone in a single record.
+     */
+    readonly forcedCoalescing?: "ske-done" | "all-three";
+    /**
+     * Pad the flight past 18 KB with an exact-size opaque CertificateStatus
+     * (requires the ServerHello to echo status_request, which this driver
+     * wires automatically).
+     */
+    readonly oversizeFlight?: boolean;
+    /** Queue the sim's genuine flight records WHOLE (unfragmented control). */
+    readonly wholeFlightRecords?: boolean;
 }
 
 async function driveFragmented(options: DriveOptions = {}): Promise<DriveResult> {
@@ -129,24 +156,82 @@ async function driveFragmented(options: DriveOptions = {}): Promise<DriveResult>
         if (sim === undefined) {
             const serverRandom = new Uint8Array(32).fill(0x5a);
             const body: number[] = [0x03, 0x03, ...serverRandom, 0x00, 0xc0, 0x2f, 0x00];
+            // The oversized flight carries an opaque CertificateStatus — the
+            // driver consumes it only when the ServerHello echoes
+            // status_request: an extensions block with exactly one empty
+            // status_request entry (type 5).
+            if (options.oversizeFlight === true) {
+                body.push(0x00, 0x04, 0x00, 0x05, 0x00, 0x00);
+            }
             const sh = new Uint8Array([2, 0, (body.length >> 8) & 0xff, body.length & 0xff, ...body]);
-                        const simOptions: Tls12SimOptions = options.finishedFragmentSeed !== undefined
-                ? { finishedFragmentSeed: options.finishedFragmentSeed }
-                : {};
+            const simOptions: Tls12SimOptions = {};
+            if (options.finishedFragmentSeed !== undefined) {
+                simOptions.finishedFragmentSeed = options.finishedFragmentSeed;
+            }
+            if (options.oversizeFlight === true) {
+                simOptions.certificateStatusMessageBytes = 17_000;
+            }
             sim = new Tls12ServerSim(data.subarray(5), sh, serverRandom, simOptions);
             transport.readQueue.push(handshakeToRecord(sh));
-            for (const flightRecord of sim.initialRecords()) {
-                // Strip the sim's record header; the reader re-frames each
-                // chunk as its own handshake record.
-                const flightFragment = flightRecord.subarray(5);
-                if (options.bytePerRecord === true) {
-                    for (const byte of flightFragment) {
-                        transport.readQueue.push(recordFramed(22, new Uint8Array([byte])));
+            const flightRecords = sim.initialRecords();
+            if (options.wholeFlightRecords === true) {
+                // Unfragmented control: the sim's own per-message records.
+                for (const flightRecord of flightRecords) {
+                    transport.readQueue.push(flightRecord);
+                }
+                return;
+            }
+            if (options.forcedCoalescing !== undefined) {
+                // Strip the sim's per-message record headers and re-frame by
+                // hand so several messages share ONE record (RFC 5246 §6.2.1
+                // coalescing): the reassembly buffer then holds a COMPLETE
+                // message as soon as this single record is consumed.
+                const fragments = flightRecords.map((flightRecord) => flightRecord.subarray(5));
+                const [certificate, ske, helloDone] = fragments;
+                if (certificate === undefined || ske === undefined || helloDone === undefined) {
+                    throw new Error("unexpected flight shape for forced coalescing");
+                }
+                const concat = (...parts: readonly Uint8Array[]): Uint8Array => {
+                    const total = parts.reduce((sum, part) => sum + part.length, 0);
+                    const out = new Uint8Array(total);
+                    let offset = 0;
+                    for (const part of parts) {
+                        out.set(part, offset);
+                        offset += part.length;
                     }
+                    return out;
+                };
+                if (options.forcedCoalescing === "ske-done") {
+                    transport.readQueue.push(recordFramed(22, certificate));
+                    transport.readQueue.push(recordFramed(22, concat(ske, helloDone)));
                 } else {
-                    for (const chunk of randomChunks(flightFragment, makeRng(options.finishedFragmentSeed ?? 1))) {
-                        transport.readQueue.push(recordFramed(22, chunk));
-                    }
+                    transport.readQueue.push(recordFramed(22, concat(certificate, ske, helloDone)));
+                }
+                return;
+            }
+            // Concatenate the WHOLE flight (every record's fragment) into ONE
+            // byte stream, then cut it at random points — records routinely
+            // complete two or more handshake messages, and a record boundary
+            // may split a message's 4-byte header itself.
+            const stream = (() => {
+                const total = flightRecords.reduce((sum, flightRecord) => sum + (flightRecord.length - 5), 0);
+                const out = new Uint8Array(total);
+                let offset = 0;
+                for (const flightRecord of flightRecords) {
+                    const fragment = flightRecord.subarray(5);
+                    out.set(fragment, offset);
+                    offset += fragment.length;
+                }
+                return out;
+            })();
+            if (options.bytePerRecord === true) {
+                for (const byte of stream) {
+                    transport.readQueue.push(recordFramed(22, new Uint8Array([byte])));
+                }
+            } else {
+                const rng = makeRng(options.plaintextSeed ?? options.finishedFragmentSeed ?? 1);
+                for (const chunk of randomChunks(stream, rng)) {
+                    transport.readQueue.push(recordFramed(22, chunk));
                 }
             }
             return;
@@ -179,7 +264,7 @@ async function driveFragmented(options: DriveOptions = {}): Promise<DriveResult>
 describe("TLS 1.2 handshake under random record fragmentation (seeded property test)", () => {
     it("completes 120 randomly fragmented plaintext flights identically to the unfragmented handshake", async () => {
         for (let seed = 1; seed <= 120; seed++) {
-            const { outcome, sim } = await driveFragmented({});
+            const { outcome, sim } = await driveFragmented({ plaintextSeed: seed });
             expect(outcome.kind).toBe("tls12");
             // The independent sim verified the client's Finished with its OWN
             // key schedule — fragmentation did not perturb the transcript.
@@ -193,7 +278,7 @@ describe("TLS 1.2 handshake under random record fragmentation (seeded property t
 
     it("completes 80 flights whose server Finished is split into independently sealed records", async () => {
         for (let seed = 121; seed <= 200; seed++) {
-            const { outcome, sim } = await driveFragmented({ finishedFragmentSeed: seed });
+            const { outcome, sim } = await driveFragmented({ plaintextSeed: seed, finishedFragmentSeed: seed });
             expect(outcome.kind).toBe("tls12");
             if (outcome.kind !== "tls12") {
                 continue;
@@ -204,12 +289,47 @@ describe("TLS 1.2 handshake under random record fragmentation (seeded property t
         }
     }, 60_000);
 
-    it("completes an > 18 KB Certificate flight delivered one byte per record", async () => {
-        const { outcome, sim } = await driveFragmented({ bytePerRecord: true });
+    it("completes a flight with ServerKeyExchange and ServerHelloDone FORCED into one record", async () => {
+        // The coalescing shape RFC 5246 §6.2.1 allows and BoringSSL's
+        // tls_get_message serves from hs_buf: after this record is consumed the
+        // reassembly buffer holds the COMPLETE ServerHelloDone while no further
+        // flight record exists — the reader must serve it from the buffer
+        // (popCompleteMessage) instead of blocking on the transport.
+        const { outcome, sim } = await driveFragmented({ forcedCoalescing: "ske-done" });
+        expect(outcome.kind).toBe("tls12");
+        if (outcome.kind !== "tls12") {
+            return;
+        }
+        expect(sim.result().clientFinishedVerified).toBe(true);
+    }, 20_000);
+
+    it("completes a flight with all three messages forced into a single record", async () => {
+        const { outcome, sim } = await driveFragmented({ forcedCoalescing: "all-three" });
+        expect(outcome.kind).toBe("tls12");
+        if (outcome.kind !== "tls12") {
+            return;
+        }
+        expect(sim.result().clientFinishedVerified).toBe(true);
+    }, 20_000);
+
+    it("completes a > 18 KB plaintext flight delivered one byte per record", async () => {
+        // The genuine flight plus an exact-size opaque CertificateStatus
+        // (17 000-byte message) pushes the flight past 18 KB; one record per
+        // byte pins the no-progress accounting and per-byte reassembly.
+        const { outcome, sim } = await driveFragmented({ bytePerRecord: true, oversizeFlight: true });
         expect(outcome.kind).toBe("tls12");
         if (outcome.kind !== "tls12") {
             return;
         }
         expect(sim.result().clientFinishedVerified).toBe(true);
     }, 60_000);
+
+    it("completes an unfragmented control flight", async () => {
+        const { outcome, sim } = await driveFragmented({ wholeFlightRecords: true });
+        expect(outcome.kind).toBe("tls12");
+        if (outcome.kind !== "tls12") {
+            return;
+        }
+        expect(sim.result().clientFinishedVerified).toBe(true);
+    }, 20_000);
 });

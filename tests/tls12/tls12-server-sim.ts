@@ -38,12 +38,12 @@ const HS_FINISHED = 20;
 const HS_CERTIFICATE_STATUS = 22;
 const HS_NEW_SESSION_TICKET = 4;
 
-/** One hand-built TLS record: header (type, 0x0303, u16 length) || fragment. */
-export function record(contentType: number, fragment: Uint8Array): Uint8Array {
+/** One hand-built TLS record: header (type, version, u16 length) || fragment. */
+export function record(contentType: number, fragment: Uint8Array, version = 0x0303): Uint8Array {
     const out = new Uint8Array(5 + fragment.length);
     out[0] = contentType;
-    out[1] = 0x03;
-    out[2] = 0x03;
+    out[1] = (version >> 8) & 0xff;
+    out[2] = version & 0xff;
     out[3] = (fragment.length >> 8) & 0xff;
     out[4] = fragment.length & 0xff;
     out.set(fragment, 5);
@@ -213,6 +213,30 @@ export interface Tls12SimOptions {
     readonly changeCipherSpecByte?: number;
     /** What the sim sends after the client flight instead of [CCS, Finished]. */
     readonly postClientFlight?: "alertRecord" | "protectedAlert" | "closeNotifyProtected" | "wrongProtectedHandshakeType" | "fragmentServerFinished" | "applicationDataAtCcs";
+    /**
+     * Prepend N empty handshake records to the flight (RFC 5246 §6.2.1
+     * zero-length fragments): 32 are tolerated (BoringSSL kMaxEmptyRecords),
+     * the 33rd aborts unexpected_message.
+     */
+    readonly emptyHandshakeRecords?: number;
+    /**
+     * Prepend N plaintext WARNING alert records (level 1, unrecognized_name
+     * 112 — NOT close_notify) to the flight: 4 are tolerated (BoringSSL
+     * kMaxWarningAlerts), the 5th aborts unexpected_message.
+     */
+    readonly warningAlertRecords?: number;
+    /**
+     * Insert a CertificateStatus whose TOTAL message size (4-byte header
+     * included) is exactly this many bytes (the OCSP response is opaque —
+     * only shallow-parsed). Requires the caller to echo status_request.
+     * Used to drive the 102 400-byte reassembly budget and the 16 384-byte
+     * plaintext record boundary at exact values.
+     */
+    readonly certificateStatusMessageBytes?: number;
+    /** Queue a SECOND ChangeCipherSpec where the protected Finished belongs. */
+    readonly duplicateCcsAtFinished?: boolean;
+    /** The record version carried by the sealed server Finished record. */
+    readonly finishedRecordVersion?: number;
 }
 
 /** What one sim run observed. */
@@ -306,6 +330,16 @@ export class Tls12ServerSim {
             return flight;
         }
 
+        // Budget/limit probes ride BEFORE the genuine flight: empty handshake
+        // records (BoringSSL kMaxEmptyRecords) and warning alerts
+        // (kMaxWarningAlerts — unrecognized_name, NOT close_notify).
+        for (let i = 0; i < (this.options.emptyHandshakeRecords ?? 0); i++) {
+            flight.push(record(22, new Uint8Array(0)));
+        }
+        for (let i = 0; i < (this.options.warningAlertRecords ?? 0); i++) {
+            flight.push(record(21, new Uint8Array([1, 112])));
+        }
+
         const certList = concatBytes(
             new Uint8Array([(leafDer.length >> 16) & 0xff, (leafDer.length >> 8) & 0xff, leafDer.length & 0xff]),
             leafDer,
@@ -325,17 +359,55 @@ export class Tls12ServerSim {
         } else {
             flight.push(record(22, certificateMessage));
         }
-        if (this.options.certificateStatus === true) {
-            const ocsp = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
-            const statusBody = this.options.certificateStatusMalformed === "wrongType"
-                ? concatBytes(new Uint8Array([0]), new Uint8Array([0, 0, 4]), ocsp)
-                : this.options.certificateStatusMalformed === "shortLength"
-                    ? concatBytes(new Uint8Array([1]), new Uint8Array([0, 0, 4]), ocsp.subarray(0, 1))
-                    : this.options.certificateStatusMalformed === "emptyResponse"
-                        ? new Uint8Array([1, 0, 0, 0])
-                        : concatBytes(new Uint8Array([1, (ocsp.length >> 16) & 0xff, (ocsp.length >> 8) & 0xff, ocsp.length & 0xff]), ocsp);
-            this.flightTranscript.push(handshakeMessage(HS_CERTIFICATE_STATUS, statusBody));
-            flight.push(handshakeRecord(HS_CERTIFICATE_STATUS, statusBody));
+        if (this.options.certificateStatus === true || this.options.certificateStatusMessageBytes !== undefined) {
+            if (this.options.certificateStatusMessageBytes !== undefined) {
+                // An exact-size CertificateStatus: status_type(1) +
+                // u24 response length + the opaque response bytes, so the
+                // TOTAL message (4-byte handshake header included) is exactly
+                // certificateStatusMessageBytes. The response content is
+                // irrelevant (shallow parse only) — filler bytes. Split into
+                // ≤ 16 384-byte records so every fragment respects the
+                // plaintext record limit the driver enforces.
+                const total = this.options.certificateStatusMessageBytes;
+                const responseLength = total - 8;
+                const statusMessage = new Uint8Array(total);
+                statusMessage[0] = HS_CERTIFICATE_STATUS;
+                statusMessage[1] = (total - 4 >> 16) & 0xff;
+                statusMessage[2] = (total - 4 >> 8) & 0xff;
+                statusMessage[3] = (total - 4) & 0xff;
+                statusMessage[4] = 1;
+                statusMessage[5] = (responseLength >> 16) & 0xff;
+                statusMessage[6] = (responseLength >> 8) & 0xff;
+                statusMessage[7] = responseLength & 0xff;
+                for (let i = 8; i < total; i++) {
+                    statusMessage[i] = i & 0xff;
+                }
+                this.flightTranscript.push(statusMessage);
+                let offset = 0;
+                while (offset < statusMessage.length) {
+                    // A message within the 16 704 ciphertext envelope goes out
+                    // as ONE record (fragment sizes above 2^14 are exactly what
+                    // the driver's opened-plaintext guard must judge); larger
+                    // messages split at 16 384 so every fragment respects the
+                    // plaintext record limit.
+                    const size = statusMessage.length <= 16_704
+                        ? statusMessage.length
+                        : Math.min(16_384, statusMessage.length - offset);
+                    flight.push(record(22, statusMessage.subarray(offset, offset + size)));
+                    offset += size;
+                }
+            } else {
+                const ocsp = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+                const statusBody = this.options.certificateStatusMalformed === "wrongType"
+                    ? concatBytes(new Uint8Array([0]), new Uint8Array([0, 0, 4]), ocsp)
+                    : this.options.certificateStatusMalformed === "shortLength"
+                        ? concatBytes(new Uint8Array([1]), new Uint8Array([0, 0, 4]), ocsp.subarray(0, 1))
+                        : this.options.certificateStatusMalformed === "emptyResponse"
+                            ? new Uint8Array([1, 0, 0, 0])
+                            : concatBytes(new Uint8Array([1, (ocsp.length >> 16) & 0xff, (ocsp.length >> 8) & 0xff, ocsp.length & 0xff]), ocsp);
+                this.flightTranscript.push(handshakeMessage(HS_CERTIFICATE_STATUS, statusBody));
+                flight.push(handshakeRecord(HS_CERTIFICATE_STATUS, statusBody));
+            }
         }
         if (this.options.omitServerKeyExchange !== true) {
             const simPublicKey = new Uint8Array(this.simX25519.publicKey.export({ format: "der", type: "spki" }).subarray(12));
@@ -540,6 +612,15 @@ export class Tls12ServerSim {
             this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 1n, 22, finishedMessage.subarray(split))));
             return;
         }
+        // A duplicate ChangeCipherSpec where the protected Finished belongs:
+        // the CCS is never a protected record, so the driver must reject it on
+        // the record TYPE (unexpected_message), not by failing to authenticate
+        // it (bad_record_mac).
+        if (this.options.duplicateCcsAtFinished === true) {
+            this.outgoing.push(record(20, new Uint8Array([0x01])));
+            return;
+        }
+        const finishedVersion = this.options.finishedRecordVersion ?? 0x0303;
         if (this.options.finishedFragmentSeed !== undefined) {
             // Sealed independently per record (RFC 5246 §6.2.1): split the
             // message at LCG points, seal each fragment with its own sequence
@@ -550,12 +631,12 @@ export class Tls12ServerSim {
             while (offset < finishedMessage.length) {
                 const size = 1 + Math.floor(rng() * Math.max(1, finishedMessage.length - offset));
                 const fragment = finishedMessage.subarray(offset, Math.min(offset + size, finishedMessage.length));
-                this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, seq, 22, fragment)));
+                this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, seq, 22, fragment), finishedVersion));
                 seq += 1n;
                 offset += fragment.length;
             }
         } else {
-            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage)));
+            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage), finishedVersion));
         }
     }
 }

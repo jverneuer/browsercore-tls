@@ -19,7 +19,7 @@ import { FakeTransport } from "../fake-transport.js";
 import { createTestCryptoProvider } from "../test-helpers.js";
 import { runClientHandshake, type HandshakeContext, type HandshakeOutcome } from "../../src/connection/handshake-driver.js";
 import { generateKeyShares } from "../../src/tls.js";
-import { Tls12BadSignatureError, Tls12IllegalParameterError, Tls12UnexpectedMessageError, TlsHandshakeError } from "../../src/errors.js";
+import { Tls12BadRecordMacError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12RecordOverflowError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, TlsHandshakeFramingError } from "../../src/errors.js";
 import type { AeadAlgorithm, CipherSuite, ClientHelloConfig, TrafficSecrets } from "../../src/types.js";
 import type { ServerHello } from "../../src/handshake/handshake-types.js";
 import { TLS_1_3 } from "../../src/types.js";
@@ -115,9 +115,24 @@ interface DriveResult {
     readonly context: HandshakeContext;
 }
 
-async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(32).fill(0x5a), extensions?: Parameters<typeof serverHelloMessage>[1]): Promise<DriveResult> {
+/** Optional hooks for a {@link drive} run (used by the guard tests). */
+interface DriveHooks {
+    /**
+     * Called on every client write made AFTER the client write keys became
+     * active (context.tls12Session defined — the ChangeCipherSpec write and
+     * every write after it), BEFORE the sim consumes the bytes. Lets a test
+     * mutate the session state (e.g. exhaust the read sequence) between the
+     * client flight and the server tail.
+     */
+    readonly afterSessionReady?: (context: HandshakeContext) => void;
+}
+
+async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(32).fill(0x5a), extensions?: Parameters<typeof serverHelloMessage>[1], hooks?: DriveHooks): Promise<DriveResult> {
     const transport = new FakeTransport();
     let sim: Tls12ServerSim | undefined;
+    // The context is constructed after this closure is defined; the holder
+    // lets the write hook reach it once runClientHandshake starts driving.
+    const contextHolder: { context: HandshakeContext | undefined } = { context: undefined };
     transport.write = async (data: Uint8Array): Promise<void> => {
         transport.written.push(data);
         if (sim === undefined) {
@@ -132,11 +147,16 @@ async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(
             }
             return;
         }
+        const driving = contextHolder.context;
+        if (hooks?.afterSessionReady !== undefined && driving !== undefined && driving.tls12Session !== undefined) {
+            hooks.afterSessionReady(driving);
+        }
         for (const recordBytes of sim.onClientWrite(data)) {
             transport.readQueue.push(recordBytes);
         }
     };
     const context = makeContext(transport);
+    contextHolder.context = context;
     const outcome = await runClientHandshake(
         context,
         PROFILE,
@@ -262,10 +282,18 @@ describe("TLS 1.2 handshake driver against the independent sim", () => {
         expect((error as TlsHandshakeError).cause?.message).toContain("unknown(99)");
     });
 
-    it("rejects a truncated alert record with the level=? diagnostic", async () => {
-        const error = await drive({ flightOverride: [tls12Record(21, new Uint8Array([2]))] }).catch((e: unknown) => e);
-        expect(error).toBeInstanceOf(TlsHandshakeError);
-        expect((error as TlsHandshakeError).cause?.message).toContain("fatal unknown");
+    it.each([
+        ["1-byte", new Uint8Array([2])],
+        ["3-byte", new Uint8Array([2, 10, 99])],
+        ["0-byte", new Uint8Array(0)],
+    ] as const)("rejects a %s alert fragment with decode_error (BoringSSL SSL_R_BAD_ALERT)", async (_name, fragment) => {
+        // An alert record carries EXACTLY one alert (2 bytes): ssl_process_alert
+        // answers any other length with SSL_R_BAD_ALERT + SSL_AD_DECODE_ERROR
+        // (ssl/tls_record.cc:446-450).
+        const error = await drive({ flightOverride: [tls12Record(21, new Uint8Array(fragment))] }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsHandshakeFramingError);
+        expect((error as TlsHandshakeFramingError).alertDescription).toBe(50);
+        expect((error as TlsHandshakeFramingError).cause?.message).toContain("BAD_ALERT");
     });
 
     it("rejects a mid-flight close_notify with the close diagnostic", async () => {
@@ -350,6 +378,133 @@ describe("TLS 1.2 handshake driver against the independent sim", () => {
         const { outcome, sim } = await drive({ postClientFlight: "fragmentServerFinished" });
         expect(outcome.kind).toBe("tls12");
         expect(sim.result().clientFinishedVerified).toBe(true);
+    });
+
+    // ------------------------------------------------------------------
+    // Record-guard budgets and boundaries (BoringSSL ssl/tls_record.cc).
+    // ------------------------------------------------------------------
+
+    it("tolerates 32 consecutive empty handshake records and completes (kMaxEmptyRecords)", async () => {
+        // BoringSSL counts consecutive empty records and resets on any
+        // non-empty one (ssl/tls_record.cc:30-40); 32 stay tolerated.
+        const { outcome, sim } = await drive({ emptyHandshakeRecords: 32 });
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+    });
+
+    it("rejects the 33rd consecutive empty handshake record with unexpected_message", async () => {
+        const error = await drive({ emptyHandshakeRecords: 33 }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12UnexpectedMessageError);
+        expect((error as Tls12UnexpectedMessageError).cause?.message).toContain("kMaxEmptyRecords");
+    });
+
+    it("tolerates 4 consecutive warning alerts and completes the handshake (kMaxWarningAlerts)", async () => {
+        // Warning alerts OTHER than close_notify (here unrecognized_name 112)
+        // are tolerated up to 4 and the handshake continues
+        // (ssl/tls_record.cc:43-45, :475-481).
+        const { outcome, sim } = await drive({ warningAlertRecords: 4 });
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+    });
+
+    it("rejects the 5th consecutive warning alert with unexpected_message", async () => {
+        const error = await drive({ warningAlertRecords: 5 }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12UnexpectedMessageError);
+        expect((error as Tls12UnexpectedMessageError).cause?.message).toContain("kMaxWarningAlerts");
+    });
+
+    it("accepts a handshake message declaring exactly the 102 400-byte reassembly budget", async () => {
+        // CertificateStatus with a body of exactly 102 400 bytes (total message
+        // 102 404) — AT the cap, not above it. The handshake completes and the
+        // sim verifies the client Finished: both sides hashed the same
+        // 102 400-byte message.
+        const { outcome, sim } = await drive(
+            { certificateStatusMessageBytes: 102_404 },
+            new Uint8Array(32).fill(0x5a),
+            { extensions: [{ type: 5, data: new Uint8Array(0) }] },
+        );
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+    });
+
+    it("rejects a handshake message above the 102 400-byte reassembly budget with illegal_parameter", async () => {
+        // Body 102 401 > the cap: rejected BEFORE buffering, the same fail
+        // shape as main's TLS 1.3 reassembler (BoringSSL
+        // tls_can_accept_handshake_data, ssl/s3_both.cc:418-436).
+        const error = await drive(
+            { certificateStatusMessageBytes: 102_405 },
+            new Uint8Array(32).fill(0x5a),
+            { extensions: [{ type: 5, data: new Uint8Array(0) }] },
+        ).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsHandshakeFramingError);
+        expect((error as TlsHandshakeFramingError).alertDescription).toBe(47);
+        expect((error as TlsHandshakeFramingError).cause?.message).toContain("102 400-byte reassembly budget");
+    });
+
+    it("accepts a plaintext flight record of exactly 16 384 bytes", async () => {
+        // The OPEN-side plaintext limit (SSL3_RT_MAX_PLAIN_LENGTH,
+        // ssl/tls_record.cc:203-209) applies to the plaintext flight too:
+        // exactly 2^14 stays legal.
+        const { outcome, sim } = await drive(
+            { certificateStatusMessageBytes: 16_384 },
+            new Uint8Array(32).fill(0x5a),
+            { extensions: [{ type: 5, data: new Uint8Array(0) }] },
+        );
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+    });
+
+    it("rejects a plaintext flight record of 16 385 bytes with record_overflow", async () => {
+        // Between 2^14 + 1 and the 16 704 ciphertext envelope: the header
+        // check passes, the opened-plaintext check (ssl/tls_record.cc:203-209)
+        // rejects with SSL_R_DATA_LENGTH_TOO_LONG → record_overflow.
+        const error = await drive(
+            { certificateStatusMessageBytes: 16_385 },
+            new Uint8Array(32).fill(0x5a),
+            { extensions: [{ type: 5, data: new Uint8Array(0) }] },
+        ).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12RecordOverflowError);
+        expect((error as Tls12RecordOverflowError).cause?.message).toContain("DATA_LENGTH_TOO_LONG");
+    });
+
+    it("rejects a duplicate ChangeCipherSpec at the Finished position with unexpected_message", async () => {
+        // A CCS is NEVER a protected record (RFC 5246 §7.1): where the
+        // protected Finished belongs, a second CCS is a sequence violation —
+        // BoringSSL's record openers answer a wrong record TYPE with
+        // SSL_R_UNEXPECTED_RECORD + unexpected_message (ssl/s3_both.cc:490-495)
+        // — NOT a bad_record_mac authentication failure.
+        const error = await drive({ duplicateCcsAtFinished: true }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12UnexpectedMessageError);
+        expect((error as Tls12UnexpectedMessageError).phase).toBe("finished");
+        expect((error as Tls12UnexpectedMessageError).receivedTypeWire).toBe(20);
+    });
+
+    it("rejects a protected record with version 0x0301 during the handshake with protocol_version", async () => {
+        // 0x0301 passes the major-byte-only null-cipher branch, so this drives
+        // the STRICT exact-0x0303 branch readProtectedRecord installs once keys
+        // are active (ssl/tls_record.cc:117-125) → protocol_version (70).
+        const error = await drive({ finishedRecordVersion: 0x0301 }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12ProtocolVersionError);
+        expect((error as Tls12ProtocolVersionError).versionWire).toBe(0x0301);
+    });
+
+    it("routes read-sequence exhaustion to internal_error, not bad_record_mac (ERR_R_OVERFLOW)", async () => {
+        // The session state is exhausted between the client flight and the
+        // server tail: BoringSSL's record layer refuses the record with
+        // ERR_R_OVERFLOW + SSL_AD_INTERNAL_ERROR BEFORE decryption
+        // (ssl/tls_record.cc:177-181) — a local limit, not an authentication
+        // failure.
+        const error = await drive({}, new Uint8Array(32).fill(0x5a), undefined, {
+            afterSessionReady: (context) => {
+                const session = context.tls12Session;
+                if (session !== undefined) {
+                    session.serverReadSeq = 0xffff_ffff_ffff_ffffn;
+                }
+            },
+        }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsError);
+        expect((error as TlsError).message).toContain("ERR_R_OVERFLOW");
+        expect(error).not.toBeInstanceOf(Tls12BadRecordMacError);
     });
 
     it("guards the ClientHello slice helpers against truncated messages", () => {

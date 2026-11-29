@@ -50,7 +50,7 @@
  */
 
 import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
-import { Tls12BadRecordMacError, Tls12IllegalParameterError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
+import { AlertDescription, Tls12BadRecordMacError, Tls12IllegalParameterError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
 import { validateParsedCertificateChain, type Certificate } from "../connection/handshake-messages.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
 import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage } from "./messages.js";
@@ -226,6 +226,18 @@ type ParsedAlert =
 
 /** Parse a two-byte plaintext alert fragment into the close/warning/fatal shape. */
 function parseAlertFragment(phase: HandshakePhase, fragment: Uint8Array): ParsedAlert {
+    // An alert record carries EXACTLY one alert: level (1) + description (1).
+    // "Alerts records may not contain fragmented or multiple alerts" —
+    // ssl_process_alert answers any other length with SSL_R_BAD_ALERT +
+    // SSL_AD_DECODE_ERROR (ssl/tls_record.cc:446-450); a truncated or
+    // over-long fragment is a framing fault, not an unknown alert value.
+    if (fragment.length !== 2) {
+        throw new TlsHandshakeFramingError(
+            phase,
+            AlertDescription.DECODE_ERROR,
+            `TLS 1.2 alert record must be exactly 2 bytes (level || description), got ${fragment.length} (BoringSSL SSL_R_BAD_ALERT, ssl/tls_record.cc:446-450)`,
+        );
+    }
     const level = fragment[0];
     const description = fragment[1];
     if (level === 1 && description === 0) {
@@ -303,7 +315,14 @@ class PlaintextFlightReader {
         // (ssl/tls_record.cc:117-125 null-cipher branch — strict enforcement
         // here would make version-negotiation failure alerts undecodable).
         assertTls12IncomingRecord(this.phase, header.raw);
-        return readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
+        const record = await readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
+        // The OPEN-side plaintext limit applies to the plaintext flight too:
+        // a fragment between 2^14 + 1 and the 16 704 ciphertext envelope is
+        // record_overflow (SSL_R_DATA_LENGTH_TOO_LONG, ssl/tls_record.cc:203-209
+        // — the same guard the protected path applies in readProtectedRecord
+        // and src/tls.ts applies to TLS 1.2 application records).
+        assertTls12OpenedPlaintext(this.phase, record.fragment.length);
+        return record;
     }
 
     setPhase(phase: HandshakePhase): void {
@@ -369,10 +388,14 @@ class PlaintextFlightReader {
                 // buffering, the same fail shape).
                 const declaredLength = this.peekMessageLength();
                 if (declaredLength !== undefined && declaredLength > 102_400) {
-                    throw new Tls12UnexpectedMessageError(
+                    // The same fail shape as main's TLS 1.3 reassembler
+                    // (HandshakeMessageReassembler.feed): illegal_parameter
+                    // BEFORE buffering, mirroring BoringSSL's
+                    // tls_can_accept_handshake_data (ssl/s3_both.cc:418-436).
+                    throw new TlsHandshakeFramingError(
                         this.phase,
+                        AlertDescription.ILLEGAL_PARAMETER,
                         `handshake message declares ${declaredLength} bytes, above the 102 400-byte reassembly budget (illegal_parameter)`,
-                        declaredLength,
                     );
                 }
                 const message = this.popCompleteMessage();
@@ -554,12 +577,31 @@ async function readProtectedRecord(
     // Keys are active: the strict 0x0303 check applies (ssl/tls_record.cc:117-125).
     assertTls12IncomingRecord("finished", header.raw, { strictVersion: true });
     const record = await readRawRecord(header.readBuffer, transport, header, onDebug);
-    // Read-sequence exhaustion: BoringSSL refuses the record with
-    // ERR_R_OVERFLOW + internal_error (ssl/tls_record.cc:177-181).
-    if (session.serverReadSeq === 0xffff_ffff_ffff_ffffn) {
-        throw new Tls12BadRecordMacError(
+    // TYPE CHECK BEFORE OPENING: a ChangeCipherSpec record is NEVER protected
+    // (RFC 5246 §7.1 — the CCS state change precedes the key change), so a CCS
+    // arriving where the protected Finished is expected is a sequence
+    // violation, not an authentication failure. BoringSSL's record openers
+    // answer a wrong record TYPE with SSL_R_UNEXPECTED_RECORD +
+    // SSL_AD_UNEXPECTED_MESSAGE before any content interpretation
+    // (tls_open_change_cipher_spec, ssl/s3_pkt.cc:302-305; tls_open_handshake,
+    // ssl/s3_both.cc:490-495). Opening first would mis-classify the always
+    // unauthenticated 1-byte body as bad_record_mac.
+    if (record.type === ContentType.CHANGE_CIPHER_SPEC) {
+        throw new Tls12UnexpectedMessageError(
             "finished",
-            "TLS 1.2 read sequence number exhausted (2^64-1) — BoringSSL ERR_R_OVERFLOW + internal_error, ssl/tls_record.cc:177-181",
+            `expected the protected server Finished record, got a ChangeCipherSpec record (duplicate CCS — BoringSSL SSL_R_UNEXPECTED_RECORD, ssl/s3_both.cc:490-495)`,
+            record.type,
+        );
+    }
+    // Read-sequence exhaustion: BoringSSL refuses the record with
+    // ERR_R_OVERFLOW + internal_error (ssl/tls_record.cc:177-181) — a local
+    // configuration limit, NOT a peer authentication failure, hence the
+    // general TlsError (the connection maps it to internal_error 80) rather
+    // than bad_record_mac.
+    if (session.serverReadSeq === 0xffff_ffff_ffff_ffffn) {
+        throw new TlsError(
+            "TLS 1.2 read sequence number exhausted (2^64-1) — BoringSSL ERR_R_OVERFLOW + SSL_AD_INTERNAL_ERROR, ssl/tls_record.cc:177-181",
+            { contentType: record.type },
         );
     }
     let plaintext: Uint8Array;

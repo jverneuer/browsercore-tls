@@ -62,9 +62,9 @@ import {
     TlsHandshakeError,
     TlsHandshakeFramingError,
     TlsPskSelectionError,
+    TlsError,
     type AlertLevel,
     type HandshakePhase,
-    type TlsError,
 } from "./errors.js";
 import { createId } from "./utils.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -532,9 +532,12 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // carries exactly 0x0303; mismatch → protocol_version) and the
             // ciphertext limit (:134-136 — over SSL3_RT_MAX_ENCRYPTED_LENGTH →
             // record_overflow; defense-in-depth behind readHeaderBytes' own
-            // 16 704 check).
+            // 16 704 check). Keys ARE active on every record this loop reads,
+            // so the STRICT exact-0x0303 form applies — the major-byte-only
+            // null-cipher branch is for the plaintext server flight and the
+            // ChangeCipherSpec, never for protected records.
             try {
-                assertTls12IncomingRecord("application", header.raw);
+                assertTls12IncomingRecord("application", header.raw, { strictVersion: true });
             } catch (cause) {
                 // `cause` already carries the typed record-layer class
                 // (protocol_version or record_overflow); map and rethrow it so
@@ -548,6 +551,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // eslint-disable-next-line no-await-in-loop
             const record = await readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
             this.readBuffer = record.readBuffer;
+            // Read-sequence exhaustion (RFC 5246 §6.1: the 64-bit sequence
+            // MUST NOT wrap): BoringSSL's record layer refuses the record with
+            // ERR_R_OVERFLOW + SSL_AD_INTERNAL_ERROR BEFORE decryption
+            // (ssl/tls_record.cc:177-181) — the same guard the handshake tail
+            // applies in readProtectedRecord. Local limit, not a peer fault:
+            // internal_error 80, alert on the wire, teardown.
+            if (session.serverReadSeq === 0xffff_ffff_ffff_ffffn) {
+                const overflow = new TlsError(
+                    "TLS 1.2 read sequence number exhausted (2^64-1) — BoringSSL ERR_R_OVERFLOW + SSL_AD_INTERNAL_ERROR, ssl/tls_record.cc:177-181",
+                );
+                // eslint-disable-next-line no-await-in-loop
+                await this.sendAlert("fatal", AlertDescription.INTERNAL_ERROR);
+                this.transition({ state: "closed", reason: { kind: "error", error: overflow } });
+                throw overflow;
+            }
             let plaintext: Uint8Array;
             try {
                 plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
