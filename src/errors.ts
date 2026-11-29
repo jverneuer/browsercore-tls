@@ -144,7 +144,60 @@ export type CertificateFailureReason =
      * certificate that carries them; the leaf's own nameConstraints apply to
      * nothing (nothing follows it).
      */
-    | "name-constraint-violation";
+    | "name-constraint-violation"
+    /**
+     * The leaf certificate does not match the server name the client is
+     * connecting to (RFC 6125 §6; Chromium `X509Certificate::VerifyHostname`
+     * — net/cert/x509_certificate.cc:435 "Either a dNSName or iPAddress
+     * subjectAltName MUST be present in order to match"; BoringSSL's
+     * `do_x509_check` skips the CommonName branch entirely under
+     * X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, crypto/x509/v3_utl.cc:975). The
+     * message names the server name and the failure mode.
+     */
+    | "hostname-mismatch"
+    /**
+     * A certificate on the wire carries a signature algorithm the policy
+     * rejects (SHA-1 / MD5 / non-conforming PSS parameters — Chromium 140
+     * verifies with DigestPolicy::kStrong, net/cert/cert_verify_proc_builtin.cc:895-896,
+     * so SHA-1 certificate signatures are rejected; MD5 is never acceptable).
+     * The message names the certificate and the policy reason.
+     */
+    | "weak-signature"
+    /**
+     * A certificate's public key is below the policy's strength floor: an RSA
+     * modulus smaller than `minimumRsaKeyBits` (Chromium 140:
+     * kMinRsaModulusLengthBits = 1024, net/cert/cert_verify_proc_builtin.cc:87,
+     * enforced per certificate by `SimplePathBuilderDelegate::IsPublicKeyAcceptable`
+     * → kRsaModulusTooSmall) or an ECDSA key on a curve outside
+     * P-256/P-384/P-521 (SimplePathBuilderDelegate.cc IsAcceptableCurveForEcdsa).
+     */
+    | "weak-key"
+    /**
+     * The leaf certificate carries a keyUsage extension that does not assert
+     * the digitalSignature bit (RFC 5280 §4.2.1.3; BoringSSL enforces exactly
+     * this on the leaf of every TLS 1.3 chain — ssl/tls13_both.cc:206-213 at
+     * pin 0a0009998fa180695f3e2071805dc03c9a5f3124: "TLS 1.3 always uses
+     * certificate keys for signing thus the correct keyUsage is enforced" →
+     * fatal illegal_parameter). A MISSING keyUsage extension is accepted
+     * (RFC 5280 makes it optional; BoringSSL treats an absent extension as
+     * unrestricted).
+     */
+    | "missing-digital-signature"
+    /**
+     * The server presented a SELF-SIGNED leaf certificate that is not one of
+     * the caller's trust anchors (Chromium → CERT_STATUS_AUTHORITY_INVALID
+     * absent a user override). Accepted only under
+     * `certificatePolicy.allowSelfSigned`.
+     */
+    | "self-signed"
+    /**
+     * The server-sent chain terminates in a self-signed certificate that is
+     * not one of the caller's trust anchors — i.e. the chain is well-formed
+     * but rooted in an authority the caller never trusted (Chromium →
+     * CERT_STATUS_AUTHORITY_INVALID). Accepted only under
+     * `certificatePolicy.allowUntrustedRoot`.
+     */
+    | "untrusted-root";
 
 /**
  * A certificate carries a KNOWN extension whose VALUE is structurally
@@ -205,6 +258,23 @@ export class TlsCertificateError extends TlsHandshakeError {
         this.name = "TlsCertificateError";
         this.reason = reason;
         this.details = options?.details ?? {};
+    }
+}
+
+/**
+ * The {@link TlsOptions} passed to {@link connectTls} are contradictory or
+ * unsatisfiable — e.g. an explicit certificate-verification mode without any
+ * trust anchors, `"chrome"` together with a sub-policy override, or both the
+ * legacy `trustAnchors` field and `certificatePolicy.trustAnchors`. Thrown at
+ * option validation, BEFORE any transport I/O: a caller who requests a mode it
+ * cannot satisfy has a programming error, and failing fast must never degrade
+ * into a silent downgrade (e.g. hostname-only verification).
+ */
+export class TlsOptionsError extends TlsError {
+    public override readonly name = "TlsOptionsError";
+
+    constructor(message: string, details: Record<string, unknown> = {}) {
+        super(message, details);
     }
 }
 

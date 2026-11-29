@@ -12,11 +12,13 @@
 import type { CryptoProvider, HashId } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
 import type { TrafficSecrets } from "../types.js";
-import { AlertDescription, TlsHandshakeError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
+import { AlertDescription, TlsCertificateError, TlsHandshakeError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord } from "../record/record.js";
 import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
+import { validateHostnameChrome } from "../certificates/hostname.js";
+import { legacyCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { transcriptHash } from "./key-exchange.js";
 import { concat, readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, stripInnerContentType, xorNonce } from "./record-layer.js";
 
@@ -458,44 +460,121 @@ export function parseCertificateMessage(body: Uint8Array): CertificateChain {
  * signature-algorithm policy sweep, then full chain verification when trust
  * anchors are available. Returns the parsed chain.
  *
+ * This is the LEGACY-shape entry point — the behaviour of the package before
+ * the certificate-verification mode surface existed, unchanged (the whole
+ * certificate test suite pins it). The handshake driver calls
+ * {@link validateCertificateChainForPolicy}, the mode dispatcher this
+ * function delegates to with the legacy policy.
+ *
  * `now` (epoch seconds) is injected rather than read from the clock, so this
  * helper is pure and testable — the connection supplies the current time, never
  * the validation logic itself.
  */
-export async function validateCertificateChain(
+export function validateCertificateChain(
     body: Uint8Array,
     serverName: string,
     trustAnchors: readonly Uint8Array[],
     now: number,
     provider: CryptoProvider,
 ): Promise<CertificateChain> {
+    return validateCertificateChainForPolicy(
+        body,
+        serverName,
+        legacyCertificatePolicy(trustAnchors),
+        now,
+        provider,
+    );
+}
+
+/**
+ * Mode-dispatching Certificate-message validation (the handshake driver's
+ * entry point): parse the message, then apply the resolved verification
+ * policy:
+ *
+ * - `"none"` — no hostname check, no signature-algorithm sweep, no path
+ *   validation, no sub-policy. The message must still PARSE (a structurally
+ *   invalid certificate_list or undecodable DER aborts — "none" means "trust
+ *   no checks", not "accept garbage bytes"), and the driver still verifies
+ *   the CertificateVerify signature over the transcript (proof of possession
+ *   of the leaf's private key is protocol, not policy).
+ * - `"legacy"` — hostname (RFC 6125 matcher) + the signature-algorithm sweep
+ *   always, anchored path validation only when anchors are supplied. The
+ *   pre-mode behaviour, unchanged.
+ * - `"chrome"`/`"custom"` — hostname (Chromium-parity matcher unless
+ *   `verifyHostname` is off), the signature-algorithm sweep (with the SHA-1
+ *   leniency), the leaf digitalSignature requirement, the self-signed
+ *   leaf guard, and anchored path validation with every sub-policy.
+ *
+ * `now` (epoch seconds) is injected rather than read from the clock, so this
+ * helper is pure and testable — the connection supplies the current time,
+ * never the validation logic itself.
+ */
+export async function validateCertificateChainForPolicy(
+    body: Uint8Array,
+    serverName: string,
+    policy: ResolvedCertificatePolicy,
+    now: number,
+    provider: CryptoProvider,
+): Promise<CertificateChain> {
+    // Certificate message parsing runs in EVERY mode (protocol, not policy —
+    // RFC 8446 §4.4.2 framing plus the strict per-certificate value checks).
     const chain = parseCertificateMessage(body);
-    if (!validateHostname(chain.leaf, serverName)) {
-        throw new TlsHandshakeError("certificate", {
-            cause: new Error(`hostname "${serverName}" does not match the leaf certificate`),
-        });
+    if (policy.mode === "none") {
+        return chain;
     }
-    // Signature-algorithm policy, enforced in EVERY mode (hostname-only
-    // included) — Chrome rejects weak certificate signatures regardless of the
-    // trust store, because a SHA-1/MD5 chain signature is forgeable no matter
-    // who anchored it. Self-signed certificates are exempt: their signature
-    // covers nothing the client relies on, and old trust anchors are commonly
-    // self-signed with SHA-1.
+
+    // Hostname check: legacy uses the RFC 6125 matcher with CommonName
+    // fallback; chrome/custom the Chromium-parity matcher (skipped when
+    // `verifyHostname` is explicitly off in custom mode). The check always
+    // names the failure the caller cares about most.
+    if (policy.mode === "legacy") {
+        if (!validateHostname(chain.leaf, serverName)) {
+            throw new TlsCertificateError(
+                "hostname-mismatch",
+                `hostname "${serverName}" does not match the leaf certificate`,
+            );
+        }
+    } else if (policy.verifyHostname) {
+        const matched = verifyChainHostname(chain.leaf, serverName, policy);
+        if (!matched) {
+            throw new TlsCertificateError(
+                "hostname-mismatch",
+                `hostname "${serverName}" does not match the leaf certificate`,
+            );
+        }
+    }
+
+    // Signature-algorithm policy, enforced in EVERY verifying mode (hostname-
+    // only included) — Chrome rejects weak certificate signatures regardless
+    // of the trust store, because a SHA-1/MD5 chain signature is forgeable no
+    // matter who anchored it. Self-signed certificates are exempt: their
+    // signature covers nothing the client relies on, and old trust anchors
+    // are commonly self-signed with SHA-1.
     const certs = [chain.leaf, ...chain.intermediates];
     for (const [index, cert] of certs.entries()) {
         if (cert.selfSigned) {
             continue;
         }
-        if (cert.signatureAlgorithm.kind === "rejected") {
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(rejectedAlgorithmMessage(index, cert, cert.signatureAlgorithm)),
-            });
+        const algorithm = cert.signatureAlgorithm;
+        if (algorithm.kind === "rejected") {
+            // allowSha1Signatures relaxes exactly the SHA-1 verdicts; MD5 and
+            // non-conforming PSS parameters stay rejected.
+            if (policy.allowSha1Signatures && algorithm.reason === "sha1") {
+                continue;
+            }
+            throw new TlsCertificateError(
+                "weak-signature",
+                rejectedAlgorithmMessage(index, cert, algorithm),
+            );
         }
     }
-    // Full chain verification requires trust anchors. Without them we still
-    // performed hostname + signature-algorithm validation above; chain
-    // verification is best-effort.
-    if (trustAnchors.length > 0) {
+
+    // Full chain verification requires trust anchors. Without them the legacy
+    // mode still performed hostname + signature-algorithm validation above;
+    // chain verification is best-effort there. chrome/custom validated their
+    // anchor requirement at option resolution, so they never reach this
+    // branch empty-handed.
+    if (policy.trustAnchors.length > 0) {
         // Trust anchors arrive as raw DER root certificates and are parsed
         // into full TrustAnchor records — a parsed certificate IS the anchor:
         // its SPKI verifies the top of the path, its subject DN bytes select
@@ -504,13 +583,25 @@ export async function validateCertificateChain(
         // above already exempted self-signed certs, and the anchor's own
         // status is never checked by path validation (RFC 5280 §6.1: trusted
         // a priori).
-        const anchors = trustAnchors.map((der): TrustAnchor => parseCertificateDetails(der));
+        const anchors = policy.trustAnchors.map((der): TrustAnchor => parseCertificateDetails(der));
         // verifyChain re-checks the hostname — required because it is also a
         // public entry point; here it was already checked above, so this is a
         // cheap repeated predicate, not a behavioral difference.
-        await verifyChain(chain, anchors, serverName, now, provider);
+        await verifyChain(chain, anchors, serverName, now, provider, policy.mode === "legacy" ? undefined : policy);
     }
     return chain;
+}
+
+/** The Chromium-parity hostname predicate with the policy's knobs applied. */
+function verifyChainHostname(
+    leaf: ParsedCertificate,
+    serverName: string,
+    policy: ResolvedCertificatePolicy,
+): boolean {
+    return validateHostnameChrome(leaf, serverName, {
+        ipAddresses: leaf.sanNames?.ipAddresses,
+        allowCommonNameFallback: policy.allowCommonNameFallback,
+    });
 }
 
 /**

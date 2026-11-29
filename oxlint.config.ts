@@ -55,4 +55,22 @@ export default defineConfig({
         "no-underscore-dangle": "error",
     },
     ignorePatterns: ["dist", "coverage", "node_modules", "*.config.js"],
+    overrides: [
+        {
+            // The certificate-path modules legitimately consume one more
+            // module each: the resolved certificate-verification policy
+            // (certificate-policy.ts) is a separate owner so the option
+            // validation, the hostname matcher and the path checks can be
+            // read and tested in isolation.
+            files: [
+                "src/certificates/certificates.ts",
+                "src/connection/handshake-messages.ts",
+                "src/connection/handshake-driver.ts",
+                "src/tls.ts",
+            ],
+            rules: {
+                "import/max-dependencies": ["error", 12],
+            },
+        },
+    ],
 });

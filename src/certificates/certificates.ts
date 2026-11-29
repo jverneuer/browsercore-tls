@@ -26,9 +26,10 @@
 // maintaining a local mirror, and every import site (barrel, tests, consumers)
 // keeps its import path through this module.
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
-import { TlsHandshakeError, TlsMalformedExtensionError, TlsCertificateError, ensureTlsError } from "../errors.js";
+import { TlsHandshakeError, TlsMalformedExtensionError, TlsCertificateError, ensureTlsError, type CertificateFailureReason } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
-import { validateHostname } from "./hostname.js";
+import { validateHostname, validateHostnameChrome } from "./hostname.js";
+import type { ResolvedCertificatePolicy } from "./certificate-policy.js";
 import {
     parseTime,
     peekTag,
@@ -38,6 +39,7 @@ import { parseSignatureAlgorithm, type CertificateSignatureAlgorithm } from "./s
 import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT } from "./ca-constraints.js";
 import {
     buildCertificatePath,
+    findPinnedAnchor,
     type CertificateChain,
     type CertificateExtension,
     type ParsedCertificate,
@@ -85,7 +87,10 @@ export type { Certificate };
 // CertificateExtension is re-exported because ParsedCertificate.extensions is
 // part of the public parsed-certificate shape.
 export type { CertificateChain, CertificateExtension, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
-export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificate-path.js";
+export { buildCertificatePath, MAX_PATH_INTERMEDIATES, type CertificatePathPolicy, findPinnedAnchor } from "./certificate-path.js";
+export { resolveCertificatePolicy, legacyCertificatePolicy, type ResolvedCertificatePolicy, type ResolvedCertificateMode } from "./certificate-policy.js";
+export { validateHostnameChrome, parseIpLiteral, type HostnameMatchOptions } from "./hostname.js";
+export { analyzeSpkiKeyStrength, spkiKeyAcceptable, type SpkiKeyStrength } from "./spki.js";
 
 /**
  * Parse a single DER-encoded X.509 certificate (contract-type boundary).
@@ -421,7 +426,17 @@ export { validateHostname, matchDnsName } from "./hostname.js";
  *
  * Failures are typed: {@link TlsCertificateError} carries a discriminated
  * `reason` ("no-anchors", "no-issuer", "bad-signature", "expired",
- * "not-yet-valid", "not-a-ca", "missing-key-cert-sign", "path-too-long").
+ * "not-yet-valid", "not-a-ca", "missing-key-cert-sign", "path-too-long" and —
+ * for the chrome/custom modes — "hostname-mismatch", "weak-signature",
+ * "weak-key", "missing-digital-signature", "self-signed", "untrusted-root").
+ *
+ * `policy` (a resolved chrome/custom verification policy) switches on the
+ * mode extras: the Chromium-parity hostname matcher, the SHA-1 leniency flag,
+ * the leaf digitalSignature requirement, the self-signed/untrusted-root
+ * leniency flags and classification, and the path-builder policy extras (key
+ * strength, validity tolerance, enforcement toggles, intermediate cap).
+ * Omitted = the legacy behaviour: the RFC 6125 matcher with CommonName
+ * fallback, no key-strength check, strict validity, no classification.
  *
  * Signature verification is delegated to @browsercore/crypto.
  */
@@ -431,24 +446,39 @@ export function verifyChain(
     hostname: string,
     now: number,
     provider: CryptoProvider,
+    policy?: ResolvedCertificatePolicy,
 ): Promise<void> {
     // Not async: crypto.verifySignature returns a synchronous boolean (awaiting it
     // would be an error). Synchronous throws are caught and returned as a rejected
     // promise so callers can await uniformly; the original TlsHandshakeError is
     // propagated as-is (not re-wrapped) so its type reaches the caller.
     try {
+        // The anchor list the leniency flags may extend (self-signed leaf /
+        // server-sent self-signed root as candidate anchors); never the
+        // caller's array itself.
+        let effectiveAnchors = trustAnchors;
         // 1. Hostname validation against the leaf — FIRST: it is the cheap,
         //    always-applicable check and names the failure the caller cares
-        //    about most.
-        if (!validateHostname(chain.leaf, hostname)) {
-            throw new TlsHandshakeError("certificate", {
-                cause: new Error(`hostname "${hostname}" does not match leaf certificate`),
-            });
+        //    about most. chrome/custom use the Chromium-parity matcher; the
+        //    legacy path keeps the RFC 6125 matcher with CommonName fallback.
+        if (policy === undefined || policy.verifyHostname) {
+            const matched = policy === undefined
+                ? validateHostname(chain.leaf, hostname)
+                : validateHostnameChrome(chain.leaf, hostname, {
+                    ipAddresses: chain.leaf.sanNames?.ipAddresses,
+                    allowCommonNameFallback: policy.allowCommonNameFallback,
+                });
+            if (!matched) {
+                throw new TlsCertificateError(
+                    "hostname-mismatch",
+                    `hostname "${hostname}" does not match leaf certificate`,
+                );
+            }
         }
 
         // 2. An empty anchor list must never succeed vacuously — there is
         //    nothing the path could anchor to.
-        if (trustAnchors.length === 0) {
+        if (effectiveAnchors.length === 0) {
             throw new TlsCertificateError(
                 "no-anchors",
                 "no trust anchors supplied: the certificate path cannot be anchored",
@@ -467,10 +497,66 @@ export function verifyChain(
             if (cert.selfSigned) {
                 continue;
             }
-            if (cert.signatureAlgorithm.kind === "rejected") {
-                throw new TlsHandshakeError("certificate", {
-                    cause: new Error(rejectedAlgorithmMessage(index, cert, cert.signatureAlgorithm)),
-                });
+            const algorithm = cert.signatureAlgorithm;
+            if (algorithm.kind === "rejected") {
+                // allowSha1Signatures relaxes exactly the SHA-1 verdicts
+                // (sha1WithRSAEncryption, ecdsa-with-SHA1, PSS defaulting to
+                // SHA-1); MD5 and non-conforming parameters stay rejected —
+                // Chromium's DigestPolicy::kStrong rejects SHA-1 and MD5 is
+                // never acceptable (simple_path_builder_delegate.cc:82-83).
+                if (policy?.allowSha1Signatures === true && algorithm.reason === "sha1") {
+                    continue;
+                }
+                throw new TlsCertificateError(
+                    "weak-signature",
+                    rejectedAlgorithmMessage(index, cert, algorithm),
+                );
+            }
+        }
+
+        if (policy !== undefined) {
+            // 3b. Leaf keyUsage digitalSignature (BoringSSL ssl/tls13_both.cc
+            //     :206-213 at the pin: "TLS 1.3 always uses certificate keys
+            //     for signing thus the correct keyUsage is enforced"). A
+            //     MISSING keyUsage extension is unrestricted (RFC 5280) and
+            //     accepted — only present-without-the-bit rejects.
+            if (chain.leaf.keyUsagePresent && !chain.leaf.keyUsageDigitalSignature) {
+                throw new TlsCertificateError(
+                    "missing-digital-signature",
+                    `leaf certificate (issuer DN "${chain.leaf.issuer}") carries a keyUsage extension ` +
+                        "without the digitalSignature bit: TLS 1.3 uses certificate keys for signing",
+                );
+            }
+
+            // 3c. Self-signed leaf (classification + leniency): a self-signed
+            //     leaf that is not a pinned anchor is trusted by nobody —
+            //     reject with the dedicated reason unless the explicit
+            //     leniency flag accepts it (then the leaf itself becomes the
+            //     pinned anchor, and the single-certificate path still runs
+            //     every path check against it).
+            const leafPinned = findPinnedAnchor(chain.leaf, effectiveAnchors);
+            if (leafPinned === undefined && chain.leaf.selfSigned) {
+                if (!policy.allowSelfSigned) {
+                    throw new TlsCertificateError(
+                        "self-signed",
+                        `leaf certificate (issuer DN "${chain.leaf.issuer}") is self-signed and not a ` +
+                            "trust anchor: nothing vouches for it",
+                    );
+                }
+                effectiveAnchors = [...effectiveAnchors, chain.leaf];
+            }
+
+            // 3d. allowUntrustedRoot: a server-sent SELF-SIGNED certificate
+            //     (usually the root of a private PKI) becomes a candidate
+            //     anchor, so a chain that terminates in it is accepted — the
+            //     caller explicitly trusted whatever the server presents as
+            //     self-signed. Without the flag such a chain fails with the
+            //     "untrusted-root" reason (classified below).
+            if (policy.allowUntrustedRoot) {
+                const selfSignedSent = sent.filter((cert) => cert.selfSigned);
+                if (selfSignedSent.length > 0) {
+                    effectiveAnchors = [...effectiveAnchors, ...selfSignedSent];
+                }
             }
         }
 
@@ -479,9 +565,39 @@ export function verifyChain(
         //    candidate path (validity, CA flags, path length) so backtracking
         //    can skip routes that would fail a check — the returned path is
         //    the first fully valid one, never verify a pair twice.
-        const built = buildCertificatePath(chain, trustAnchors, provider, now);
+        const built = buildCertificatePath(
+            chain,
+            effectiveAnchors,
+            provider,
+            now,
+            policy === undefined
+                ? undefined
+                : {
+                    maxIntermediates: policy.maxIntermediates,
+                    validityToleranceSeconds: policy.validityToleranceSeconds,
+                    minimumRsaKeyBits: policy.minimumRsaKeyBits,
+                    enforceNameConstraints: policy.enforceNameConstraints,
+                    enforceServerAuthEku: policy.enforceServerAuthEku,
+                    enforceCriticalExtensions: policy.enforceCriticalExtensions,
+                    allowSha1Signatures: policy.allowSha1Signatures,
+                },
+        );
         if (built.kind === "unanchored") {
-            throw new TlsCertificateError(built.reason, built.message, built.details === undefined ? undefined : { details: built.details });
+            // Self-signed/untrusted-root classification (chrome/custom only):
+            // a no-issuer failure whose deepest certificate is self-signed is
+            // a chain rooted in an authority the caller never supplied.
+            const reason: CertificateFailureReason =
+                policy !== undefined
+                && built.reason === "no-issuer"
+                && built.certificate.selfSigned
+                    ? "untrusted-root"
+                    : built.reason;
+            const message = reason === "untrusted-root"
+                ? `certificate chain ends at a self-signed certificate that is not a trust anchor: ` +
+                    `certificate at index ${built.certificateIndex} (issuer DN "${built.certificate.issuer}") is self-signed, ` +
+                    "so nothing the caller supplied vouches for the chain"
+                : built.message;
+            throw new TlsCertificateError(reason, message, built.details === undefined ? undefined : { details: built.details });
         }
         return Promise.resolve();
     } catch (cause) {

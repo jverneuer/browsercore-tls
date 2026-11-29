@@ -57,6 +57,7 @@ import { TlsCertificateError, type CertificateFailureReason } from "../errors.js
 import { assertNever, constantTimeEqual } from "../utils.js";
 import type { GeneralNames } from "./general-names.js";
 import { nameMatchesExact } from "./name-match.js";
+import { spkiKeyAcceptable } from "./spki.js";
 import {
     nameConstraintViolation,
     type NameConstraintViolation,
@@ -183,9 +184,44 @@ export type TrustAnchor = ParsedCertificate;
 /**
  * Maximum intermediates between the leaf and the anchor. Chrome caps path
  * length the same way; without a limit a degenerate chain (or a hostile
- * server) could make the search walk hundreds of useless entries.
+ * server) could make the search walk hundreds of useless entries. The
+ * cap is overridable per verification policy via
+ * {@link CertificatePathPolicy.maxIntermediates}.
  */
 export const MAX_PATH_INTERMEDIATES = 8;
+
+/**
+ * The slice of the certificate-verification policy the path builder consumes.
+ * Omitted (the legacy default) reproduces the builder's original behaviour
+ * exactly: no key-strength check, no validity tolerance, the 8-intermediate
+ * cap, and all three extension-policy enforcements on.
+ */
+export interface CertificatePathPolicy {
+    /** Maximum intermediates on a built path. Default {@link MAX_PATH_INTERMEDIATES}. */
+    readonly maxIntermediates?: number;
+    /** Tolerated notBefore/notAfter skew in seconds. Default 0 (strict). */
+    readonly validityToleranceSeconds?: number;
+    /**
+     * RSA modulus floor in bits (Chromium 140's kMinRsaModulusLengthBits =
+     * 1024); 0 disables the key-strength check (the legacy default).
+     * Non-RSA keys are policed at Chrome's fixed values: ECDSA restricted to
+     * P-256/P-384/P-521.
+     */
+    readonly minimumRsaKeyBits?: number;
+    /** Enforce RFC 5280 nameConstraints. Default true. */
+    readonly enforceNameConstraints?: boolean;
+    /** Enforce the serverAuth/anyExtendedKeyUsage EKU rule. Default true. */
+    readonly enforceServerAuthEku?: boolean;
+    /** Reject unrecognized critical extensions. Default true. */
+    readonly enforceCriticalExtensions?: boolean;
+    /**
+     * Verify SHA-1 certificate signatures instead of refusing them (the
+     * allowSha1Signatures leniency — the sweep already skipped the
+     * rejection; this flag lets the builder actually VERIFY the signature
+     * with the provider's sha1 scheme). Default false.
+     */
+    readonly allowSha1Signatures?: boolean;
+}
 
 /**
  * Why building stopped short of a fully valid path: the two search-level
@@ -269,19 +305,52 @@ type ExtendResult =
     | { readonly outcome: "exhausted"; readonly deepest: AttemptFailure };
 
 /**
+ * Certificate-signature schemes for the SHA-1 algorithms the parser reports as
+ * rejected (`reason: "sha1"`). They live here — not in the parser — because a
+ * SHA-1 certificate signature has NO place in the default policy (Chromium's
+ * DigestPolicy::kStrong rejects it); the only consumer is
+ * `certificatePolicy.allowSha1Signatures`, which lets the path builder verify
+ * an otherwise-rejected SHA-1 chain signature with the provider's sha1
+ * scheme. PSS defaulting to SHA-1 has no scheme: its parameters are
+ * non-conforming, not merely weak.
+ */
+const SHA1_CERTIFICATE_SCHEME_BY_OID: ReadonlyMap<string, "rsa_pkcs1_sha1" | "ecdsa_sha1"> = new Map([
+    ["1.2.840.113549.1.1.5", "rsa_pkcs1_sha1"], // sha1WithRSAEncryption (RFC 3279 §2.2.3)
+    ["1.2.840.10045.4.1", "ecdsa_sha1"], // ecdsa-with-SHA1 (RFC 3279 §2.2.3)
+]);
+
+/**
  * Verify `subject`'s signature with the candidate issuer's SPKI. Returns false
  * for a `rejected` signature algorithm — there is no TLS scheme to verify
  * with; that policy failure belongs to validateCertificateChain's sweep, and
  * treating it as "cannot verify" keeps this builder total (never throwing).
+ * With `allowSha1Signatures`, a rejected-with-SHA-1 algorithm whose OID maps
+ * to a sha1 scheme is verified with that scheme instead (the sweep already
+ * skipped its rejection); a provider that does not implement the sha1 scheme
+ * yields false, not a throw.
  */
 function signatureVerifies(
     subject: ParsedCertificate,
     issuerSpki: Uint8Array,
     provider: CryptoProvider,
+    allowSha1Signatures: boolean = false,
 ): boolean {
     const algorithm = subject.signatureAlgorithm;
     if (algorithm.kind !== "supported") {
-        return false;
+        if (!allowSha1Signatures || algorithm.reason !== "sha1") {
+            return false;
+        }
+        const sha1Scheme = SHA1_CERTIFICATE_SCHEME_BY_OID.get(algorithm.oid);
+        if (sha1Scheme === undefined) {
+            return false;
+        }
+        try {
+            return provider.verifySignature(sha1Scheme, issuerSpki, subject.signatureValue, subject.tbsBytes);
+        } catch {
+            // The provider does not implement the sha1 certificate scheme —
+            // the chain simply cannot be verified by this backend.
+            return false;
+        }
     }
     return provider.verifySignature(algorithm.scheme, issuerSpki, subject.signatureValue, subject.tbsBytes);
 }
@@ -290,9 +359,10 @@ function signatureVerifies(
  * The pinned-anchor identity match: `cert` is itself a trust anchor when it is
  * self-signed AND some anchor has byte-equal subject DN AND byte-equal SPKI.
  * Only identity pins — a same-DN different-key anchor is a collision, not a
- * match.
+ * match. Exported because verifyChain's self-signed/untrusted-root policy
+ * classification uses the same rule.
  */
-function findPinnedAnchor(cert: ParsedCertificate, trustAnchors: readonly TrustAnchor[]): TrustAnchor | undefined {
+export function findPinnedAnchor(cert: ParsedCertificate, trustAnchors: readonly TrustAnchor[]): TrustAnchor | undefined {
     if (!cert.selfSigned) {
         return undefined;
     }
@@ -313,19 +383,26 @@ function findPinnedAnchor(cert: ParsedCertificate, trustAnchors: readonly TrustA
  * per-certificate processing order (EKU in BasicCertificateProcessing, the
  * critical-extension sweep in PrepareForNextCertificate / WrapUp — both after
  * VerifyExtendedKeyUsage).
+ *
+ * `policy` switches on the verification-policy extras (the key-strength
+ * floor, the validity tolerance and the per-check enforcement toggles); the
+ * omitted policy is the legacy behaviour — strict validity, no key-strength
+ * check, every toggle on, the 8-intermediate cap.
  */
 function validateBuiltPath(
     path: readonly ParsedCertificate[],
     anchor: TrustAnchor,
     now: number,
+    policy?: CertificatePathPolicy,
 ): PathCheckFailure | undefined {
     return (
-        pathValidityWindowError(path, now) ??
+        pathValidityWindowError(path, now, policy?.validityToleranceSeconds) ??
+        pathKeyStrengthError(path, anchor, policy?.minimumRsaKeyBits ?? 0) ??
         pathCaConstraintsError(path) ??
         pathLengthConstraintsError(path, anchor) ??
-        pathNameConstraintsError(path, anchor) ??
-        pathServerAuthEkuError(path, anchor) ??
-        pathCriticalExtensionsError(path, anchor)
+        (policy?.enforceNameConstraints === false ? undefined : pathNameConstraintsError(path, anchor)) ??
+        (policy?.enforceServerAuthEku === false ? undefined : pathServerAuthEkuError(path, anchor)) ??
+        (policy?.enforceCriticalExtensions === false ? undefined : pathCriticalExtensionsError(path, anchor))
     );
 }
 
@@ -337,13 +414,18 @@ function validateBuiltPath(
  * an anchor and passing every check) wins; exhausted candidates yield an
  * unanchored result carrying the deepest failure (see the module comment).
  * Unanchored results never throw — the caller decides how to surface them.
+ *
+ * `policy` (see {@link CertificatePathPolicy}) switches on the
+ * verification-policy extras; omitted = the legacy behaviour.
  */
 export function buildCertificatePath(
     chain: CertificateChain,
     trustAnchors: readonly TrustAnchor[],
     provider: CryptoProvider,
     now: number,
+    policy?: CertificatePathPolicy,
 ): CertificatePath {
+    const maxIntermediates = policy?.maxIntermediates ?? MAX_PATH_INTERMEDIATES;
     /**
      * Extend `path` (whose LAST element is `current` — the invariant the
      * failure records rely on) toward an anchor using `candidates`, never
@@ -370,7 +452,7 @@ export function buildCertificatePath(
         //    any other (backtracking) and the search continues.
         const pinned = findPinnedAnchor(current, trustAnchors);
         if (pinned !== undefined) {
-            const invalid = validateBuiltPath(path, pinned, now);
+            const invalid = validateBuiltPath(path, pinned, now, policy);
             if (invalid === undefined) {
                 return { outcome: "anchored", anchored: { kind: "anchored", path, anchor: pinned } };
             }
@@ -395,11 +477,11 @@ export function buildCertificatePath(
                 continue;
             }
             anchorDnMatches++;
-            if (!signatureVerifies(current, anchor.subjectPublicKeyInfo, provider)) {
+            if (!signatureVerifies(current, anchor.subjectPublicKeyInfo, provider, policy?.allowSha1Signatures ?? false)) {
                 anchorSigFailed++;
                 continue;
             }
-            const invalid = validateBuiltPath(path, anchor, now);
+            const invalid = validateBuiltPath(path, anchor, now, policy);
             if (invalid === undefined) {
                 return { outcome: "anchored", anchored: { kind: "anchored", path, anchor } };
             }
@@ -421,17 +503,17 @@ export function buildCertificatePath(
         let candidateIndex = 0;
         for (const candidate of candidates) {
             if (constantTimeEqual(candidate.subjectDn, current.issuerDn)) {
-                if (!signatureVerifies(current, candidate.subjectPublicKeyInfo, provider)) {
+                if (!signatureVerifies(current, candidate.subjectPublicKeyInfo, provider, policy?.allowSha1Signatures ?? false)) {
                     intermediateDnMatches++;
                     intermediateSigFailed++;
-                } else if (path.length > MAX_PATH_INTERMEDIATES) {
+                } else if (path.length > maxIntermediates) {
                     // The verified issuer would become intermediate number
                     // path.length — exceeding the cap abandons this route
                     // (recorded, then the next candidate is tried).
                     note({
                         reason: "path-too-long",
                         message:
-                            `certificate path exceeds the maximum of ${MAX_PATH_INTERMEDIATES} intermediates: ` +
+                            `certificate path exceeds the maximum of ${maxIntermediates} intermediates: ` +
                             `certificate at index ${path.length} (issuer DN "${candidate.issuer}") would add one more`,
                         depth: path.length + 1,
                         certificate: candidate,
@@ -509,20 +591,26 @@ export function buildCertificatePath(
  * (old roots outlive their notAfter all the time); there is deliberately no
  * object-identity shortcut here — whether the pinned match reuses the same
  * parsed object or a second parse of the same DER, the outcome is identical.
+ *
+ * `toleranceSeconds` (Chrome is strict, so the default is 0) widens the
+ * window symmetrically: a certificate is expired only after
+ * `notAfter + toleranceSeconds` and not-yet-valid only before
+ * `notBefore - toleranceSeconds`.
  */
 export function pathValidityWindowError(
     path: readonly ParsedCertificate[],
     now: number,
+    toleranceSeconds: number = 0,
 ): PathCheckFailure | undefined {
     for (const [index, cert] of path.entries()) {
         const window = `(valid ${new Date(cert.notBefore * 1000).toISOString()}..${new Date(cert.notAfter * 1000).toISOString()}, now ${new Date(now * 1000).toISOString()})`;
-        if (now < cert.notBefore) {
+        if (now < cert.notBefore - toleranceSeconds) {
             return {
                 reason: "not-yet-valid",
                 message: `certificate at index ${index} (issuer DN "${cert.issuer}") is not yet valid ${window}`,
             };
         }
-        if (now > cert.notAfter) {
+        if (now > cert.notAfter + toleranceSeconds) {
             return {
                 reason: "expired",
                 message: `certificate at index ${index} (issuer DN "${cert.issuer}") expired ${window}`,
@@ -538,6 +626,51 @@ export function checkPathValidityWindow(path: readonly ParsedCertificate[], now:
     if (failure !== undefined) {
         throw new TlsCertificateError(failure.reason, failure.message);
     }
+}
+
+/**
+ * Public-key strength for every certificate on the built path AND the anchor
+ * (Chromium 140: `SimplePathBuilderDelegate::IsPublicKeyAcceptable` runs for
+ * each certificate the path builder admits — kRsaModulusTooSmall against
+ * kMinRsaModulusLengthBits = 1024 at net/cert/cert_verify_proc_builtin.cc:87,
+ * and ECDSA restricted to P-256/P-384/P-521 by IsAcceptableCurveForEcdsa).
+ * `minimumRsaKeyBits` is the RSA floor; 0 disables the check entirely (the
+ * legacy path keeps its original behaviour, which has no key-size check).
+ * The trust anchor is checked like any other certificate — a key too weak to
+ * be acceptable does not become acceptable by living in the caller's store.
+ */
+/** Diagnostic naming one path certificate (index + issuer DN), shared by the path checks. */
+function describePathCertificate(index: number, cert: ParsedCertificate): string {
+    return `certificate at index ${index} (issuer DN "${cert.issuer}")`;
+}
+
+export function pathKeyStrengthError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+    minimumRsaKeyBits: number,
+): PathCheckFailure | undefined {
+    if (minimumRsaKeyBits <= 0) {
+        return undefined;
+    }
+    for (const [index, cert] of path.entries()) {
+        if (!spkiKeyAcceptable(cert.subjectPublicKeyInfo, minimumRsaKeyBits)) {
+            return {
+                reason: "weak-key",
+                message:
+                    `${describePathCertificate(index, cert)} has a public key below the policy's strength floor ` +
+                    `(RSA modulus must be >= ${minimumRsaKeyBits} bits; ECDSA restricted to P-256/P-384/P-521)`,
+            };
+        }
+    }
+    if (!spkiKeyAcceptable(anchor.subjectPublicKeyInfo, minimumRsaKeyBits)) {
+        return {
+            reason: "weak-key",
+            message:
+                `the trust anchor (issuer DN "${anchor.issuer}") has a public key below the policy's ` +
+                `strength floor (RSA modulus must be >= ${minimumRsaKeyBits} bits; ECDSA restricted to P-256/P-384/P-521)`,
+        };
+    }
+    return undefined;
 }
 
 /**

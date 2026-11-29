@@ -23,6 +23,7 @@ export {
     TlsHandshakeFramingError,
     TlsCertificateError,
     TlsMalformedExtensionError,
+    TlsOptionsError,
     TlsPskError,
     TlsDecryptError,
     TlsAlertError,
@@ -34,6 +35,8 @@ export type { HandshakePhase, AlertLevel, CertificateFailureReason } from "./err
 export {
     type ApplicationData,
     type ApplicationTrafficSecrets,
+    type CertificatePolicy,
+    type CertificateVerificationMode,
     type CipherSuite,
     type ClientHelloConfig,
     type CloseReason,

@@ -39,7 +39,8 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { TlsHandshakeError, TlsDecryptError, TlsHandshakeFramingError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { TlsHandshakeError, TlsDecryptError, TlsHandshakeFramingError, AlertDescription, ensureTlsError, TlsOptionsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "./certificates/certificate-policy.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -190,6 +191,13 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     private readonly profile!: ClientHelloConfig;
     private readonly serverName!: string;
     private readonly trustAnchors: readonly Uint8Array[] = [];
+    /**
+     * The resolved certificate-verification policy (HandshakeContext): mode +
+     * sub-policy with every default applied, validated at option resolution —
+     * a conflicting surface throws {@link TlsOptionsError} HERE, before any
+     * transport I/O.
+     */
+    public readonly certificatePolicy: ResolvedCertificatePolicy | undefined;
     /** Time source — the canonical contracts Clock (defaults to systemClock). Injected via TlsOptions.clock. */
     private readonly clock: Clock;
     /** Cryptographic provider, injected via the constructor (never defaulted). */
@@ -280,14 +288,19 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // `events` is required — a missing provider is a composition-root bug,
             // so fail fast with a typed error rather than silently dropping events.
             if (options.events === undefined) {
-                throw new TlsHandshakeError("client_hello", {
-                    cause: new Error("TlsConnectionImpl requires an injected EventProvider (options.events)"),
-                });
+                throw new TlsOptionsError(
+                    "TlsConnectionImpl requires an injected EventProvider (options.events)",
+                );
             }
             this.events = options.events;
             this.transport = options.transport;
             this.serverName = options.serverName;
             this.trustAnchors = options.trustAnchors ?? [];
+            // Option resolution runs FIRST — every mode/policy conflict
+            // (chrome/custom without anchors, chrome with an override, "none"
+            // with anchors, double anchors, an out-of-range value) throws
+            // TlsOptionsError here, before any transport I/O.
+            this.certificatePolicy = resolveCertificatePolicy(options);
             this.onDebug = options.onDebug;
 
             this.compression = options.compression;

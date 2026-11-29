@@ -43,6 +43,11 @@ import type {
     KeyPair,
     TrafficSecrets,
 } from "../types.js";
+// The resolved certificate-verification policy rides the context (NOT the
+// runHandshake parameter list — that list is pinned by contracts'
+// TlsHandshakeEngine.runHandshake); consumers that do not set it get the
+// legacy policy built from runHandshake's trustAnchors argument.
+import { legacyCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 // Import from the individual submodules (not the ./index.js barrel) to avoid a
 // dependency cycle: index.ts re-exports this module, so reaching back through
 // it would close the loop. The submodules are the real owners of these helpers.
@@ -56,7 +61,7 @@ import {
     readEncryptedHandshakeMessage,
     HandshakeMessageReassembler,
     validateApplicationSettingsAck,
-    validateCertificateChain,
+    validateCertificateChainForPolicy,
     verifyCertificateVerify,
     expandCompressedCertificate,
     parseCertCompressionFromEncryptedExtensions,
@@ -135,6 +140,15 @@ export interface HandshakeContext {
      * definition instead of maintaining a local mirror — code-standards §22).
      */
     peerCertificate?: Certificate | undefined;
+    /**
+     * The resolved certificate-verification policy (mode + sub-policy with
+     * every default applied), set by the connection at option resolution so
+     * option conflicts fail BEFORE any I/O. Absent (a consumer that does not
+     * set it) → the legacy policy is built from runHandshake's trustAnchors
+     * argument: hostname + signature-algorithm sweep always, anchored path
+     * validation only when anchors are supplied.
+     */
+    readonly certificatePolicy?: ResolvedCertificatePolicy | undefined;
     /**
      * Mutable: the handshake phase currently in progress. Updated by the driver
      * before each step so {@link withTimeout} can report the true stall location
@@ -345,8 +359,16 @@ export async function runHandshake(
     ctx.serverHsTraffic = deriveTrafficSecrets(serverTrafficSecret, ctx.cipherSuite, ctx.hash, ctx.crypto)
     ctx.hsTrafficReady = true;
 
-    // 6. Consume the server's encrypted flight.
-    await consumeServerFlight(ctx, profile, serverName, trustAnchors, now);
+    // 6. Consume the server's encrypted flight. The certificate policy rides
+    //    the context (resolved at option time); consumers that do not set it
+    //    get the legacy policy over runHandshake's trustAnchors argument.
+    await consumeServerFlight(
+        ctx,
+        profile,
+        serverName,
+        ctx.certificatePolicy ?? legacyCertificatePolicy(trustAnchors),
+        now,
+    );
 
     // 7. Derive application traffic secrets from the full transcript.
     ctx.currentPhase = "client_finished";
@@ -436,7 +458,7 @@ async function consumeServerFlight(
     ctx: HandshakeContext,
     profile: ClientHelloConfig,
     serverName: string,
-    trustAnchors: readonly Uint8Array[],
+    certificatePolicy: ResolvedCertificatePolicy,
     now: number,
 ): Promise<void> {
     let phase: HandshakePhase = recordServerHello({ phase: "client_hello_sent" }, ctx.serverHello);
@@ -563,7 +585,7 @@ async function consumeServerFlight(
         ctx.transcript.push(message.whole);
         void certCompression;
     }
-    const chain = await validateCertificateChain(certificateBody, serverName, trustAnchors, now, ctx.crypto);
+    const chain = await validateCertificateChainForPolicy(certificateBody, serverName, certificatePolicy, now, ctx.crypto);
     ctx.peerCertificate = chain.leaf;
     ctx.onDebug?.(`consumeServerFlight: Certificate validated (${chain.intermediates.length} intermediates)`);
 
