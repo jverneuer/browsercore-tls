@@ -22,7 +22,9 @@ export {
     TlsHandshakeError,
     TlsHandshakeFramingError,
     TlsCertificateError,
+    TlsLeafKeyUsageError,
     TlsMalformedExtensionError,
+    TlsOptionsError,
     TlsPskError,
     TlsPskSelectionError,
     TlsUnexpectedMessageError,
@@ -41,6 +43,8 @@ export type {
 export {
     type ApplicationData,
     type ApplicationTrafficSecrets,
+    type CertificatePolicy,
+    type CertificateVerificationMode,
     type CipherSuite,
     type ClientHelloConfig,
     type CloseReason,

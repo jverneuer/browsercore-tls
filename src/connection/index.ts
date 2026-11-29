@@ -23,6 +23,7 @@ export {
     MAX_HANDSHAKE_MESSAGE_LEN,
     MAX_EMPTY_HANDSHAKE_RECORDS,
     validateCertificateChain,
+    validateCertificateChainForPolicy,
 } from "./handshake-messages.js";
 export {
     readEncryptedRecord,

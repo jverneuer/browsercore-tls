@@ -387,6 +387,18 @@ export function createTestCryptoProvider(
                         { key, padding: constants.RSA_PKCS1_PADDING },
                         signature,
                     );
+                case "rsa_pkcs1_sha1":
+                    // Certificate-signature verification only (the sha1
+                    // leniency flag's scheme — no TLS 1.3 CertificateVerify
+                    // ever uses sha1): PKCS#1 v1.5 with SHA-1.
+                    return createVerify("sha1").update(data).verify(
+                        { key, padding: constants.RSA_PKCS1_PADDING },
+                        signature,
+                    );
+                case "ecdsa_sha1":
+                    // Same role as rsa_pkcs1_sha1 — the ecdsa-with-SHA1
+                    // certificate signature scheme for the sha1 leniency.
+                    return createVerify("sha1").update(data).verify(key, signature);
                 default:
                     throw new UnsupportedAlgorithmError(`unsupported signature scheme: ${scheme}`);
             }

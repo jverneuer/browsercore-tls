@@ -189,12 +189,13 @@ class SimTransport extends FakeTransport {
 
 describe("runHandshake — CertificateVerify before Certificate consumed", () => {
     it("throws when peerCertificate is undefined at CertificateVerify", async () => {
-        // Mock validateCertificateChain so it returns a chain whose leaf is
-        // undefined. This makes ctx.peerCertificate undefined after the
-        // Certificate step, so the defensive guard at line 420 fires when the
-        // driver reaches CertificateVerify processing.
-        const origValidate = handshakeMessages.validateCertificateChain;
-        const spy = vi.spyOn(handshakeMessages, "validateCertificateChain");
+        // Mock validateCertificateChainForPolicy (the driver's Certificate
+        // step) so it returns a chain whose leaf is undefined. This makes
+        // ctx.peerCertificate undefined after the Certificate step, so the
+        // defensive guard fires when the driver reaches CertificateVerify
+        // processing.
+        const origValidate = handshakeMessages.validateCertificateChainForPolicy;
+        const spy = vi.spyOn(handshakeMessages, "validateCertificateChainForPolicy");
         spy.mockImplementation(async (...args: Parameters<typeof origValidate>) => {
             const chain = await origValidate(...args);
             // Deliberately-invalid value (same sanctioned negative-test pattern

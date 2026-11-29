@@ -286,13 +286,18 @@ function parsePssParameters(buf: Uint8Array, identifier: AlgorithmIdentifier): C
         lastTag = element.tag;
     }
 
-    // Resolve the effective hash: RFC 4055 defaults an absent [0] to SHA-1.
-    const effective = hashFamily ?? "sha1";
-    if (effective === "sha1") {
-        return { kind: "rejected", reason: "sha1", oid };
+    // BoringSSL treats hashAlgorithm, maskGenAlgorithm and saltLength as
+    // REQUIRED — "The default values … correspond to SHA-1, which we do not
+    // support with RSA-PSS, so treat them as required fields"
+    // (pki/signature_algorithm.cc:232-236, enforced at :239-256) — and even an
+    // explicitly SHA-1 parameter set maps to NO supported SignatureAlgorithm
+    // (only the RFC 8446 SHA-256/384/512 combinations parse, :263-281). A
+    // SHA-1 RSASSA-PSS encoding is therefore a PARAMETER failure, never a
+    // weak-SHA-1 verdict: allowSha1Signatures must not relax it.
+    if (hashFamily === null || hashFamily === "sha1" || mgf1DigestOid === undefined || saltLength === null) {
+        return { kind: "rejected", reason: "pss-parameters", oid };
     }
-    // An absent maskGenAlgorithm defaults to MGF1(SHA-1) (RFC 4055), which can
-    // never match an accepted (non-SHA-1) hash — reject as non-conforming.
+    const effective = hashFamily;
     if (mgf1DigestOid !== PSS_DIGEST_OID[effective]) {
         return { kind: "rejected", reason: "pss-parameters", oid };
     }

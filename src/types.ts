@@ -224,6 +224,83 @@ export const systemClock: Clock = {
     clearTimeout: (handle) => { clearTimeout(handle as Parameters<typeof clearTimeout>[0]); },
 };
 
+/**
+ * The certificate-authentication big switch (RFC 8446 §4.4.2 handling):
+ *
+ * - `"none"` — no certificate authentication at all: hostname check, the
+ *   signature-algorithm sweep, path validation and every sub-policy are
+ *   skipped. The Certificate message must still PARSE (a structurally
+ *   invalid message aborts) and the CertificateVerify signature over the
+ *   transcript is still verified (proof of possession of the leaf's private
+ *   key is protocol, not policy).
+ * - `"chrome"` — Chrome's verification policy against the trust anchors the
+ *   caller supplies: hostname matching per Chromium 140, the signature-alg
+ *   sweep, anchored path validation with every sub-policy pinned at its
+ *   Chrome value (see {@link CertificatePolicy}). Requires non-empty
+ *   `trustAnchors`; `certificatePolicy` must be absent or empty.
+ * - `"custom"` — the caller's own PKI: the same engine as `"chrome"` with
+ *   the same defaults, each sub-policy overridable through
+ *   {@link CertificatePolicy}. Requires non-empty anchors.
+ *
+ * When the option is ABSENT the connection verifies exactly as it always has:
+ * hostname + signature-algorithm sweep always, anchored path validation only
+ * when legacy `trustAnchors` are supplied.
+ */
+export type CertificateVerificationMode = "none" | "chrome" | "custom";
+
+/**
+ * Sub-policy for certificate verification. Defaults = Chrome 140
+ * (BoringSSL pin 0a0009998fa180695f3e2071805dc03c9a5f3124 / Chromium
+ * 140.0.7339.185). In `"chrome"` mode this whole object must be absent —
+ * chrome pins every field at its Chrome value; use `"custom"` to override.
+ */
+export interface CertificatePolicy {
+    /**
+     * Trust anchors (raw DER root certificates) for `"custom"` mode. Required
+     * there; setting this together with the top-level `trustAnchors` field is
+     * a typed error.
+     */
+    readonly trustAnchors?: readonly Uint8Array[];
+    /** CUSTOM ONLY. Verify the leaf against `serverName`. Default true. */
+    readonly verifyHostname?: boolean;
+    /**
+     * LENIENCY. Fall back to the subject CommonName when no SAN dNSName
+     * matched (the pre-Chrome-parity matcher's behaviour). Default false —
+     * Chromium 140 has no CommonName fallback (x509_certificate.cc:438-441).
+     */
+    readonly allowCommonNameFallback?: boolean;
+    /** LENIENCY. Tolerate notBefore/notAfter skew by this many seconds. Default 0. */
+    readonly validityToleranceSeconds?: number;
+    /** LENIENCY. Accept a path ending at a self-signed non-anchor. Default false. */
+    readonly allowUntrustedRoot?: boolean;
+    /** LENIENCY. Accept a self-signed leaf. Default false. */
+    readonly allowSelfSigned?: boolean;
+    /** LENIENCY. Accept SHA-1 certificate signatures. Default false (Chrome rejects). */
+    readonly allowSha1Signatures?: boolean;
+    /**
+     * Minimum RSA modulus in bits. Default 1024 (Chrome's
+     * kMinRsaModulusLengthBits). Raise freely; lowering below 1024 is a
+     * typed error.
+     */
+    readonly minimumRsaKeyBits?: number;
+    /** CUSTOM ONLY. Enforce RFC 5280 nameConstraints. Default true. */
+    readonly enforceNameConstraints?: boolean;
+    /** CUSTOM ONLY. Enforce the serverAuth/anyEKU rule. Default true. */
+    readonly enforceServerAuthEku?: boolean;
+    /** CUSTOM ONLY. Reject unrecognized critical extensions. Default true. */
+    readonly enforceCriticalExtensions?: boolean;
+    /**
+     * STRICTNESS. Setting this to true is a typed error: enforcing a valid
+     * SCT list needs Certificate-Transparency verification infrastructure
+     * (log parsing, inclusion proofs) this package does not have — the
+     * certificate entry's extension bytes are not even parsed today. The
+     * default (false) matches this package's actual behaviour.
+     */
+    readonly requireSct?: boolean;
+    /** Max intermediates in a built path. Default 8 (stricter than Chrome). */
+    readonly maxIntermediates?: number;
+}
+
 /** Public options for {@link connectTls}. */
 export interface TlsOptions {
     /** The underlying byte-stream transport (already connected or connecting). */
@@ -236,8 +313,30 @@ export interface TlsOptions {
     readonly alpnProtocols?: readonly string[];
     /** Connect + handshake timeout in milliseconds. Default 10_000. */
     readonly handshakeTimeoutMs?: number;
-    /** Trust anchors (PEM or DER) for certificate verification. Defaults to system roots. */
+    /**
+     * LEGACY trust anchors (raw DER) — kept working. Relationship to the
+     * modes: `certificateVerification` absent → non-empty anchors reproduce
+     * today's anchored path validation, empty/absent anchors reproduce
+     * hostname-only verification. `"chrome"`/`"custom"` → these anchors ARE
+     * the store verification runs against (the custom-mode fallback when
+     * `certificatePolicy.trustAnchors` is not set). Setting these AND
+     * `certificatePolicy.trustAnchors` is a typed error. This package never
+     * resolves a platform root store itself — the caller supplies whatever
+     * store its runtime offers.
+     */
     readonly trustAnchors?: readonly Uint8Array[];
+    /**
+     * The certificate-authentication big switch. Absent = today's behaviour
+     * (transition default). Explicit `"chrome"`/`"custom"` require anchors;
+     * conflicting options are rejected with a typed error before any I/O.
+     */
+    readonly certificateVerification?: CertificateVerificationMode;
+    /**
+     * Sub-policy for `"chrome"`/`"custom"` modes. Rejected in `"chrome"`
+     * mode when non-empty (chrome pins every field); rejected in `"none"`
+     * mode and when `certificateVerification` is absent.
+     */
+    readonly certificatePolicy?: CertificatePolicy;
     /**
      * Time source — the canonical `Clock` from `@browsercore/contracts`.
      * Defaults to {@link systemClock}. Inject a deterministic implementation

@@ -48,7 +48,11 @@ import {
     deriveTrafficSecrets,
     hashFor,
 } from "../crypto/keySchedule.js";
-
+// The resolved certificate-verification policy rides the context (NOT the
+// runHandshake parameter list — that list is pinned by contracts'
+// TlsHandshakeEngine.runHandshake); consumers that do not set it get the
+// legacy policy built from runHandshake's trustAnchors argument.
+import { legacyCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import {
     acceptServerHelloPsk,
     buildOfferedClientHello,
@@ -69,7 +73,7 @@ import {
     readEncryptedHandshakeMessage,
     HandshakeMessageReassembler,
     validateApplicationSettingsAck,
-    validateCertificateChain,
+    validateCertificateChainForPolicy,
     verifyCertificateVerify,
     expandCompressedCertificate,
     parseCertCompressionFromEncryptedExtensions,
@@ -155,6 +159,15 @@ export interface HandshakeContext {
      * carries over a PSK (bssl:tls13_client.cc `SSL_SESSION_DUP_AUTH_ONLY`).
      */
     peerCertificate?: Certificate | undefined;
+    /**
+     * The resolved certificate-verification policy (mode + sub-policy with
+     * every default applied), set by the connection at option resolution so
+     * option conflicts fail BEFORE any I/O. Absent (a consumer that does not
+     * set it) → the legacy policy is built from runHandshake's trustAnchors
+     * argument: hostname + signature-algorithm sweep always, anchored path
+     * validation only when anchors are supplied.
+     */
+    readonly certificatePolicy?: ResolvedCertificatePolicy | undefined;
     /**
      * Mutable: whether the server accepted the ClientHello's PSK offer — the
      * present-fact handshake outcome (RFC 8446 §2.2 resumption). False after a
@@ -401,6 +414,11 @@ export async function runClientHandshake(
             serverHelloMessage: shRecord.fragment,
             serverName,
             trustAnchors,
+            // The resolved policy applies to the TLS 1.2 handshake too
+            // (version-scoped rules excluded — see validateParsedCertificate
+            // ChainForPolicy); consumers that do not set it get the legacy
+            // policy over runHandshake's trustAnchors argument.
+            certificatePolicy: ctx.certificatePolicy ?? legacyCertificatePolicy(trustAnchors),
             now,
             offeredSchemes: profile.signatureAlgorithms,
             onSessionReady: (session) => {
@@ -543,12 +561,22 @@ export async function runClientHandshake(
 
     // 6. Consume the server's encrypted flight — the resumed shape
     // (EncryptedExtensions → Finished) or the full shape (…→ Certificate →
-    // CertificateVerify → Finished). `profile` carries the offered
-    // application_settings codepoint the ALPS-ack validation needs;
-    // `resumed` selects the flight shape; `offeredSchemes` feeds the TLS 1.2
-    // CertificateVerify scheme gate.
-    await consumeServerFlight(ctx, profile, serverName, trustAnchors, now, profile.signatureAlgorithms, resumed);
-
+    // CertificateVerify → Finished). The certificate policy rides the context
+    // (resolved at option time); consumers that do not set it get the legacy
+    // policy over runHandshake's trustAnchors argument. `profile` carries the
+    // offered application_settings codepoint the ALPS-ack validation needs;
+    // `resumed` selects the flight shape (resumption — no Certificate message
+    // exists there); `offeredSchemes` feeds the TLS 1.2 CertificateVerify
+    // scheme gate.
+    await consumeServerFlight(
+        ctx,
+        profile,
+        serverName,
+        ctx.certificatePolicy ?? legacyCertificatePolicy(trustAnchors),
+        now,
+        profile.signatureAlgorithms,
+        resumed,
+    );
 
     // 7. Derive application traffic secrets from the full transcript.
     ctx.currentPhase = "client_finished";
@@ -645,7 +673,7 @@ async function consumeServerFlight(
     ctx: HandshakeContext,
     profile: ClientHelloConfig,
     serverName: string,
-    trustAnchors: readonly Uint8Array[],
+    certificatePolicy: ResolvedCertificatePolicy,
     now: number,
     /** The profile's signature_algorithms offer — feeds the CertificateVerify scheme gate. */
     offeredSchemes: readonly SignatureScheme[],
@@ -800,7 +828,7 @@ async function consumeServerFlight(
         ctx.transcript.push(message.whole);
         void certCompression;
     }
-    const chain = await validateCertificateChain(certificateBody, serverName, trustAnchors, now, ctx.crypto);
+    const chain = await validateCertificateChainForPolicy(certificateBody, serverName, certificatePolicy, now, ctx.crypto);
     ctx.peerCertificate = chain.leaf;
     ctx.onDebug?.(`consumeServerFlight: Certificate validated (${chain.intermediates.length} intermediates)`);
 
