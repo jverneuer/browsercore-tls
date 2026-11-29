@@ -164,13 +164,10 @@ async function driveFragmented(options: DriveOptions = {}): Promise<DriveResult>
                 body.push(0x00, 0x04, 0x00, 0x05, 0x00, 0x00);
             }
             const sh = new Uint8Array([2, 0, (body.length >> 8) & 0xff, body.length & 0xff, ...body]);
-            const simOptions: Tls12SimOptions = {};
-            if (options.finishedFragmentSeed !== undefined) {
-                simOptions.finishedFragmentSeed = options.finishedFragmentSeed;
-            }
-            if (options.oversizeFlight === true) {
-                simOptions.certificateStatusMessageBytes = 17_000;
-            }
+            const simOptions: Tls12SimOptions = {
+                ...(options.finishedFragmentSeed !== undefined ? { finishedFragmentSeed: options.finishedFragmentSeed } : {}),
+                ...(options.oversizeFlight === true ? { certificateStatusMessageBytes: 17_000 } : {}),
+            };
             sim = new Tls12ServerSim(data.subarray(5), sh, serverRandom, simOptions);
             transport.readQueue.push(handshakeToRecord(sh));
             const flightRecords = sim.initialRecords();
