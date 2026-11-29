@@ -247,8 +247,8 @@ export const AlertDescription = {
     DECODE_ERROR: 50,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
-    /** A record exceeds its length limit (RFC 8446 §5.1). */
-    RECORD_OVERFLOW: 52,
+    /** A record exceeds its length limit (RFC 8446 §6.2 record_overflow 22 = TLS1_AD_RECORD_OVERFLOW, include/openssl/tls1.h:29, pin 0a0009998fa180695f3e2071805dc03c9a5f3124). */
+    RECORD_OVERFLOW: 22,
     /** A server extension the ClientHello never offered (e.g. an unsolicited ALPS ack). */
     UNSUPPORTED_EXTENSION: 110,
     /** Unexpected exception not covered by a more specific alert. */
