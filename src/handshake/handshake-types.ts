@@ -43,6 +43,37 @@ export const HandshakeType = {
 export type HandshakeType = (typeof HandshakeType)[keyof typeof HandshakeType];
 
 /**
+ * Human-readable name for a handshake message-type byte — the value the typed
+ * unexpected-message errors carry in their `expected`/`received` fields.
+ */
+export function handshakeTypeName(type: number): string {
+    switch (type) {
+        case HandshakeType.SERVER_HELLO:
+            return "ServerHello";
+        case HandshakeType.NEW_SESSION_TICKET:
+            return "NewSessionTicket";
+        case HandshakeType.END_OF_EARLY_DATA:
+            return "EndOfEarlyData";
+        case HandshakeType.ENCRYPTED_EXTENSIONS:
+            return "EncryptedExtensions";
+        case HandshakeType.CERTIFICATE:
+            return "Certificate";
+        case HandshakeType.CERTIFICATE_REQUEST:
+            return "CertificateRequest";
+        case HandshakeType.CERTIFICATE_VERIFY:
+            return "CertificateVerify";
+        case HandshakeType.FINISHED:
+            return "Finished";
+        case HandshakeType.KEY_UPDATE:
+            return "KeyUpdate";
+        case HandshakeType.COMPRESSED_CERTIFICATE:
+            return "CompressedCertificate";
+        default:
+            return `type ${type}`;
+    }
+}
+
+/**
  * A parsed ClientHello (sent by the client, parsed when acting as server — not
  * used client-side but typed for completeness).
  */
@@ -72,18 +103,32 @@ export interface ServerHello {
      */
     readonly selectedVersion: ProtocolVersion;
     readonly extensions: Uint8Array;
+    /**
+     * The `selected_identity` from the server's `pre_shared_key` extension
+     * (RFC 8446 §4.2.11), present exactly when the server sent the extension.
+     * Presence means the server accepted our PSK offer (the resumption
+     * decision); whether the value is acceptable is the driver's acceptance
+     * check (`session/psk-accept.ts`), which runs before any key is derived.
+     */
+    readonly selectedIdentity?: number;
 }
 
 /**
  * Phases of the client-side handshake state machine. Discriminated union so
  * every transition is exhaustive: adding a phase forces every handler in
  * {@link advanceHandshake} to compile-error until handled.
+ *
+ * A ServerHello that accepted our PSK offer selects the RESUMED message
+ * sequence (RFC 8446 §2.2): EncryptedExtensions → Finished, with no
+ * Certificate / CertificateRequest / CertificateVerify. `resumed` is attached
+ * at `recordServerHello` time so every later transition knows which flight
+ * shape is legal.
  */
 export type HandshakePhase =
     | { readonly phase: "start" }
     | { readonly phase: "client_hello_sent" }
-    | { readonly phase: "server_hello_received"; readonly serverHello: ServerHello }
-    | { readonly phase: "encrypted_extensions_received" }
+    | { readonly phase: "server_hello_received"; readonly serverHello: ServerHello; readonly resumed: boolean }
+    | { readonly phase: "encrypted_extensions_received"; readonly resumed: boolean }
     | { readonly phase: "certificate_received" }
     | { readonly phase: "certificate_verify_received" }
     | { readonly phase: "finished_received" }

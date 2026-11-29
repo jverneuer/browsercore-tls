@@ -55,4 +55,17 @@ export default defineConfig({
         "no-underscore-dangle": "error",
     },
     ignorePatterns: ["dist", "coverage", "node_modules", "*.config.js"],
+    overrides: [
+        {
+            // The handshake orchestrator composes five layers (record,
+            // handshake messages, key schedule, session resumption, connection
+            // internals) through their direct submodules — the connection
+            // barrel is off limits to it (import cycle), so its module count
+            // legitimately exceeds the pedantic default of 10.
+            files: ["src/connection/handshake-driver.ts"],
+            rules: {
+                "import/max-dependencies": ["error", 11],
+            },
+        },
+    ],
 });

@@ -7,9 +7,9 @@
  * but NEVER imports node:crypto directly — that boundary is @browsercore/crypto's job.
  */
 
-import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId } from "@browsercore/contracts";
+import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId, TlsResumptionTicket } from "@browsercore/contracts";
 
-export type { Clock, CompressionProvider };
+export type { Clock, CompressionProvider, TlsResumptionTicket };
 import type { Transport } from "@browsercore/transport";
 import type { Certificate } from "./certificates/certificates.js";
 import type { AlertLevel, TlsError } from "./errors.js";
@@ -275,6 +275,18 @@ export interface TlsOptions {
      * handshake stalls — pass `console.error` or a custom logger to capture it.
      */
     readonly onDebug?: (msg: string) => void;
+    /**
+     * A caller-supplied resumption ticket (THE canonical contracts record) to
+     * offer as the single PSK identity in the ClientHello (RFC 8446 §4.2.11).
+     * The caller owns ticket acquisition and lifetime — a NewSessionTicket from
+     * an earlier connection, surfaced via `TlsConnection.getResumptionTicket`,
+     * is the intended source. The offer is made only while the ticket's cipher
+     * suite is among the offered suites; when the ServerHello declines (no
+     * `pre_shared_key`), the full handshake proceeds unchanged. Omit for the
+     * default: a ClientHello byte-identical to a non-resuming client. The
+     * outcome is exposed as {@link TlsConnection.sessionReused}.
+     */
+    readonly resumptionTicket?: TlsResumptionTicket;
 }
 
 /**
@@ -381,6 +393,14 @@ export interface TlsConnection extends EventProvider {
     readonly cipherSuite: CipherSuite;
     /** ALPN protocol the server selected, if any. */
     readonly alpnProtocol?: string;
+    /**
+     * Whether the server accepted this connection's PSK offer — the present-fact
+     * resumption outcome (RFC 8446 §2.2). False after every full handshake,
+     * including when a `resumptionTicket` was offered and declined. The
+     * negotiated suite of the resumed session is {@link cipherSuite}, as on any
+     * connection.
+     */
+    readonly sessionReused: boolean;
     /**
      * The validated peer (server) certificate, once the Certificate message
      * has been consumed. Undefined during the handshake and on connections

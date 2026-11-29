@@ -13,9 +13,9 @@
  */
 
 import type { NamedGroup, ProtocolVersion } from "../types.js";
-import { TlsHandshakeError } from "../errors.js";
+import { TlsHandshakeError, TlsUnexpectedMessageError } from "../errors.js";
 import { assertNever } from "../utils.js";
-import { HandshakeType, type HandshakePhase, type ServerHello } from "./handshake-types.js";
+import { HandshakeType, handshakeTypeName, type HandshakePhase, type ServerHello } from "./handshake-types.js";
 
 /**
  * Transition the handshake state machine given the next received message type.
@@ -37,7 +37,7 @@ export function advanceHandshake(current: HandshakePhase, received: HandshakeTyp
             // The caller must call `recordServerHello` to attach the parsed ServerHello.
             throw new TlsHandshakeError("server_hello", {
                 cause: new Error(
-                    "use recordServerHello(serverHello) to transition client_hello_sent -> server_hello_received",
+                    "use recordServerHello(serverHello, resumed) to transition client_hello_sent -> server_hello_received",
                 ),
             });
         case "server_hello_received":
@@ -46,8 +46,19 @@ export function advanceHandshake(current: HandshakePhase, received: HandshakeTyp
                     cause: new Error(`expected ENCRYPTED_EXTENSIONS, got ${received}`),
                 });
             }
-            return { phase: "encrypted_extensions_received" };
+            return { phase: "encrypted_extensions_received", resumed: current.resumed };
         case "encrypted_extensions_received":
+            // The flight shape is fixed by the resumption decision recorded on
+            // the phase (RFC 8446 §2.2): a resumed handshake goes straight to
+            // Finished — Certificate-family messages are illegal, and
+            // BoringSSL's ssl_check_message_type answers every wrong type with
+            // `unexpected_message` (ssl/handshake.cc:113-121).
+            if (current.resumed) {
+                if (received !== HandshakeType.FINISHED) {
+                    throw new TlsUnexpectedMessageError("Finished", handshakeTypeName(received), true);
+                }
+                return { phase: "finished_received" };
+            }
             if (received !== HandshakeType.CERTIFICATE) {
                 throw new TlsHandshakeError("certificate", {
                     cause: new Error(`expected CERTIFICATE, got ${received}`),
@@ -80,12 +91,15 @@ export function advanceHandshake(current: HandshakePhase, received: HandshakeTyp
 
 /**
  * Record the parsed ServerHello and transition from "client_hello_sent" to
- * "server_hello_received". Separated from {@link advanceHandshake} because the
- * state machine needs to carry the parsed ServerHello forward.
+ * "server_hello_received", carrying the resumption decision: true when the
+ * server selected our PSK identity (RFC 8446 §2.2), which switches the state
+ * machine to the resumed flight shape (EncryptedExtensions → Finished).
+ * Separated from {@link advanceHandshake} because the state machine needs to
+ * carry the parsed ServerHello forward.
  */
-export function recordServerHello(_current: HandshakePhase, serverHello: ServerHello): HandshakePhase {
+export function recordServerHello(_current: HandshakePhase, serverHello: ServerHello, resumed: boolean): HandshakePhase {
     void _current;
-    return { phase: "server_hello_received", serverHello };
+    return { phase: "server_hello_received", serverHello, resumed };
 }
 
 /** Mark the handshake as complete (after client Finished is sent). */

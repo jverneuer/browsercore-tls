@@ -21,6 +21,7 @@
 
 export {
     HandshakeType,
+    handshakeTypeName,
     type ClientHello,
     type ServerHello,
     type HandshakePhase,

@@ -21,7 +21,7 @@ import {
     serializeRecordHeader,
     encryptRecord,
 } from "../src/record/record.js";
-import { ExtensionType, namedGroupToWire, parseExtensions, findExtension } from "../src/extensions/extensions.js";
+import { ExtensionType, namedGroupToWire, parseExtensions, findExtension, type TlsExtension } from "../src/extensions/extensions.js";
 import { HandshakeType, HELLO_RETRY_REQUEST_RANDOM, buildMessageHashMessage } from "../src/handshake/handshake.js";
 import {
     deriveHandshakeTrafficSecrets,
@@ -30,6 +30,7 @@ import {
     hashLengthFor,
 } from "../src/crypto/keySchedule.js";
 import { transcriptHash } from "../src/connection/key-exchange.js";
+import { computePskBinder } from "../src/session/binder.js";
 import { xorNonce, AEAD_TAG_LENGTH } from "../src/connection/record-layer.js";
 
 // --- DER helpers (mirrors certificates.test.ts) ---
@@ -154,6 +155,36 @@ export interface ServerOptions {
         /** Scheme used to sign the CertificateVerify message. */
         readonly certificateVerifyScheme: SignatureScheme;
     };
+    /**
+     * The resumption ticket this server "issued": when the ClientHello offers
+     * exactly these ticket bytes with a VALID binder, the server resumes
+     * (RFC 8446 §2.2) — the ServerHello carries `pre_shared_key` (identity 0),
+     * the key schedule mixes the PSK, and the flight is EncryptedExtensions →
+     * Finished. A ClientHello without a matching offer gets the full
+     * handshake (the decline path).
+     */
+    resumption?: {
+        /** The ticket bytes the server recognizes. */
+        readonly ticket: Uint8Array;
+        /** The resumption PSK bound to the ticket. */
+        readonly psk: Uint8Array;
+    };
+    /**
+     * Shape of the resumed flight: "normal" (EE → Finished, default),
+     * "certificate" (an illegal Certificate injected between EE and Finished —
+     * the client must abort with unexpected_message), or "tampered-finished"
+     * (the Finished verify_data is corrupted in the plaintext, so the client's
+     * HMAC check must fail with decrypt_error).
+     */
+    resumedFlight?: "normal" | "certificate" | "tampered-finished";
+    /**
+     * Pure transform over the final ServerHello's extension list, applied
+     * BEFORE serialization and before any key is derived — so the flight is
+     * always cryptographically consistent with the (possibly mutated)
+     * ServerHello the client sees. Violation tests express their ServerHello
+     * mutation here.
+     */
+    serverHelloExtensions?: (extensions: TlsExtension[]) => TlsExtension[];
 }
 
 /**
@@ -334,15 +365,14 @@ export class TlsServerSim {
     }
 
     /** Build the ServerHello handshake message (type + length + body). */
-    private buildServerHelloMessage(): Uint8Array {
+    private buildServerHelloMessage(resumed: boolean): Uint8Array {
         const random = new Uint8Array(32).fill(0x55);
         const cipherWire = this.opts.cipherWire ?? 0x1301;
 
-        // supported_versions extension: type(2) + len(2) + 0x0304(2).
+        // supported_versions extension body: 0x0304.
         const svData = new Uint8Array([0x03, 0x04]);
-        const svExt = this.extension(ExtensionType.SUPPORTED_VERSIONS, svData);
 
-        // key_share extension: type(2) + len(2) + group(2) + keyLen(2) + key.
+        // key_share extension body: group(2) + keyLen(2) + key.
         const ksData = new Uint8Array(4 + this.serverKeys.publicKey.length);
         const gw = namedGroupToWire("x25519");
         ksData[0] = (gw >> 8) & 0xff;
@@ -350,9 +380,21 @@ export class TlsServerSim {
         ksData[2] = (this.serverKeys.publicKey.length >> 8) & 0xff;
         ksData[3] = this.serverKeys.publicKey.length & 0xff;
         ksData.set(this.serverKeys.publicKey, 4);
-        const ksExt = this.extension(ExtensionType.KEY_SHARE, ksData);
 
-        const extBytes = concatBytes(svExt, ksExt);
+        const extensions: TlsExtension[] = [
+            { type: ExtensionType.SUPPORTED_VERSIONS, data: svData },
+            { type: ExtensionType.KEY_SHARE, data: ksData },
+        ];
+        // Resumption answer: `pre_shared_key` with the selected identity 0
+        // (RFC 8446 §4.2.11), placed LAST — the position servers send and our
+        // acceptance rules check.
+        if (resumed) {
+            extensions.push({ type: ExtensionType.PRE_SHARED_KEY, data: new Uint8Array([0x00, 0x00]) });
+        }
+        const finalExtensions = this.opts.serverHelloExtensions === undefined
+            ? extensions
+            : this.opts.serverHelloExtensions(extensions);
+        const extBytes = concatBytes(...finalExtensions.map((ext) => this.extension(ext.type, ext.data)));
 
         const body = new Uint8Array(2 + 32 + 1 + 2 + 1 + 2 + extBytes.length);
         let o = 0;
@@ -528,6 +570,87 @@ export class TlsServerSim {
     }
 
     /**
+     * Extract the ClientHello's PSK offer (RFC 8446 §4.2.11): the single
+     * identity { ticket<16>, obfuscated_ticket_age u32 } and the single binder.
+     * Undefined when the ClientHello carries no pre_shared_key extension or a
+     * body this sim cannot decode.
+     */
+    private extractClientPskOffer(clientHelloMsg: Uint8Array): {
+        ticket: Uint8Array;
+        obfuscatedTicketAge: number;
+        binder: Uint8Array;
+    } | undefined {
+        let o = 4 + 2 + 32; // header + legacy_version + random
+        const sidLen = clientHelloMsg[o]!; o += 1 + sidLen;
+        const csLen = (clientHelloMsg[o]! << 8) | clientHelloMsg[o + 1]!; o += 2 + csLen;
+        const compLen = clientHelloMsg[o]!; o += 1 + compLen;
+        const extensions = parseExtensions(clientHelloMsg.subarray(o));
+        const psk = findExtension(extensions, ExtensionType.PRE_SHARED_KEY);
+        if (psk === undefined || psk.data.length < 8) {
+            return undefined;
+        }
+        const d = psk.data;
+        const ticketLen = (d[2]! << 8) | d[3]!;
+        if (4 + ticketLen + 4 + 3 > d.length) {
+            return undefined;
+        }
+        const ticket = d.subarray(4, 4 + ticketLen);
+        const ageStart = 4 + ticketLen;
+        const obfuscatedTicketAge =
+            (((d[ageStart]! << 24) | (d[ageStart + 1]! << 16) | (d[ageStart + 2]! << 8) | d[ageStart + 3]!) >>> 0);
+        const bindersStart = ageStart + 4;
+        const binderLen = d[bindersStart + 2]!;
+        if (bindersStart + 3 + binderLen > d.length) {
+            return undefined;
+        }
+        return {
+            ticket: new Uint8Array(ticket),
+            obfuscatedTicketAge,
+            binder: new Uint8Array(d.subarray(bindersStart + 3, bindersStart + 3 + binderLen)),
+        };
+    }
+
+    /** Raw fatal alert record (the sim's answer to a bad binder). */
+    private alertRecord(level: number, description: number): Uint8Array {
+        return concatBytes(serializeRecordHeader(ContentType.ALERT, 2), new Uint8Array([level, description]));
+    }
+
+    /**
+     * Decide whether this ClientHello resumes the session this sim issued:
+     * the offered ticket must match AND the binder must verify over the
+     * truncated ClientHello (RFC 8446 §4.2.11.2) — a real server aborts with
+     * decrypt_error otherwise. Returns "declined" when no ticket was
+     * configured/offered, "abort" on a binder mismatch, "resumed" on success.
+     */
+    private decideResumption(
+        clientHelloMsg: Uint8Array,
+    ): "declined" | "abort" | "resumed" {
+        const config = this.opts.resumption;
+        if (config === undefined) {
+            return "declined";
+        }
+        const offer = this.extractClientPskOffer(clientHelloMsg);
+        if (offer === undefined || !bytesEqual(offer.ticket, config.ticket)) {
+            return "declined";
+        }
+        if (offer.binder.length !== hashLengthFor("SHA-256")) {
+            return "abort";
+        }
+        // The binder covers every prior handshake message + the truncated CH
+        // (post-HRR the prior messages are message_hash(CH1) || HRR).
+        const prior: Uint8Array[] =
+            this.hrrSent && this.clientHello1Msg !== undefined && this.hrrMsg !== undefined
+                ? [
+                    buildMessageHashMessage(transcriptHash([this.clientHello1Msg], "SHA-256", crypto)),
+                    this.hrrMsg,
+                ]
+                : [];
+        const truncated = clientHelloMsg.subarray(0, clientHelloMsg.length - (3 + offer.binder.length));
+        const expected = computePskBinder(config.psk, "SHA-256", crypto, prior, truncated);
+        return bytesEqual(expected, offer.binder) ? "resumed" : "abort";
+    }
+
+    /**
      * Process a ClientHello record (5-byte header + handshake message) written
      * by the client. Builds the full server flight and populates `responses`
      * (ServerHello record + 4 encrypted records) for the transport to replay.
@@ -536,6 +659,12 @@ export class TlsServerSim {
      * with an HRR; the *second* call (ClientHello_2) gets the real flight. The
      * server tracks both ClientHellos to compute the correct transcript hash
      * (which includes the synthetic message_hash per RFC 8446 §4.4.1).
+     *
+     * When `resumption` is configured and the ClientHello offers the matching
+     * ticket with a valid binder, the flight is the resumed shape (RFC 8446
+     * §2.2): ServerHello answers `pre_shared_key` identity 0, the key schedule
+     * mixes the PSK, and only EncryptedExtensions + Finished are sent. A bad
+     * binder aborts with a fatal decrypt_error alert, like OpenSSL.
      */
     onClientHello(clientHelloRecord: Uint8Array): void {
         const clientHelloMsg = clientHelloRecord.subarray(5); // strip record header
@@ -554,8 +683,17 @@ export class TlsServerSim {
             return;
         }
 
+        const resumptionVerdict = this.decideResumption(clientHelloMsg);
+        if (resumptionVerdict === "abort") {
+            // RFC 8446 §4.2.11.2: a binder that does not verify is a
+            // decrypt_error abort (OpenSSL/BoringSSL behavior).
+            this.responses = [this.alertRecord(2, 51)];
+            return;
+        }
+        const resumed = resumptionVerdict === "resumed";
+
         // ServerHello (plaintext handshake record).
-        const serverHelloMsg = this.buildServerHelloMessage();
+        const serverHelloMsg = this.buildServerHelloMessage(resumed);
         const shRecord = concatBytes(
             serializeRecordHeader(ContentType.HANDSHAKE, serverHelloMsg.length),
             serverHelloMsg,
@@ -580,13 +718,48 @@ export class TlsServerSim {
             helloTranscript = [clientHelloMsg, serverHelloMsg];
         }
         const helloHash = transcriptHash(helloTranscript, "SHA-256", crypto);
+        // Resumption mixes the ticket PSK into the early secret (RFC 8446 §7.1).
         const { clientTrafficSecret, serverTrafficSecret } =
-            deriveHandshakeTrafficSecrets(sharedSecret, helloHash, cipherSuite, crypto);
+            deriveHandshakeTrafficSecrets(
+                sharedSecret,
+                helloHash,
+                cipherSuite,
+                crypto,
+                resumed && this.opts.resumption !== undefined ? this.opts.resumption.psk : undefined,
+            );
         const serverHsTraffic = deriveTrafficSecrets(serverTrafficSecret, cipherSuite, "SHA-256", crypto);
 
         // Build the server flight messages (each pushed to the transcript as the
         // client will see them post-decryption).
         const ee = this.buildEncryptedExtensionsMessage();
+        if (resumed) {
+            // Resumed flight: EE → Finished (+ the optional ILLEGAL Certificate
+            // used to exercise the client's unexpected_message guard).
+            const certInjected = this.opts.resumedFlight === "certificate";
+            const transcriptBeforeFinished = [...helloTranscript, ee];
+            if (certInjected) {
+                transcriptBeforeFinished.push(this.buildCertificateMessage());
+            }
+            const fin = this.buildFinishedMessage(serverTrafficSecret, transcriptBeforeFinished);
+            if (this.opts.resumedFlight === "tampered-finished") {
+                fin[fin.length - 1]! ^= 0xff;
+            }
+            const encrypted = certInjected
+                ? [
+                    this.encryptHandshakeRecord(ee, serverHsTraffic, 0),
+                    this.encryptHandshakeRecord(concatBytes(this.buildCertificateMessage(), fin), serverHsTraffic, 1),
+                ]
+                : [this.encryptHandshakeRecord(concatBytes(ee, fin), serverHsTraffic, 0)];
+            const ccsRecord = concatBytes(
+                serializeRecordHeader(ContentType.CHANGE_CIPHER_SPEC, 1),
+                new Uint8Array([0x01]),
+            );
+            this.responses = this.opts.sendCcs
+                ? [shRecord, ccsRecord, ...encrypted]
+                : [shRecord, ...encrypted];
+            void clientTrafficSecret;
+            return;
+        }
         const cert = this.buildCertificateMessage();
         // Simulate RFC 8879 CompressedCertificate (type 25) by flipping the
         // handshake type byte. The client must reject this with an actionable
@@ -645,4 +818,16 @@ export class TlsServerSim {
         // Reference unused values to satisfy strict linters under esbuild.
         void clientTrafficSecret;
     }
+}
+
+/** Constant-time-ish byte equality (test helper — sim-side only). */
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+    if (a.length !== b.length) {
+        return false;
+    }
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+        diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+    }
+    return diff === 0;
 }

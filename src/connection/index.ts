@@ -28,7 +28,7 @@ export {
     writeEncryptedRecord,
     writeRecord,
 } from "./record-layer.js";
-export { runHandshake, type HandshakeContext } from "./handshake-driver.js";
+export { runHandshake, type HandshakeContext, type ResumptionOffer } from "./handshake-driver.js";
 export { updateTrafficSecrets } from "../crypto/keySchedule.js";
 // Re-export the Certificate type so tls.ts (which imports only through this
 // barrel) does not need a direct dependency on certificates.js — the connection

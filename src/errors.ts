@@ -211,16 +211,26 @@ export type AlertLevel = "warning" | "fatal";
 export const AlertDescription = {
     /** Graceful close (RFC 8446 §6.1). */
     CLOSE_NOTIFY: 0,
+    /** A message was received out of sequence or of the wrong type (RFC 8446 §6). */
+    UNEXPECTED_MESSAGE: 10,
     /** Unacceptable cipher suite or version negotiation. */
     HANDSHAKE_FAILURE: 40,
     /** Certificate chain validation or hostname check failed. */
     BAD_CERTIFICATE: 42,
     /** A handshake parameter was illegal or inconsistent (e.g. downgrade sentinel). */
     ILLEGAL_PARAMETER: 47,
+    /** A message body was syntactically malformed (RFC 8446 §6). */
+    DECODE_ERROR: 50,
     /** A handshake cryptographic operation failed (signature or Finished mismatch). */
     DECRYPT_ERROR: 51,
     /** Unexpected exception not covered by a more specific alert. */
     INTERNAL_ERROR: 80,
+    /** A required extension was absent (RFC 8446 §6). */
+    MISSING_EXTENSION: 101,
+    /** The server selected a PSK identity we did not offer (RFC 8446 §4.2.11). */
+    UNKNOWN_PSK_IDENTITY: 102,
+    /** An extension was sent where it was not solicited (RFC 8446 §6). */
+    UNSUPPORTED_EXTENSION: 110,
 } as const;
 
 /** Union of alert-description values this client can send. */
@@ -305,6 +315,77 @@ export class TlsPskError extends Error {
         super(message);
         this.name = "TlsPskError";
         this.cause = options?.cause;
+    }
+}
+
+/**
+ * Why the ServerHello's `pre_shared_key` selection was rejected. One reason
+ * per acceptance rule, at the granularity BoringSSL's client enforces them
+ * (pinned 0a0009998fa180695f3e2071805dc03c9a5f3124); each maps to the alert
+ * BoringSSL sends for that failure.
+ */
+export type PskSelectionFailureReason =
+    /** The extension appeared without a PSK offer on our ClientHello. */
+    | "unsolicited"
+    /** The extension appeared more than once in the ServerHello. */
+    | "duplicate"
+    /** The extension was not the last extension of the ServerHello. */
+    | "not-last"
+    /** The body was not exactly one uint16 (selected_identity). */
+    | "malformed"
+    /** selected_identity was not 0 — we advertise exactly one identity. */
+    | "unknown-identity"
+    /** The server selected the PSK without the key_share psk_dhe_ke requires. */
+    | "missing-key-share"
+    /** The ticket's PRF hash differs from the selected cipher's. */
+    | "prf-hash-mismatch";
+
+/**
+ * The ServerHello's `pre_shared_key` selection violated an acceptance rule
+ * (RFC 8446 §2.2/§4.2.11; BoringSSL ssl/tls13_client.cc + ssl/extensions.cc).
+ * A subclass of TlsHandshakeError (phase "server_hello") whose `alert` is the
+ * RFC 8446 §6 description BoringSSL sends for the matched rule — the
+ * connection's abort path forwards it instead of guessing from the message.
+ */
+export class TlsPskSelectionError extends TlsHandshakeError {
+    public readonly reason: PskSelectionFailureReason;
+    public readonly alert: number;
+
+    constructor(reason: PskSelectionFailureReason, message: string, alert: number) {
+        super("server_hello", { cause: new Error(message) });
+        this.name = "TlsPskSelectionError";
+        this.reason = reason;
+        this.alert = alert;
+    }
+}
+
+/**
+ * A handshake message arrived that the negotiated handshake form forbids —
+ * a certificate-family message in a resumed (PSK) handshake, or any wrong
+ * type inside a server flight. BoringSSL maps every such mismatch to
+ * `unexpected_message` (ssl/handshake.cc `ssl_check_message_type`). A
+ * subclass of TlsHandshakeError so phase-based handling keeps working; the
+ * `alert` is fixed to UNEXPECTED_MESSAGE.
+ */
+export class TlsUnexpectedMessageError extends TlsHandshakeError {
+    /** Handshake message type the state machine required. */
+    public readonly expected: string;
+    /** Handshake message type that arrived. */
+    public readonly received: string;
+    /** True when the current handshake is a PSK resumption. */
+    public readonly resumed: boolean;
+    public readonly alert: number = AlertDescription.UNEXPECTED_MESSAGE;
+
+    constructor(expected: string, received: string, resumed: boolean) {
+        super("server_hello", {
+            cause: new Error(
+                `unexpected ${received} message${resumed ? " in a resumed handshake" : ""} — expected ${expected}`,
+            ),
+        });
+        this.name = "TlsUnexpectedMessageError";
+        this.expected = expected;
+        this.received = received;
+        this.resumed = resumed;
     }
 }
 
