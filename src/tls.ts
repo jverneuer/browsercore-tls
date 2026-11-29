@@ -636,9 +636,11 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * Map a typed TLS error to the appropriate alert description for sending
      * before connection teardown (RFC 8446 §6).
      *
-     * - framing errors carry their own IANA alert (record_overflow 52 /
+     * - framing errors carry their own IANA alert (record_overflow 22 /
      *   illegal_parameter 47 / unexpected_message 10 / decode_error 50 — the
-     *   alerts BoringSSL sends for the same faults)
+     *   alerts BoringSSL sends for the same faults; record_overflow is
+     *   TLS1_AD_RECORD_OVERFLOW 22, include/openssl/tls1.h:29, pin
+     *   0a0009998fa180695f3e2071805dc03c9a5f3124)
      * - `handshake_failure` (40): bad cipher suite / version negotiation
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decrypt_error` (51): signature verification or Finished verify_data mismatch
