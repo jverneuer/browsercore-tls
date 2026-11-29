@@ -3,11 +3,13 @@
 [![npm version](https://img.shields.io/npm/v/@browsercore/tls)](https://www.npmjs.com/package/@browsercore/tls)
 [![CI](https://img.shields.io/github/actions/workflow/status/jverneuer/browsercore-tls/ci.yml?label=ci)](https://github.com/jverneuer/browsercore-tls/actions/workflows/ci.yml)
 
-A TLS 1.3-only client implemented entirely in TypeScript (RFC 8446). There is
-no TLS 1.2 fallback: a profile that cannot negotiate TLS 1.3 is rejected up
-front with a typed `TlsHandshakeError`, and a server that answers with a
-TLS 1.2 cipher suite or a downgrade sentinel aborts the handshake with the
-same typed error. TLS 1.2 support is tracked in #59.
+A TLS 1.3 client implemented entirely in TypeScript (RFC 8446), with an
+RFC 5246 TLS 1.2 fallback the server selects: the handshake driver branches
+to `runTls12Handshake()` when the ServerHello negotiates TLS 1.2. A
+downgrade sentinel in ServerHello.random still aborts with a typed
+`TlsHandshakeError`, and requesting a TLS 1.2-only handshake (a profile that
+cannot negotiate TLS 1.3) is rejected up front. Full TLS 1.2 feature parity
+is tracked in #59.
 
 ## Responsibility
 
