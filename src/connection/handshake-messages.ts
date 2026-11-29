@@ -528,7 +528,9 @@ export async function validateCertificateChainForPolicy(
     // `verifyHostname` is explicitly off in custom mode). The check always
     // names the failure the caller cares about most.
     if (policy.mode === "legacy") {
-        if (!validateHostname(chain.leaf, serverName)) {
+        // The resolved legacy policy's flag drives the RFC 6125 matcher's
+        // CommonName fallback (always true there — the pre-mode behaviour).
+        if (!validateHostname(chain.leaf, serverName, policy.allowCommonNameFallback)) {
             throw new TlsCertificateError(
                 "hostname-mismatch",
                 `hostname "${serverName}" does not match the leaf certificate`,
@@ -586,8 +588,10 @@ export async function validateCertificateChainForPolicy(
         const anchors = policy.trustAnchors.map((der): TrustAnchor => parseCertificateDetails(der));
         // verifyChain re-checks the hostname — required because it is also a
         // public entry point; here it was already checked above, so this is a
-        // cheap repeated predicate, not a behavioral difference.
-        await verifyChain(chain, anchors, serverName, now, provider, policy.mode === "legacy" ? undefined : policy);
+        // cheap repeated predicate, not a behavioral difference. The legacy
+        // policy maps to the builder as the old behaviour (key check off via
+        // minimumRsaKeyBits 0, tolerance 0, cap 8, toggles on).
+        await verifyChain(chain, anchors, serverName, now, provider, policy);
     }
     return chain;
 }

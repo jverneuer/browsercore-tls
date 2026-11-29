@@ -109,7 +109,18 @@ export function legacyCertificatePolicy(trustAnchors: readonly Uint8Array[]): Re
 
 /** True when `policy` is absent or carries no field (the "absent/empty" test). */
 function isEmptyPolicy(policy: CertificatePolicy | undefined): boolean {
-    return policy === undefined || Object.keys(policy).length === 0;
+    // `null` (a JS caller) is treated exactly like the legacy `trustAnchors`
+    // field treats null — as absent; any other non-object value is a
+    // malformed option, not an empty one.
+    if (policy === undefined || policy === null) {
+        return true;
+    }
+    if (typeof policy !== "object") {
+        throw new TlsOptionsError(
+            `certificatePolicy must be an object (or absent), got ${typeof policy === "string" ? JSON.stringify(policy) : String(policy)}`,
+        );
+    }
+    return Object.keys(policy).length === 0;
 }
 
 /** Throw when `value` is not a finite non-negative integer. */
@@ -157,7 +168,7 @@ export function resolveCertificatePolicy(
     if (mode === "none") {
         if (policyPresent) {
             throw new TlsOptionsError(
-                'certificateVerification "none" performs no checks: certificatePolicy must be absent',
+                'certificateVerification "none" performs no checks: certificatePolicy must be absent or empty',
             );
         }
         if (legacyAnchorsPresent) {
@@ -181,11 +192,12 @@ export function resolveCertificatePolicy(
     if (mode === "chrome") {
         // chrome pins every sub-policy at its Chrome value — any override
         // (including trustAnchors, which has its own top-level field) is a
-        // conflict with the mode's promise.
-        if (policy !== undefined) {
+        // conflict with the mode's promise. An EMPTY policy ({}) carries no
+        // field and is accepted (the design's "absent/empty" rule).
+        if (!isEmptyPolicy(policy)) {
             throw new TlsOptionsError(
                 'certificateVerification "chrome" pins every sub-policy at its Chrome value: ' +
-                    "certificatePolicy must be absent; use \"custom\" to override",
+                    "certificatePolicy must be absent or empty; use \"custom\" to override",
             );
         }
         if (!legacyAnchorsPresent) {
@@ -206,16 +218,18 @@ export function resolveCertificatePolicy(
                 'or set certificateVerification: "none" to verify nothing',
         );
     }
-    if (policy?.minimumRsaKeyBits !== undefined && policy.minimumRsaKeyBits < MINIMUM_RSA_KEY_BITS_FLOOR) {
+    if (policy?.minimumRsaKeyBits !== undefined
+        && (!Number.isInteger(policy.minimumRsaKeyBits) || policy.minimumRsaKeyBits < MINIMUM_RSA_KEY_BITS_FLOOR)) {
         throw new TlsOptionsError(
-            `certificatePolicy.minimumRsaKeyBits must be >= ${MINIMUM_RSA_KEY_BITS_FLOOR} ` +
+            `certificatePolicy.minimumRsaKeyBits must be an integer >= ${MINIMUM_RSA_KEY_BITS_FLOOR} ` +
                 `(Chrome's floor), got ${policy.minimumRsaKeyBits}`,
         );
     }
-    if (policy?.validityToleranceSeconds !== undefined && policy.validityToleranceSeconds < 0) {
-        throw new TlsOptionsError(
-            `certificatePolicy.validityToleranceSeconds must be >= 0, got ${policy.validityToleranceSeconds}`,
-        );
+    if (policy?.validityToleranceSeconds !== undefined) {
+        // A fractional/non-finite value (NaN, Infinity) would silently disable
+        // the whole validity window — both comparisons go false — so the
+        // tolerance is a non-negative integer, like maxIntermediates.
+        requireNonNegativeInteger(policy.validityToleranceSeconds, "validityToleranceSeconds");
     }
     if (policy?.maxIntermediates !== undefined) {
         requireNonNegativeInteger(policy.maxIntermediates, "maxIntermediates");

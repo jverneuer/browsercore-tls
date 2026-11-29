@@ -23,7 +23,7 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { connectTls } from "../src/tls.js";
-import { TlsCertificateError, TlsOptionsError } from "../src/errors.js";
+import { TlsCertificateError, TlsLeafKeyUsageError, TlsOptionsError } from "../src/errors.js";
 import { validateCertificateChainForPolicy } from "../src/connection/handshake-messages.js";
 import { resolveCertificatePolicy } from "../src/certificates/certificate-policy.js";
 import { pemToDer } from "../src/certificates/pem.js";
@@ -32,7 +32,9 @@ import { NobleX25519Backend } from "@browsercore/crypto";
 import type { CryptoProvider } from "../src/index.js";
 import { FakeTransport } from "./fake-transport.js";
 import { TlsServerSim } from "./server-sim.js";
-import { ContentType, CLIENT_HELLO_RECORD_VERSION } from "../src/record/record.js";
+import { ContentType, CLIENT_HELLO_RECORD_VERSION, decryptRecord } from "../src/record/record.js";
+import { xorNonce } from "../src/connection/record-layer.js";
+import { deriveTrafficSecrets } from "../src/crypto/keySchedule.js";
 import { TLS_1_3 } from "../src/types.js";
 import type { ClientHelloConfig, TlsOptions } from "../src/types.js";
 
@@ -166,6 +168,46 @@ describe("option-conflict validation (TlsOptionsError, before any I/O)", () => {
         expect(() => resolve({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { validityToleranceSeconds: 0 } })).not.toThrow();
     });
 
+    it("a non-finite/fractional validityToleranceSeconds is rejected (it would disable the window)", () => {
+        // NaN / Infinity make BOTH validity comparisons false — the window
+        // would vanish entirely. The tolerance is therefore a non-negative
+        // integer, validated like maxIntermediates.
+        const anchors = [GOOD_CHAIN_ANCHOR];
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { validityToleranceSeconds: Number.NaN } })).toThrow(TlsOptionsError);
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { validityToleranceSeconds: Number.POSITIVE_INFINITY } })).toThrow(TlsOptionsError);
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { validityToleranceSeconds: 1.5 } })).toThrow(TlsOptionsError);
+    });
+
+    it("a fractional minimumRsaKeyBits is rejected; the integer floor values stay valid", () => {
+        const anchors = [GOOD_CHAIN_ANCHOR];
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { minimumRsaKeyBits: 2047.5 } })).toThrow(TlsOptionsError);
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { minimumRsaKeyBits: 1024 } })).not.toThrow();
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { minimumRsaKeyBits: 2048 } })).not.toThrow();
+    });
+
+    it("certificatePolicy null is treated as absent (like trustAnchors null); a non-object is rejected", () => {
+        // JS callers can pass null — the legacy trustAnchors field treats
+        // null as absent (`?? []`), so the policy does too.
+        expect(() => resolve({ certificateVerification: "chrome", trustAnchors: [GOOD_CHAIN_ANCHOR], certificatePolicy: null as unknown as Record<string, never> })).not.toThrow();
+        expect(() => resolve({ certificateVerification: "none", certificatePolicy: null as unknown as Record<string, never> })).not.toThrow();
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: [GOOD_CHAIN_ANCHOR], certificatePolicy: null as unknown as Record<string, never> })).not.toThrow();
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: [GOOD_CHAIN_ANCHOR], certificatePolicy: 5 as unknown as Record<string, never> })).toThrow(TlsOptionsError);
+        expect(() => resolve({ certificateVerification: "custom", trustAnchors: [GOOD_CHAIN_ANCHOR], certificatePolicy: "nope" as unknown as Record<string, never> })).toThrow(TlsOptionsError);
+    });
+
+    it("chrome accepts an EMPTY certificatePolicy ({} carries no field) and still rejects any override", () => {
+        const anchors = [GOOD_CHAIN_ANCHOR];
+        expect(() => resolve({ certificateVerification: "chrome", trustAnchors: anchors, certificatePolicy: {} })).not.toThrow();
+        expect(() => resolve({ certificateVerification: "chrome", trustAnchors: anchors })).not.toThrow();
+        // same for none mode: an empty policy is no policy
+        expect(() => resolve({ certificateVerification: "none", certificatePolicy: {} })).not.toThrow();
+        for (const [field, value] of [["verifyHostname", false], ["minimumRsaKeyBits", 2048]] as const) {
+            expect(() =>
+                resolve({ certificateVerification: "chrome", trustAnchors: anchors, certificatePolicy: { [field]: value } }),
+            ).toThrow(TlsOptionsError);
+        }
+    });
+
     it("requireSct: true is rejected (no CT infrastructure — documented)", () => {
         expect(() =>
             resolve({ certificateVerification: "custom", trustAnchors: [GOOD_CHAIN_ANCHOR], certificatePolicy: { requireSct: true } }),
@@ -218,6 +260,66 @@ describe("absent mode = legacy behaviour (the transition default)", () => {
         const chain = await validateCertificateChainForPolicy(GOOD_BODY, "example.com", policy, NOW, crypto);
         expect(chain.intermediates.length).toBe(2);
     });
+});
+
+describe("leaf keyUsage digitalSignature — BoringSSL's illegal_parameter alert", () => {
+    it("throws TlsLeafKeyUsageError carrying alert 47 and sends fatal illegal_parameter (47) on the wire", async () => {
+        // BoringSSL at the pin: a TLS 1.3 leaf whose keyUsage lacks
+        // digitalSignature aborts with fatal illegal_parameter (47)
+        // (ssl/tls13_both.cc:206-213, SSL3_AD_ILLEGAL_PARAMETER 47 at
+        // include/openssl/ssl3.h:189) — not bad_certificate (42).
+        const sim = new TlsServerSim({
+            leafCertificate: {
+                der: fixtureDer("no-digitalsignature", "leaf.pem"),
+                privateKeyPem: readFileSync(`${FIXTURES}no-digitalsignature/leaf-key.pem`, "utf8"),
+                certificateVerifyScheme: "rsa_pkcs1_sha256" as const,
+            },
+        });
+        const transport = new SimTransport(sim);
+        await expect(
+            connectTls({
+                transport,
+                crypto,
+                serverName: "example.com",
+                profile: MINIMAL_PROFILE,
+                certificateVerification: "chrome",
+                trustAnchors: [fixtureDer("no-digitalsignature", "ca.pem")],
+                events: createMockEventProvider(),
+            }),
+        ).rejects.toSatisfy((e: unknown) => {
+            const err = e as TlsLeafKeyUsageError;
+            return err instanceof TlsLeafKeyUsageError
+                && err.reason === "missing-digital-signature"
+                && err.alert === 47
+                && err instanceof TlsCertificateError;
+        });
+
+        // Pin the WIRE alert: the client's fatal alert rides the LAST
+        // protected record (outer type application_data, RFC 8446 §5) —
+        // decrypt it with the client handshake traffic secrets the sim
+        // derived (AEAD seq 0) and read the description byte.
+        const alertRecord = transport.written.at(-1);
+        expect(alertRecord).toBeDefined();
+        expect(alertRecord![0]).toBe(ContentType.APPLICATION_DATA);
+        const traffic = deriveTrafficSecrets(
+            sim.lastFlight!.clientTrafficSecret,
+            "TLS_AES_128_GCM_SHA256",
+            "SHA-256",
+            crypto,
+        );
+        const plaintext = decryptRecord(
+            alertRecord!.subarray(5),
+            traffic.key,
+            xorNonce(traffic.iv, 0),
+            alertRecord!.subarray(0, 5),
+            "AES-128-GCM",
+            crypto,
+        );
+        expect(plaintext.length).toBe(3);
+        expect(plaintext[0]).toBe(2); // fatal
+        expect(plaintext[1]).toBe(47); // illegal_parameter
+        expect(plaintext[2]).toBe(ContentType.ALERT);
+    }, 15_000);
 });
 
 describe("mode none — the crawler escape hatch", () => {
@@ -404,9 +506,19 @@ const deterministicCrypto: CryptoProvider = {
         return { publicKey: new NobleX25519Backend().publicKey(secretKey), secretKey };
     },
 };
+/**
+ * The sim's OWN X25519 pair is drawn from its module-level random provider —
+ * pinning it too makes the shared secret (and therefore every derived key,
+ * AEAD nonce and ciphertext of BOTH directions) reproducible, so the whole
+ * client-sent stream can be compared byte-for-byte across modes.
+ */
+function makeDeterministicServerKeys(): { publicKey: Uint8Array; secretKey: Uint8Array } {
+    const secretKey = seedBytes(3)(32);
+    return { publicKey: new NobleX25519Backend().publicKey(secretKey), secretKey };
+}
 
 describe("byte fidelity — no flag changes a client-sent byte", () => {
-    it("the ClientHello record is byte-identical across absent / none / chrome / custom and policy variants", async () => {
+    it("the WHOLE client-sent record stream is byte-identical across absent / none / chrome / custom and policy variants", async () => {
         const variants: Partial<TlsOptions>[] = [
             {}, // absent mode, no anchors
             { certificateVerification: "none" as const },
@@ -418,9 +530,11 @@ describe("byte fidelity — no flag changes a client-sent byte", () => {
                 certificatePolicy: { minimumRsaKeyBits: 2048, validityToleranceSeconds: 60, maxIntermediates: 4 },
             },
         ];
-        const clientHellos: Uint8Array[] = [];
+        const streams: Uint8Array[][] = [];
         for (const tlsOptions of variants) {
             const sim = new TlsServerSim(RSA_CHAIN_PROFILE_OK);
+            (sim as unknown as { serverKeys: { publicKey: Uint8Array; secretKey: Uint8Array } }).serverKeys =
+                makeDeterministicServerKeys();
             const transport = new SimTransport(sim);
             const conn = await connectTls({
                 ...tlsOptions,
@@ -431,21 +545,32 @@ describe("byte fidelity — no flag changes a client-sent byte", () => {
                 events: createMockEventProvider(),
             });
             expect(conn.state.state).toBe("open");
-            clientHellos.push(transport.written[0]!);
+            // The WHOLE client-sent stream: the ClientHello record plus the
+            // encrypted second flight (client Finished — with the
+            // deterministic provider every key/nonce/byte is reproducible, so
+            // even the AEAD ciphertexts must match across modes).
+            streams.push(transport.written.map((w) => new Uint8Array(w)));
             await conn.close();
         }
-        // Every mode sent the exact same ClientHello record bytes.
-        const first = clientHellos[0]!;
-        expect(first[0]).toBe(ContentType.HANDSHAKE);
-        expect(((first[1] ?? 0) << 8) | (first[2] ?? 0)).toBe(CLIENT_HELLO_RECORD_VERSION);
-        for (const hello of clientHellos) {
-            expect(hello.length).toBe(first.length);
-            expect(Array.from(hello)).toEqual(Array.from(first));
+        const first = streams[0]!;
+        expect(first.length).toBeGreaterThanOrEqual(2);
+        const hello = first[0]!;
+        expect(hello[0]).toBe(ContentType.HANDSHAKE);
+        expect(((hello[1] ?? 0) << 8) | (hello[2] ?? 0)).toBe(CLIENT_HELLO_RECORD_VERSION);
+        for (const stream of streams) {
+            expect(stream.length).toBe(first.length);
+            for (const [recordIndex, record] of stream.entries()) {
+                const expected = first[recordIndex]!;
+                expect(record.length).toBe(expected.length);
+                expect(Array.from(record)).toEqual(Array.from(expected));
+            }
         }
     });
 
     it("a 'none'-mode handshake against a hostile (self-signed) server sends the same ClientHello as a chrome-mode one", async () => {
         const sim = new TlsServerSim(); // self-signed leaf, SAN example.com
+        (sim as unknown as { serverKeys: { publicKey: Uint8Array; secretKey: Uint8Array } }).serverKeys =
+            makeDeterministicServerKeys();
         const transport = new SimTransport(sim);
         const conn = await connectTls({
             transport,
@@ -456,8 +581,10 @@ describe("byte fidelity — no flag changes a client-sent byte", () => {
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
-        const hostile = transport.written[0]!;
+        const hostileStream = transport.written.map((w) => new Uint8Array(w));
         const benignSim = new TlsServerSim(RSA_CHAIN_PROFILE_OK);
+        (benignSim as unknown as { serverKeys: { publicKey: Uint8Array; secretKey: Uint8Array } }).serverKeys =
+            makeDeterministicServerKeys();
         const benignTransport = new SimTransport(benignSim);
         const benign = await connectTls({
             transport: benignTransport,
@@ -469,7 +596,13 @@ describe("byte fidelity — no flag changes a client-sent byte", () => {
             events: createMockEventProvider(),
         });
         expect(benign.state.state).toBe("open");
-        expect(Array.from(hostile)).toEqual(Array.from(benignTransport.written[0]!));
+        // The ClientHello (the server-independent client byte stream) is
+        // identical; the encrypted client Finished legitimately covers the
+        // SERVER's flight (different leaf certificates → different
+        // transcripts), so it is compared in the same-flight test above.
+        const benignHello = benignTransport.written[0]!;
+        expect(hostileStream[0]!.length).toBe(benignHello.length);
+        expect(Array.from(hostileStream[0]!)).toEqual(Array.from(benignHello));
         await benign.close();
         await conn.close();
     });

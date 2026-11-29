@@ -311,8 +311,13 @@ type ExtendResult =
  * DigestPolicy::kStrong rejects it); the only consumer is
  * `certificatePolicy.allowSha1Signatures`, which lets the path builder verify
  * an otherwise-rejected SHA-1 chain signature with the provider's sha1
- * scheme. PSS defaulting to SHA-1 has no scheme: its parameters are
- * non-conforming, not merely weak.
+ * scheme. A SHA-1 RSASSA-PSS encoding has NO entry here: BoringSSL's
+ * ParseRsaPss treats hashAlgorithm/maskGenAlgorithm/saltLength as REQUIRED
+ * (the RFC 4055 defaults "correspond to SHA-1, which we do not support with
+ * RSA-PSS", pki/signature_algorithm.cc:232-236) and supports only the
+ * RFC 8446 SHA-256/384/512 combinations (:263-281) — a SHA-1 PSS encoding is
+ * a PARAMETER failure (reason "pss-parameters"), never a weak-SHA-1 verdict,
+ * so the sweep never relaxes it.
  */
 const SHA1_CERTIFICATE_SCHEME_BY_OID: ReadonlyMap<string, "rsa_pkcs1_sha1" | "ecdsa_sha1"> = new Map([
     ["1.2.840.113549.1.1.5", "rsa_pkcs1_sha1"], // sha1WithRSAEncryption (RFC 3279 §2.2.3)

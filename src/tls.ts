@@ -45,6 +45,7 @@ import {
     TlsDecryptError,
     TlsHandshakeError,
     TlsHandshakeFramingError,
+    TlsLeafKeyUsageError,
     TlsOptionsError,
     TlsPskSelectionError,
     TlsUnexpectedMessageError,
@@ -681,6 +682,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 return cause.alert;
             }
             if (cause instanceof TlsUnexpectedMessageError) {
+                return cause.alert;
+            }
+            if (cause instanceof TlsLeafKeyUsageError) {
                 return cause.alert;
             }
             const message = cause.cause?.message ?? "";

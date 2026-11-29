@@ -54,12 +54,16 @@ import type { Certificate } from "./certificates.js";
  * the legacy CommonName. IP-literal SANs are not matched here (server certs
  * virtually always use DNS names).
  */
-export function validateHostname(cert: Certificate, hostname: string): boolean {
+export function validateHostname(
+    cert: Certificate,
+    hostname: string,
+    allowCommonNameFallback: boolean = true,
+): boolean {
     const names = cert.subjectAltNames;
     if (names.length > 0) {
         return names.some((name) => matchDnsName(name, hostname));
     }
-    if (cert.commonName !== undefined) {
+    if (allowCommonNameFallback && cert.commonName !== undefined) {
         return matchDnsName(cert.commonName, hostname);
     }
     return false;

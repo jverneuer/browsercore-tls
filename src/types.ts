@@ -237,7 +237,7 @@ export const systemClock: Clock = {
  *   caller supplies: hostname matching per Chromium 140, the signature-alg
  *   sweep, anchored path validation with every sub-policy pinned at its
  *   Chrome value (see {@link CertificatePolicy}). Requires non-empty
- *   `trustAnchors`; `certificatePolicy` must be absent.
+ *   `trustAnchors`; `certificatePolicy` must be absent or empty.
  * - `"custom"` — the caller's own PKI: the same engine as `"chrome"` with
  *   the same defaults, each sub-policy overridable through
  *   {@link CertificatePolicy}. Requires non-empty anchors.

@@ -278,6 +278,28 @@ export class TlsOptionsError extends TlsError {
     }
 }
 
+/**
+ * The leaf certificate's keyUsage extension does not assert digitalSignature
+ * (RFC 5280 §4.2.1.3, reason `missing-digital-signature`). A subclass of
+ * {@link TlsCertificateError} carrying the exact RFC 8446 §6 alert BoringSSL
+ * sends for this fault — fatal `illegal_parameter` (47), ssl/tls13_both.cc
+ * :206-213 at pin 0a0009998fa180695f3e2071805dc03c9a5f3124 ("TLS 1.3 always
+ * uses certificate keys for signing thus the correct keyUsage is enforced" →
+ * `ssl_send_alert(ssl, SSL3_AL_FATAL, SSL_AD_ILLEGAL_PARAMETER)`;
+ * SSL3_AD_ILLEGAL_PARAMETER 47, include/openssl/ssl3.h:189) — so the
+ * connection's teardown forwards the wire truth instead of the default
+ * `bad_certificate` for certificate-phase failures.
+ */
+export class TlsLeafKeyUsageError extends TlsCertificateError {
+    /** RFC 8446 §6 alert description the connection sends before teardown. */
+    public readonly alert: number = AlertDescription.ILLEGAL_PARAMETER;
+
+    constructor(message: string) {
+        super("missing-digital-signature", message);
+        this.name = "TlsLeafKeyUsageError";
+    }
+}
+
 /** Record decryption failed — authentication tag mismatch or corrupt input. */
 export class TlsDecryptError extends Error {
     public readonly kind = "TlsDecryptError" as const;

@@ -95,7 +95,8 @@ await tls.close();
 | `connectTls()` | function | Perform the TLS handshake over a transport |
 | `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug`, `resumptionTicket` (caller-supplied ticket to offer) |
 | `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch: `"none"` (no checks — parse + CertificateVerify only), `"chrome"` (Chrome's policy over the caller's anchors), `"custom"` (the same engine, each sub-policy overridable). Absent = the legacy behaviour: hostname + signature-algorithm sweep always, path validation only with `trustAnchors` |
-| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"` — every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected in `"chrome"` mode and without an explicit mode |
+| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"` — every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted) |
+| `TlsLeafKeyUsageError` | class | The leaf's keyUsage lacks the digitalSignature bit — carries the RFC 8446 §6 `alert` BoringSSL sends (fatal `illegal_parameter` 47, ssl/tls13_both.cc:206-213; extends `TlsCertificateError`, reason `missing-digital-signature`) |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
 | `TlsState` | discriminated union | `connecting \| handshaking \| open \| closed` |
 | `CloseReason` | discriminated union | Why a TLS connection closed |
@@ -185,7 +186,7 @@ transport I/O.
 | --- | --- | --- |
 | absent (default) | nothing (or `trustAnchors` for path validation) | hostname (RFC 6125 matcher with CommonName fallback) + signature-algorithm sweep; anchored path validation only when `trustAnchors` are supplied — the pre-mode behaviour |
 | `"none"` | — | NOTHING: no hostname check, no signature-algorithm sweep, no path validation, no policy. The Certificate message must still parse (a structurally invalid list aborts) and the CertificateVerify signature over the transcript is still verified (proof of possession of the leaf key is protocol, not policy) |
-| `"chrome"` | `trustAnchors` (required, else `TlsOptionsError`) | the Chromium-parity hostname matcher, the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value; `certificatePolicy` must be absent — chrome pins every field |
+| `"chrome"` | `trustAnchors` (required, else `TlsOptionsError`) | the Chromium-parity hostname matcher, the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value; `certificatePolicy` must be absent or empty — chrome pins every field |
 | `"custom"` | `certificatePolicy.trustAnchors ?? trustAnchors` (required; both set = `TlsOptionsError`) | the same engine with the same defaults, each sub-policy overridable below |
 
 `"chrome"` mode means **Chrome's verification policy against the platform's
@@ -202,7 +203,7 @@ Chromium `140.0.7339.185`).
 | `trustAnchors` | anchors | — | raw DER root certificates for `"custom"` mode; required there |
 | `verifyHostname` | custom-only | `true` | verifies the leaf against `serverName` with the Chromium-parity matcher; `false` skips the check entirely (unsafe) |
 | `allowCommonNameFallback` | leniency | `false` | falls back to the subject CommonName when no SAN dNSName matched — the pre-parity matcher's behaviour, for old internal appliances |
-| `validityToleranceSeconds` | leniency | `0` | tolerates notBefore/notAfter skew by this many seconds, whole path |
+| `validityToleranceSeconds` | leniency | `0` | tolerates notBefore/notAfter skew by this many seconds, whole path; a non-negative integer — a fractional or non-finite value (NaN, Infinity) would disable the window entirely and is rejected |
 | `allowUntrustedRoot` | leniency | `false` | accepts a chain that terminates in a server-sent self-signed root (a private PKI) |
 | `allowSelfSigned` | leniency | `false` | accepts a self-signed leaf (it is then pinned as its own anchor; the path checks still run on it) |
 | `allowSha1Signatures` | leniency | `false` | accepts SHA-1 certificate signatures (the sweep skips them and the path builder verifies them with the provider's sha1 scheme); MD5 and non-conforming PSS parameters stay rejected |
@@ -216,11 +217,13 @@ Chromium `140.0.7339.185`).
 In addition to the toggles above, `"chrome"`/`"custom"` modes enforce two
 checks the legacy path does not have: the leaf must carry a keyUsage
 extension WITH the digitalSignature bit when it carries keyUsage at all
-(`missing-digital-signature` — BoringSSL enforces the same on every TLS 1.3
-leaf, ssl/tls13_both.cc "TLS 1.3 always uses certificate keys for signing"),
-and a public key below the strength floor fails with `weak-key` (RSA modulus
-≥ `minimumRsaKeyBits`; ECDSA restricted to P-256/P-384/P-521 — the anchor is
-checked like any other certificate).
+(`missing-digital-signature`, thrown as `TlsLeafKeyUsageError` — BoringSSL
+enforces the same on every TLS 1.3 leaf, ssl/tls13_both.cc "TLS 1.3 always
+uses certificate keys for signing thus the correct keyUsage is enforced", and
+sends fatal `illegal_parameter` (47), which this client forwards instead of
+the default `bad_certificate`), and a public key below the strength floor
+fails with `weak-key` (RSA modulus ≥ `minimumRsaKeyBits`; ECDSA restricted to
+P-256/P-384/P-521 — the anchor is checked like any other certificate).
 
 ### Hostname matching (`"chrome"`/`"custom"` modes)
 

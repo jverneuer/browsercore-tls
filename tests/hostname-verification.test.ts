@@ -142,6 +142,19 @@ describe("Chromium matcher — IP-literal hosts", () => {
         expect(validateHostnameChrome(certWith(["1.2.3.4", "*.0.2.3"]), "1.2.3.4")).toBe(false);
     });
 
+    it("never matches across address families even with a coinciding byte prefix", () => {
+        // A 16-byte IPv6 SAN whose first four bytes equal the IPv4 host's
+        // bytes must NOT match: families are compared by length first
+        // (Chromium compares cert_san_ip_addrs — a std::string of 4 or 16
+        // bytes — against the host_info.address span of the reference's
+        // family). Pinning this catches the mutation that drops the length
+        // check and compares only the reference's byte count.
+        const v6SanWithV4Prefix = new Uint8Array([192, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        expect(validateHostnameChrome(certWith([]), "192.0.2.5", { ipAddresses: [v6SanWithV4Prefix] })).toBe(false);
+        // And the reverse family direction: a 4-byte SAN never matches a v6 host.
+        expect(validateHostnameChrome(certWith([]), "::192.0.2.5", { ipAddresses: [new Uint8Array([192, 0, 2, 5])] })).toBe(false);
+    });
+
     it("matches IPv6 literals against the 16-byte SAN form", () => {
         expect(validateHostnameChrome(certWith([]), "::", { ipAddresses: [new Uint8Array(16)] })).toBe(true);
         expect(validateHostnameChrome(certWith([]), "2001:DB8::1", { ipAddresses: [parseIpLiteral("2001:db8::1")!] })).toBe(true);

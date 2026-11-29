@@ -26,7 +26,7 @@
 // maintaining a local mirror, and every import site (barrel, tests, consumers)
 // keeps its import path through this module.
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
-import { TlsHandshakeError, TlsMalformedExtensionError, TlsCertificateError, ensureTlsError, type CertificateFailureReason } from "../errors.js";
+import { TlsHandshakeError, TlsMalformedExtensionError, TlsCertificateError, TlsLeafKeyUsageError, ensureTlsError, type CertificateFailureReason } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
 import { validateHostname, validateHostnameChrome } from "./hostname.js";
 import type { ResolvedCertificatePolicy } from "./certificate-policy.js";
@@ -460,14 +460,16 @@ export function verifyChain(
         // 1. Hostname validation against the leaf — FIRST: it is the cheap,
         //    always-applicable check and names the failure the caller cares
         //    about most. chrome/custom use the Chromium-parity matcher; the
-        //    legacy path keeps the RFC 6125 matcher with CommonName fallback.
-        if (policy === undefined || policy.verifyHostname) {
-            const matched = policy === undefined
-                ? validateHostname(chain.leaf, hostname)
-                : validateHostnameChrome(chain.leaf, hostname, {
+        //    legacy path keeps the RFC 6125 matcher, its CommonName fallback
+        //    driven by the resolved policy's flag (always true there).
+        const isMode = policy !== undefined && (policy.mode === "chrome" || policy.mode === "custom");
+        if (policy === undefined || !isMode || policy.verifyHostname) {
+            const matched = isMode
+                ? validateHostnameChrome(chain.leaf, hostname, {
                     ipAddresses: chain.leaf.sanNames?.ipAddresses,
-                    allowCommonNameFallback: policy.allowCommonNameFallback,
-                });
+                    allowCommonNameFallback: policy?.allowCommonNameFallback ?? false,
+                })
+                : validateHostname(chain.leaf, hostname, policy?.allowCommonNameFallback ?? true);
             if (!matched) {
                 throw new TlsCertificateError(
                     "hostname-mismatch",
@@ -514,15 +516,17 @@ export function verifyChain(
             }
         }
 
-        if (policy !== undefined) {
+        if (isMode) {
             // 3b. Leaf keyUsage digitalSignature (BoringSSL ssl/tls13_both.cc
             //     :206-213 at the pin: "TLS 1.3 always uses certificate keys
             //     for signing thus the correct keyUsage is enforced"). A
             //     MISSING keyUsage extension is unrestricted (RFC 5280) and
             //     accepted — only present-without-the-bit rejects.
             if (chain.leaf.keyUsagePresent && !chain.leaf.keyUsageDigitalSignature) {
-                throw new TlsCertificateError(
-                    "missing-digital-signature",
+                // Typed alert: BoringSSL sends fatal illegal_parameter (47) for
+                // this fault (ssl/tls13_both.cc:206-213 at the pin), not the
+                // default bad_certificate for certificate-phase failures.
+                throw new TlsLeafKeyUsageError(
                     `leaf certificate (issuer DN "${chain.leaf.issuer}") carries a keyUsage extension ` +
                         "without the digitalSignature bit: TLS 1.3 uses certificate keys for signing",
                 );
@@ -565,6 +569,9 @@ export function verifyChain(
         //    candidate path (validity, CA flags, path length) so backtracking
         //    can skip routes that would fail a check — the returned path is
         //    the first fully valid one, never verify a pair twice.
+        // The builder policy is mapped for EVERY mode (legacy values are the
+        // old behaviour: tolerance 0, cap 8, all toggles on, minimumRsaKeyBits
+        // 0 = the key-strength check disabled — the legacy path has none).
         const built = buildCertificatePath(
             chain,
             effectiveAnchors,
@@ -587,7 +594,7 @@ export function verifyChain(
             // a no-issuer failure whose deepest certificate is self-signed is
             // a chain rooted in an authority the caller never supplied.
             const reason: CertificateFailureReason =
-                policy !== undefined
+                isMode
                 && built.reason === "no-issuer"
                 && built.certificate.selfSigned
                     ? "untrusted-root"

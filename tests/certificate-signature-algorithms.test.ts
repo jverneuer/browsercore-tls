@@ -345,8 +345,13 @@ describe("parseCertificate — signature algorithm rejections", () => {
         { name: "Ed25519 with parameters (RFC 8410 requires absent)", sigAlg: ed25519Alg(wrapNull()), reason: "unknown", oid: OID_ED25519 },
         { name: "PSS with the whole parameters SEQUENCE absent", sigAlg: rsaAlg(OID_RSA_PSS), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS with non-SEQUENCE parameters", sigAlg: wrapSequenceOf(wrapOid(OID_RSA_PSS), wrapNull()), reason: "pss-parameters", oid: OID_RSA_PSS },
-        { name: "PSS hash SHA-1 explicit", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ hashOid: OID_SHA1_DIGEST, saltLength: 20 })), reason: "sha1", oid: OID_RSA_PSS },
-        { name: "PSS hashAlgorithm absent (RFC 4055 default is SHA-1)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ omitHash: true, saltLength: 20 })), reason: "sha1", oid: OID_RSA_PSS },
+        // BoringSSL ParseRsaPss (pki/signature_algorithm.cc:232-281) treats the
+        // three parameter fields as REQUIRED and supports only the RFC 8446
+        // SHA-256/384/512 combinations — a SHA-1 PSS encoding is a PARAMETER
+        // failure, never a weak-SHA-1 verdict, so allowSha1Signatures cannot
+        // relax it.
+        { name: "PSS hash SHA-1 explicit", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ hashOid: OID_SHA1_DIGEST, saltLength: 20 })), reason: "pss-parameters", oid: OID_RSA_PSS },
+        { name: "PSS hashAlgorithm absent (RFC 4055 default SHA-1 unsupported)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ omitHash: true, saltLength: 20 })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS hash not in {SHA-256,384,512} (SHA-224)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ hashOid: OID_SHA224_DIGEST, mgf1DigestOid: OID_SHA224_DIGEST, saltLength: 28 })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS MGF1 with a different hash than hashAlgorithm", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ hashOid: OID_SHA256_DIGEST, mgf1DigestOid: OID_SHA384_DIGEST, saltLength: 32 })), reason: "pss-parameters", oid: OID_RSA_PSS },
         { name: "PSS maskGenAlgorithm absent (RFC 4055 default MGF1-SHA1 never matches)", sigAlg: rsaAlg(OID_RSA_PSS, pssParams({ omitMgf1: true, saltLength: 32 })), reason: "pss-parameters", oid: OID_RSA_PSS },

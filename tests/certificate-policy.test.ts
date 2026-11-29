@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { validateCertificateChainForPolicy } from "../src/connection/handshake-messages.js";
 import { resolveCertificatePolicy } from "../src/certificates/certificate-policy.js";
 import { pemToDer } from "../src/certificates/pem.js";
+import { parseSignatureAlgorithm } from "../src/certificates/signature-algorithm.js";
 import { TlsOptionsError } from "../src/errors.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
@@ -87,6 +88,13 @@ describe("key-size minimums (RSA floor 1024 — Chrome's kMinRsaModulusLengthBit
         ).toThrow(TlsOptionsError);
     });
 
+    it("custom mode's DEFAULT policy (no minimumRsaKeyBits field) still enforces the 1024 floor", async () => {
+        const body = certMessageBody([fixtureDer("weak-rsa-512", "leaf.pem")]);
+        const anchors = [fixtureDer("weak-rsa-512", "ca.pem")];
+        await expectReason({ certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: {} }, body, "weak-key");
+        await expectReason({ certificateVerification: "custom", trustAnchors: anchors }, body, "weak-key");
+    });
+
     it("RSA-1024 leaf passes the default floor and fails a raised minimum (both ends of the flag)", async () => {
         const body = certMessageBody([fixtureDer("weak-rsa-1024", "leaf.pem")]);
         const anchors = [fixtureDer("weak-rsa-1024", "ca.pem")];
@@ -96,6 +104,26 @@ describe("key-size minimums (RSA floor 1024 — Chrome's kMinRsaModulusLengthBit
             body,
             "weak-key",
         ); // raised rejects
+    });
+});
+
+describe("ECDSA curve floor (P-256/P-384/P-521 accepted — Chrome's IsAcceptableCurveForEcdsa)", () => {
+    it("a P-521 chain is accepted in chrome mode (the curve set's largest accepted arm)", async () => {
+        const body = certMessageBody([
+            fixtureDer("ecdsa-p521", "chain-leaf.pem"),
+            fixtureDer("ecdsa-p521", "intermediate.pem"),
+        ]);
+        const anchors = [fixtureDer("ecdsa-p521", "ca.pem")];
+        await validate({ certificateVerification: "chrome", trustAnchors: anchors }, body);
+    });
+
+    it("a P-384 chain is accepted in chrome mode", async () => {
+        const body = certMessageBody([
+            fixtureDer("ecdsa-p384", "chain-leaf.pem"),
+            fixtureDer("ecdsa-p384", "intermediate.pem"),
+        ]);
+        const anchors = [fixtureDer("ecdsa-p384", "ca.pem")];
+        await validate({ certificateVerification: "chrome", trustAnchors: anchors }, body);
     });
 });
 
@@ -134,6 +162,20 @@ describe("self-signed leaf / untrusted root classification", () => {
         );
     });
 
+    it("a chain whose DEAD END is a non-self-signed certificate stays no-issuer (not untrusted-root)", async () => {
+        // cross-signed leaf + intermediate + subroot-cross: nothing above the
+        // sub-root (which is NOT self-signed in the sent variant), so the
+        // deepest failure is a missing issuer for a NON-self-signed
+        // certificate — the classification must keep the plain reason.
+        const body = certMessageBody([
+            fixtureDer("cross-signed", "leaf.pem"),
+            fixtureDer("cross-signed", "intermediate.pem"),
+            fixtureDer("cross-signed", "subroot-cross.pem"),
+        ]);
+        const anchors = [fixtureDer("unrelated-ca", "ca.pem")];
+        await expectReason({ certificateVerification: "chrome", trustAnchors: anchors }, body, "no-issuer");
+    });
+
     it("a leaf whose SELF-SIGNED certificate IS the anchor pins by identity (not self-signed)", async () => {
         const body = certMessageBody([fixtureDer("pinned", "cert.pem")]);
         await validate({ certificateVerification: "chrome", trustAnchors: [fixtureDer("pinned", "cert.pem")] }, body);
@@ -152,6 +194,33 @@ describe("signature-algorithm sweep (SHA-1 rejected — Chromium DigestPolicy::k
             { certificateVerification: "custom", trustAnchors: anchors, certificatePolicy: { allowSha1Signatures: true } },
             body,
         );
+    });
+
+    it("allowSha1Signatures does NOT relax a SHA-1 RSASSA-PSS encoding (a parameter failure per BoringSSL)", () => {
+        // BoringSSL ParseRsaPss (pki/signature_algorithm.cc:232-281) requires
+        // hashAlgorithm/maskGenAlgorithm/saltLength present and supports only
+        // the RFC 8446 SHA-256/384/512 combinations — a SHA-1 PSS encoding
+        // parses to reason "pss-parameters", which the sweep's
+        // `reason === "sha1"` condition can never match.
+        const oidRsaPss = derOid("1.2.840.113549.1.1.10");
+        const algorithm = (elements: Uint8Array): Uint8Array => {
+            // AlgorithmIdentifier { OID id-RSASSA-PSS, params = elements }.
+            const content = new Uint8Array([...oidRsaPss, ...new Uint8Array([0xa4, elements.length]), ...new Uint8Array(elements)]);
+            return derTagged(0x30, content);
+        };
+        const oidSha1 = derOid("1.3.14.3.2.26");
+        const wrap = (tag: number, content: Uint8Array): Uint8Array => derTagged(tag, content);
+        const sha1HashAlg = wrap(0xa0, derTagged(0x30, new Uint8Array([...oidSha1])));
+        const mgf1Sha1 = wrap(0xa1, derTagged(0x30, new Uint8Array([...derOid("1.2.840.113549.1.1.8"), ...derTagged(0x30, new Uint8Array([...oidSha1]))])));
+        const salt = wrap(0xa2, new Uint8Array([0x02, 0x01, 20]));
+        // Explicit SHA-1 parameter set (all three fields present).
+        expect(parseSignatureAlgorithm(algorithm(new Uint8Array([...sha1HashAlg, ...mgf1Sha1, ...salt])), 0)).toEqual({
+            kind: "rejected", reason: "pss-parameters", oid: "1.2.840.113549.1.1.10",
+        });
+        // The RFC 4055 default encoding (fields omitted — defaults to SHA-1).
+        expect(parseSignatureAlgorithm(algorithm(new Uint8Array([])), 0)).toEqual({
+            kind: "rejected", reason: "pss-parameters", oid: "1.2.840.113549.1.1.10",
+        });
     });
 
     it("allowSha1Signatures does NOT relax MD5 (never acceptable — not in the digest switch)", async () => {
@@ -303,6 +372,32 @@ describe("hostname switch (custom-only verifyHostname: false)", () => {
         );
     });
 });
+
+/** Minimal DER helpers for the synthetic-algorithm pins below. */
+function derTagged(tag: number, content: Uint8Array): Uint8Array {
+    const len = content.length < 0x80
+        ? new Uint8Array([content.length])
+        : new Uint8Array([0x81, content.length]);
+    return new Uint8Array([tag, ...len, ...content]);
+}
+function derOid(dotted: string): Uint8Array {
+    const arcs = dotted.split(".").map((a) => Number.parseInt(a, 10));
+    const out: number[] = [arcs[0]! * 40 + arcs[1]!];
+    for (const arc of arcs.slice(2)) {
+        if (arc === 0) {
+            out.push(0);
+            continue;
+        }
+        let value = arc;
+        const bytes: number[] = [];
+        while (value > 0) {
+            bytes.unshift((value & 0x7f) | (bytes.length === 0 ? 0 : 0x80));
+            value >>= 7;
+        }
+        out.push(...bytes);
+    }
+    return derTagged(0x06, new Uint8Array(out));
+}
 
 // ---------------------------------------------------------------------------
 // Mutation table — flip one field per row, assert the verdict changes. A flag
