@@ -308,11 +308,11 @@ describe("TLS 1.2 handshake driver against the independent sim", () => {
         expect(sim.result().clientFinishedVerified).toBe(true);
     });
 
-    it("rejects a server ChangeCipherSpec payload other than the single 0x01 byte", async () => {
+    it("rejects a server ChangeCipherSpec payload other than the single 0x01 byte with illegal_parameter (ssl/s3_pkt.cc:305-309)", async () => {
         const error = await drive({ changeCipherSpecByte: 0x02 }).catch((e: unknown) => e);
-        expect(error).toBeInstanceOf(TlsHandshakeError);
-        expect((error as TlsHandshakeError).phase).toBe("finished");
-        expect((error as TlsHandshakeError).cause?.message).toContain("0x01");
+        expect(error).toBeInstanceOf(Tls12IllegalParameterError);
+        expect((error as Tls12IllegalParameterError).cause?.message).toContain("BAD_CHANGE_CIPHER_SPEC");
+        expect((error as Tls12IllegalParameterError).cause?.message).toContain("0x01");
     });
 
     it("rejects a plaintext alert record where the server ChangeCipherSpec was expected", async () => {

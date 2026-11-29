@@ -412,7 +412,7 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p256", scheme: "ecdsa_secp256r1_sha256", certificateVerify: true, serverKeyExchange: true, certificate: true },
     { key: "ec-p256", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p256", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: true, certificate: true },
-    { key: "ec-p256", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: true, certificate: false },
+    { key: "ec-p256", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -425,7 +425,7 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p384", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p384", scheme: "ecdsa_secp384r1_sha384", certificateVerify: true, serverKeyExchange: true, certificate: true },
     { key: "ec-p384", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: true, certificate: true },
-    { key: "ec-p384", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: true, certificate: false },
+    { key: "ec-p384", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -438,7 +438,7 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p521", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p521", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "ec-p521", scheme: "ecdsa_secp521r1_sha512", certificateVerify: true, serverKeyExchange: true, certificate: true },
-    { key: "ec-p521", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: true, certificate: false },
+    { key: "ec-p521", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -448,7 +448,9 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p521", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     // ---- Ed25519 ----
-    { key: "ed25519", scheme: "ed25519", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    { key: "ed25519", scheme: "ed25519", certificateVerify: true, serverKeyExchange: false,
+      // ED25519 is absent from kVerifySignatureAlgorithms (ssl/extensions.cc:277-294) — a default BoringSSL client rejects an Ed25519-signed TLS 1.2 SKE.
+      certificate: true },
     { key: "ed25519", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -771,6 +773,8 @@ describe("peerHandshakeSignatureSchemeAcceptable: offered list AND key compatibi
                 offeredSchemes: offered,
             }),
         ).toBe(true);
+        // TLS 1.2 SKE: now FALSE — ED25519 is absent from
+        // kVerifySignatureAlgorithms (ssl/extensions.cc:277-294).
         expect(
             peerHandshakeSignatureSchemeAcceptable({
                 peerKey: MATRIX_KEYS.ed25519,
@@ -778,7 +782,7 @@ describe("peerHandshakeSignatureSchemeAcceptable: offered list AND key compatibi
                 context: "server-key-exchange",
                 offeredSchemes: offered,
             }),
-        ).toBe(true);
+        ).toBe(false);
     });
 
     it("an offered list WITHOUT ecdsa_secp521r1_sha512 rejects it even for a P-521 key", () => {

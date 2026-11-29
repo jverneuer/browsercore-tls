@@ -568,7 +568,7 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 - ServerKeyExchange signatures verified against the certificate key with the
   offered-scheme gate (BoringSSL `tls12_check_peer_sigalg`); SHA-1
   ServerKeyExchange signatures are accepted as a last resort (BoringSSL's
-  default verify list ends with them, ssl/extensions.cc:305-318) while SHA-1
+  default verify list ends with them, ssl/extensions.cc:277-294) while SHA-1
   certificate signatures stay rejected.
 - The downgrade sentinel (RFC 8446 §4.1.3), the empty client `Certificate`
   reply when the server requests a client certificate (BoringSSL

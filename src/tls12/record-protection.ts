@@ -313,7 +313,7 @@ const TLS12_MAX_ENCRYPTED_LENGTH = 16_704 as const;
  *
  * - version: a protected record carries exactly the negotiated version
  *   0x0303; a mismatch is WRONG_VERSION_NUMBER + protocol_version
- *   (ssl/tls_record.cc:108-120 — while the null cipher is installed only the
+ *   (ssl/tls_record.cc:117-125 — while the null cipher is installed only the
  *   version MAJOR byte is checked, so version-negotiation failure alerts
  *   remain decodable before the keys change, exactly as here: this guard runs
  *   only once the keys are active).
@@ -327,16 +327,27 @@ const TLS12_MAX_ENCRYPTED_LENGTH = 16_704 as const;
 export function assertTls12IncomingRecord(
     phase: HandshakePhase,
     raw: Uint8Array,
-    onVersion?: (versionWire: number) => void,
+    options: { readonly strictVersion?: boolean } = {},
 ): void {
     const version = raw[1] === undefined || raw[2] === undefined ? 0 : (raw[1] << 8) | raw[2];
-    if (version !== TLS12_RECORD_VERSION) {
-        // BoringSSL: SSL_R_WRONG_VERSION_NUMBER + SSL_AD_PROTOCOL_VERSION
-        // (ssl/tls_record.cc:117-120). The Tls12ProtocolVersionError class
-        // routes protocol_version by type.
+    // Version check (ssl/tls_record.cc:117-125): with keys active a protected
+    // record carries EXACTLY 0x0303; while the null cipher is installed only
+    // the version MAJOR byte is checked — "Enforcing beyond that can prevent
+    // decoding version negotiation failure alerts" (the comment BoringSSL
+    // attaches to the same branch). The plaintext server flight and the
+    // ChangeCipherSpec arrive under the null cipher → major byte only;
+    // protected records → strict.
+    if (options.strictVersion === true) {
+        if (version !== TLS12_RECORD_VERSION) {
+            throw new Tls12ProtocolVersionError(
+                version,
+                `TLS 1.2 protected record version must be 0x0303, got 0x${version.toString(16).padStart(4, "0")} (BoringSSL SSL_R_WRONG_VERSION_NUMBER, ssl/tls_record.cc:117-125)`,
+            );
+        }
+    } else if ((version >> 8) !== 0x03) {
         throw new Tls12ProtocolVersionError(
             version,
-            `TLS 1.2 protected record version must be 0x0303, got 0x${version.toString(16).padStart(4, "0")} (BoringSSL SSL_R_WRONG_VERSION_NUMBER, ssl/tls_record.cc:117-120)`,
+            `TLS 1.2 record version major byte must be 3, got 0x${version.toString(16).padStart(4, "0")} (BoringSSL ssl/tls_record.cc:117-125, null-cipher branch)`,
         );
     }
     const length = raw[3] === undefined || raw[4] === undefined ? 0 : (raw[3] << 8) | raw[4];
@@ -346,7 +357,6 @@ export function assertTls12IncomingRecord(
             `TLS 1.2 ciphertext fragment length ${length} exceeds the SSL3_RT_MAX_ENCRYPTED_LENGTH maximum of ${TLS12_MAX_ENCRYPTED_LENGTH} (BoringSSL SSL_R_ENCRYPTED_LENGTH_TOO_LONG, ssl/tls_record.cc:134-136)`,
         );
     }
-    void onVersion;
 }
 
 /**

@@ -498,7 +498,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 throw cause;
             }
             // The BoringSSL open-side guards run BEFORE decryption: the
-            // version check (ssl/tls_record.cc:108-120 — a protected record
+            // version check (ssl/tls_record.cc:117-125 — a protected record
             // carries exactly 0x0303; mismatch → protocol_version) and the
             // ciphertext limit (:134-136 — over SSL3_RT_MAX_ENCRYPTED_LENGTH →
             // record_overflow; defense-in-depth behind readHeaderBytes' own
@@ -573,6 +573,19 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                     throw new TlsHandshakeError("application", {
                         cause: new Error("protected handshake record truncated in the TLS 1.2 session"),
                     });
+                }
+                if (typeByte === 0) {
+                    // A post-handshake HelloRequest is renegotiation:
+                    // BoringSSL answers fatal no_renegotiation
+                    // (ssl_lib.cc:773-797, SSL3_AD_NO_RENEGOTIATION 100).
+                    const renegotiationError = new TlsHandshakeError("application", {
+                        cause: new Error("server sent a post-handshake HelloRequest — renegotiation is not supported (BoringSSL SSL3_AD_NO_RENEGOTIATION, ssl_lib.cc:773-797)"),
+                    });
+                    const mappedRenegotiation = ensureTlsError(renegotiationError);
+                    // eslint-disable-next-line no-await-in-loop
+                    await this.sendAlert("fatal", AlertDescription.NO_RENEGOTIATION);
+                    this.transition({ state: "closed", reason: { kind: "error", error: mappedRenegotiation } });
+                    throw renegotiationError;
                 }
                 if (typeByte !== 4) {
                     throw new TlsHandshakeError("application", {

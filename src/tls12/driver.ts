@@ -11,11 +11,11 @@
  *   certificate_status_expected, and even then the server may "change its
  *   mind", do_read_certificate_status] → ServerKeyExchange (REQUIRED for the
  *   ECDHE suites — `ssl_cipher_requires_server_key_exchange` is true exactly
- *   for SSL_kECDHE, ssl/ssl_cipher.cc:1159-1163, so a flight that moves on
+ *   for SSL_kECDHE, ssl/ssl_cipher.cc:1157-1161, so a flight that moves on
  *   without one aborts unexpected_message, ssl/handshake_client.cc:1073-1081)
  *   → [CertificateRequest] → ServerHelloDone, which must END the flight —
  *   buffered excess data aborts unexpected_message (SSL_R_EXCESS_HANDSHAKE_DATA,
- *   ssl/handshake_client.cc:1236-1241).
+ *   ssl/handshake_client.cc:1232-1238).
  * - client flight: Certificate (ALWAYS when a CertificateRequest arrived —
  *   `ssl_send_tls12_certificate` with no credential writes exactly the
  *   u24-list-length-0 message, ssl/handshake.cc:463-486; omitted entirely
@@ -50,7 +50,7 @@
  */
 
 import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
-import { Tls12BadRecordMacError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
+import { Tls12BadRecordMacError, Tls12IllegalParameterError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
 import { validateParsedCertificateChain, type Certificate } from "../connection/handshake-messages.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
 import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage } from "./messages.js";
@@ -218,10 +218,13 @@ function transcriptHash(transcript: readonly Uint8Array[], hash: HashId, provide
     return hash === "SHA-384" ? provider.sha384(blob) : provider.sha256(blob);
 }
 
-/** The two dispositions of a parsed alert fragment: close or abort-with-error. */
-type ParsedAlert = { readonly close: true } | { readonly close: false; readonly error: TlsHandshakeError };
+/** The three dispositions of a parsed alert fragment. */
+type ParsedAlert =
+    | { readonly close: true }
+    | { readonly close: false; readonly warning: true }
+    | { readonly close: false; readonly warning: false; readonly error: TlsHandshakeError };
 
-/** Parse a two-byte plaintext alert fragment into the shared close/error shape. */
+/** Parse a two-byte plaintext alert fragment into the close/warning/fatal shape. */
 function parseAlertFragment(phase: HandshakePhase, fragment: Uint8Array): ParsedAlert {
     const level = fragment[0];
     const description = fragment[1];
@@ -230,15 +233,22 @@ function parseAlertFragment(phase: HandshakePhase, fragment: Uint8Array): Parsed
     }
     const names: Record<number, string> = {
         0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac",
-        40: "handshake_failure", 41: "bad_certificate", 47: "illegal_parameter",
-        50: "decode_error", 51: "decrypt_error", 70: "protocol_version",
-        80: "internal_error", 112: "unrecognized_name",
+        40: "handshake_failure", 41: "no_certificate", 42: "bad_certificate",
+        47: "illegal_parameter", 50: "decode_error", 51: "decrypt_error",
+        70: "protocol_version", 80: "internal_error", 100: "no_renegotiation",
+        112: "unrecognized_name",
     };
     const name = description === undefined ? "unknown" : (names[description] ?? `unknown(${description})`);
+    if (level === 1) {
+        // A warning other than close_notify: BoringSSL tolerates up to 4
+        // consecutive ones and continues (ssl/tls_record.cc:43-45, :475-481).
+        return { close: false, warning: true };
+    }
     return {
         close: false,
+        warning: false,
         error: new TlsHandshakeError(phase, {
-            cause: new Error(`server sent TLS Alert: ${level === 2 ? "fatal" : `level=${level ?? "?"}`} ${name} (${description ?? "?"})`),
+            cause: new Error(`server sent TLS Alert: fatal ${name} (${description ?? "?"})`),
         }),
     };
 }
@@ -257,6 +267,19 @@ class PlaintextFlightReader {
     private readBuffer: Uint8Array;
     /** The flight position the reader is at (names errors and alerts). */
     private phase: HandshakePhase = "server_hello";
+    /**
+     * Consecutive no-progress records seen (empty handshake fragments, below
+     * 4 bytes of message): BoringSSL tolerates 32 and then answers
+     * unexpected_message — "we're reading only empty records" guard
+     * (ssl/tls_record.cc:30-40 kMaxEmptyRecords).
+     */
+    private emptyRecords = 0;
+    /**
+     * Consecutive warning alerts OTHER than close_notify: BoringSSL
+     * tolerates 4 (kMaxWarningAlerts, ssl/tls_record.cc:43-45) and answers
+     * the 5th with unexpected_message (:475-481).
+     */
+    private warningAlerts = 0;
 
     constructor(
         private readonly transport: ByteStream,
@@ -276,6 +299,9 @@ class PlaintextFlightReader {
         // ssl/tls_record.cc: the version check applies once keys are active,
         // the ciphertext limit always — both before any decryption
         // (assertTls12IncomingRecord holds the citations).
+        // Null cipher is still installed: major-byte version check only
+        // (ssl/tls_record.cc:117-125 null-cipher branch — strict enforcement
+        // here would make version-negotiation failure alerts undecodable).
         assertTls12IncomingRecord(this.phase, header.raw);
         return readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
     }
@@ -305,6 +331,16 @@ class PlaintextFlightReader {
             this.pending = undefined;
             return message;
         }
+        // Serve any COMPLETE message already sitting in the reassembly buffer
+        // before reading another record — one record may carry several
+        // handshake messages (RFC 5246 §6.2.1 allows coalescing; BoringSSL's
+        // tls_get_message serves hs->s3->hs_buf the same way,
+        // ssl/handshake.cc / s3_both.cc). Reading first would leave the
+        // buffered second message stranded forever and stall the handshake.
+        const bufferedMessage = this.popCompleteMessage();
+        if (bufferedMessage !== undefined) {
+            return bufferedMessage;
+        }
         for (;;) {
             // Sequential by necessity: each record read consumes a prefix of
             // readBuffer and the loop decides on the record type just read,
@@ -313,7 +349,32 @@ class PlaintextFlightReader {
             const record = await this.readTls12Record();
             this.readBuffer = record.readBuffer;
             if (record.type === ContentType.HANDSHAKE) {
+                if (record.fragment.length === 0) {
+                    // An empty handshake record makes no progress; 32 in a row
+                    // is a hostile peer (ssl/tls_record.cc:30-40).
+                    this.emptyRecords += 1;
+                    if (this.emptyRecords > 32) {
+                        throw new Tls12UnexpectedMessageError(
+                            this.phase,
+                            `${this.emptyRecords} consecutive empty handshake records (BoringSSL kMaxEmptyRecords, ssl/tls_record.cc:30-40)`,
+                        );
+                    }
+                    continue;
+                }
+                this.emptyRecords = 0;
                 this.buffered = concatBytes(this.buffered, record.fragment);
+                // A single handshake message must not exceed the 102 400-byte
+                // reassembly budget main's TLS 1.3 reassembler applies
+                // (declared length above the budget → illegal_parameter BEFORE
+                // buffering, the same fail shape).
+                const declaredLength = this.peekMessageLength();
+                if (declaredLength !== undefined && declaredLength > 102_400) {
+                    throw new Tls12UnexpectedMessageError(
+                        this.phase,
+                        `handshake message declares ${declaredLength} bytes, above the 102 400-byte reassembly budget (illegal_parameter)`,
+                        declaredLength,
+                    );
+                }
                 const message = this.popCompleteMessage();
                 if (message !== undefined) {
                     return message;
@@ -327,6 +388,21 @@ class PlaintextFlightReader {
                         cause: new Error("server sent close_notify during the TLS 1.2 handshake"),
                     });
                 }
+                if (parsed.warning) {
+                    // BoringSSL tolerates up to 4 consecutive warning alerts
+                    // other than close_notify and continues
+                    // (ssl/tls_record.cc:43-45, :475-481); the 5th answers
+                    // unexpected_message.
+                    this.warningAlerts += 1;
+                    if (this.warningAlerts > 4) {
+                        throw new Tls12UnexpectedMessageError(
+                            this.phase,
+                            `${this.warningAlerts} consecutive warning alerts (BoringSSL kMaxWarningAlerts, ssl/tls_record.cc:43-45)`,
+                        );
+                    }
+                    continue;
+                }
+                this.warningAlerts = 0;
                 throw parsed.error;
             }
             throw new Tls12UnexpectedMessageError(
@@ -335,6 +411,20 @@ class PlaintextFlightReader {
                 record.type,
             );
         }
+    }
+
+    /** The declared length of the next buffered message, if its header is present. */
+    private peekMessageLength(): number | undefined {
+        if (this.buffered.length < 4) {
+            return undefined;
+        }
+        const b1 = this.buffered[1];
+        const b2 = this.buffered[2];
+        const b3 = this.buffered[3];
+        if (b1 === undefined || b2 === undefined || b3 === undefined) {
+            return undefined;
+        }
+        return (b1 << 16) | (b2 << 8) | b3;
     }
 
     /** Pop one complete message off the buffered fragments, if a full one is present. */
@@ -461,8 +551,17 @@ async function readProtectedRecord(
     onDebug: ((msg: string) => void) | undefined,
 ): Promise<{ type: ContentType; plaintext: Uint8Array; readBuffer: Uint8Array }> {
     const header = await readHeaderBytes(readBuffer, transport, onDebug);
-    assertTls12IncomingRecord("finished", header.raw);
+    // Keys are active: the strict 0x0303 check applies (ssl/tls_record.cc:117-125).
+    assertTls12IncomingRecord("finished", header.raw, { strictVersion: true });
     const record = await readRawRecord(header.readBuffer, transport, header, onDebug);
+    // Read-sequence exhaustion: BoringSSL refuses the record with
+    // ERR_R_OVERFLOW + internal_error (ssl/tls_record.cc:177-181).
+    if (session.serverReadSeq === 0xffff_ffff_ffff_ffffn) {
+        throw new Tls12BadRecordMacError(
+            "finished",
+            "TLS 1.2 read sequence number exhausted (2^64-1) — BoringSSL ERR_R_OVERFLOW + internal_error, ssl/tls_record.cc:177-181",
+        );
+    }
     let plaintext: Uint8Array;
     try {
         plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
@@ -516,6 +615,12 @@ async function readServerFinished(
                 throw new TlsHandshakeError("finished", {
                     cause: new Error("server sent close_notify instead of its Finished"),
                 });
+            }
+            if (parsed.warning) {
+                // Protected warning alerts do not terminate the handshake
+                // (BoringSSL tolerates them, ssl/tls_record.cc:475-481);
+                // keep reading for the Finished.
+                continue;
             }
             throw parsed.error;
         }
@@ -669,7 +774,7 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
     if (reader.bufferedBytes().length > 0) {
         // The ServerHelloDone ends the server flight; BoringSSL answers
         // buffered excess data with SSL_R_EXCESS_HANDSHAKE_DATA +
-        // unexpected_message (ssl/handshake_client.cc:1236-1241).
+        // unexpected_message (ssl/handshake_client.cc:1232-1238).
         throw new Tls12UnexpectedMessageError(
             "server_hello_done",
             `${reader.bufferedBytes().length} excess handshake bytes after ServerHelloDone (BoringSSL SSL_R_EXCESS_HANDSHAKE_DATA)`,
@@ -759,6 +864,7 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
 
     input.setPhase("finished");
     const ccsHeader = await readHeaderBytes(reader.currentBuffer(), transport, onDebug);
+    // The CCS record arrives under the null cipher: major-byte check only.
     assertTls12IncomingRecord("finished", ccsHeader.raw);
     const ccs = await readRawRecord(ccsHeader.readBuffer, transport, ccsHeader, onDebug);
     if (ccs.type !== ContentType.CHANGE_CIPHER_SPEC) {
@@ -769,11 +875,13 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
         );
     }
     // RFC 5246 §7.1: the ChangeCipherSpec protocol carries exactly one byte,
-    // value 1 (BoringSSL rejects anything else as a bad ChangeCipherSpec).
+    // value 1. BoringSSL rejects anything else with
+    // SSL_R_BAD_CHANGE_CIPHER_SPEC + illegal_parameter
+    // (ssl/s3_pkt.cc:305-309) — illegal_parameter, not decrypt_error.
     if (ccs.fragment.length !== 1 || ccs.fragment[0] !== 0x01) {
-        throw new TlsHandshakeError("finished", {
-            cause: new Error(`server ChangeCipherSpec record must be the single byte 0x01, got ${ccs.fragment.length} bytes`),
-        });
+        throw new Tls12IllegalParameterError(
+            `server ChangeCipherSpec record must be the single byte 0x01, got ${ccs.fragment.length} bytes (BoringSSL SSL_R_BAD_CHANGE_CIPHER_SPEC, ssl/s3_pkt.cc:305-309)`,
+        );
     }
 
     // Server Finished: the first protected record(s), opened with the server

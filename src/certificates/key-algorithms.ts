@@ -404,16 +404,19 @@ function rsaModulusBytes(spki: Uint8Array, key: Tlv): number {
  *   scopes the rsa_pkcs1_* schemes to exactly this; in this package the
  *   certificate's signature OID is mapped by signature-algorithm.ts).
  *
- * SHA-1 POLICY: ecdsa_sha1 and rsa_pkcs1_sha1 are allowed in ONE context —
- * the TLS 1.2 server-key-exchange (BoringSSL's default verify list ends with
- * them under "If the peer supports nothing else, sign with SHA-1",
- * ssl/extensions.cc:305-318, and the table marks both tls12_ok=true,
- * ssl/ssl_privkey.cc:56-60). They stay ABSENT from the certificate cell (the
- * certificate-signature sweep rejects SHA-1 chains outright, matching the
- * package's certificate parser and Chrome's verify_signed_data) and from the
- * certificate-verify cell (RFC 8446 §4.2.3 has no TLS 1.3 SHA-1 schemes).
- * ecdsa_sha1 is also absent from the RSA rows and vice versa: the scheme's
- * key type must match the certificate key.
+ * SHA-1 POLICY: exactly one SHA-1 scheme is allowed in ONE context —
+ * rsa_pkcs1_sha1 for the TLS 1.2 server-key-exchange (BoringSSL's default
+ * verify list kVerifySignatureAlgorithms ends with it under "For now, SHA-1
+ * is still accepted but least preferable", ssl/extensions.cc:291-294, and the
+ * table marks it tls12_ok=true, ssl/ssl_privkey.cc:56-60). It stays ABSENT
+ * from the certificate cell (the certificate-signature sweep rejects SHA-1
+ * chains outright, matching the package's certificate parser and Chrome's
+ * verify_signed_data) and from the certificate-verify cell (RFC 8446 §4.2.3
+ * has no TLS 1.3 SHA-1 schemes). ecdsa_sha1 is refused EVERYWHERE: it is
+ * absent from kVerifySignatureAlgorithms (only in the SIGNING list,
+ * ssl/extensions.cc:299-318), so a default BoringSSL client rejects an
+ * ECDSA-SHA1 ServerKeyExchange. Key-type matching applies everywhere: an
+ * ecdsa_* scheme never pairs with an RSA key and vice versa.
  */
 export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
     Record<PeerKeyDescriptor, Readonly<Record<SignatureSchemeContext, readonly SignatureScheme[]>>>
@@ -454,15 +457,16 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
             "rsa_pkcs1_sha256",
             "rsa_pkcs1_sha384",
             "rsa_pkcs1_sha512",
-            // SHA-1 SKE signatures: BoringSSL's DEFAULT TLS 1.2 verify list
-            // ends with "If the peer supports nothing else, sign with SHA-1" —
-            // SSL_SIGN_ECDSA_SHA1, SSL_SIGN_RSA_PKCS1_SHA1
-            // (ssl/extensions.cc:305-318) — and the table row is
-            // `tls12_ok=true` (ssl/ssl_privkey.cc:56-60), so a BoringSSL
-            // client with default prefs verifies an rsa_pkcs1_sha1
-            // ServerKeyExchange. The certificate and certificate-verify cells
-            // stay SHA-1-free (Chrome's verify_signed_data rejects SHA-1
-            // certificate signatures; RFC 8446 §4.2.3 has no SHA-1 schemes).
+            // SHA-1 RSA SKE signatures: BoringSSL's DEFAULT TLS 1.2 verify
+            // list (kVerifySignatureAlgorithms, ssl/extensions.cc:277-294 —
+            // the list tls12_check_peer_sigalg consults, :336-350) ends with
+            // exactly one SHA-1 entry, SSL_SIGN_RSA_PKCS1_SHA1 ("For now,
+            // SHA-1 is still accepted but least preferable", :291-292), and
+            // the kSignatureAlgorithms row is tls12_ok=true
+            // (ssl/ssl_privkey.cc:56-60). The certificate and
+            // certificate-verify cells stay SHA-1-free (Chrome's
+            // verify_signed_data rejects SHA-1 certificate signatures;
+            // RFC 8446 §4.2.3 has no SHA-1 schemes).
             "rsa_pkcs1_sha1",
         ],
         // Certificate signatures — exactly the scope RFC 8446 §4.2.3 restricts
@@ -524,12 +528,14 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
             "ecdsa_secp256r1_sha256",
             "ecdsa_secp384r1_sha384",
             "ecdsa_secp521r1_sha512",
-            // SHA-1 SKE: BoringSSL's default verify list ends with ECDSA_SHA1
-            // and RSA_PKCS1_SHA1 ("If the peer supports nothing else, sign
-            // with SHA-1", ssl/extensions.cc:305-318; ssl_privkey.cc:56-60
-            // marks the row tls12_ok=true). Curve-generic, like the rest of
-            // the TLS 1.2 server-key-exchange cell.
-            "ecdsa_sha1",
+            // NOTE: no SHA-1 and no ed25519 here. kVerifySignatureAlgorithms
+            // (ssl/extensions.cc:277-294 — the list tls12_check_peer_sigalg
+            // consults) contains exactly one SHA-1 entry, RSA_PKCS1_SHA1
+            // ("For now, SHA-1 is still accepted but least preferable"), and
+            // NO ECDSA_SHA1 (that appears only in the SIGNING list
+            // kSignSignatureAlgorithms, :299-318) and NO ED25519. An
+            // ECDSA-SHA1 or Ed25519 ServerKeyExchange therefore fails
+            // tls12_check_peer_sigalg for a default BoringSSL client.
         ],
         // Certificate signatures — curve-generic too. BoringSSL's
         // pki/verify_signed_data.cc (what Chrome uses for chain signatures)
@@ -559,12 +565,14 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
             "ecdsa_secp256r1_sha256",
             "ecdsa_secp384r1_sha384",
             "ecdsa_secp521r1_sha512",
-            // SHA-1 SKE: BoringSSL's default verify list ends with ECDSA_SHA1
-            // and RSA_PKCS1_SHA1 ("If the peer supports nothing else, sign
-            // with SHA-1", ssl/extensions.cc:305-318; ssl_privkey.cc:56-60
-            // marks the row tls12_ok=true). Curve-generic, like the rest of
-            // the TLS 1.2 server-key-exchange cell.
-            "ecdsa_sha1",
+            // NOTE: no SHA-1 and no ed25519 here. kVerifySignatureAlgorithms
+            // (ssl/extensions.cc:277-294 — the list tls12_check_peer_sigalg
+            // consults) contains exactly one SHA-1 entry, RSA_PKCS1_SHA1
+            // ("For now, SHA-1 is still accepted but least preferable"), and
+            // NO ECDSA_SHA1 (that appears only in the SIGNING list
+            // kSignSignatureAlgorithms, :299-318) and NO ED25519. An
+            // ECDSA-SHA1 or Ed25519 ServerKeyExchange therefore fails
+            // tls12_check_peer_sigalg for a default BoringSSL client.
         ],
         certificate: ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
     },
@@ -579,12 +587,14 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
             "ecdsa_secp256r1_sha256",
             "ecdsa_secp384r1_sha384",
             "ecdsa_secp521r1_sha512",
-            // SHA-1 SKE: BoringSSL's default verify list ends with ECDSA_SHA1
-            // and RSA_PKCS1_SHA1 ("If the peer supports nothing else, sign
-            // with SHA-1", ssl/extensions.cc:305-318; ssl_privkey.cc:56-60
-            // marks the row tls12_ok=true). Curve-generic, like the rest of
-            // the TLS 1.2 server-key-exchange cell.
-            "ecdsa_sha1",
+            // NOTE: no SHA-1 and no ed25519 here. kVerifySignatureAlgorithms
+            // (ssl/extensions.cc:277-294 — the list tls12_check_peer_sigalg
+            // consults) contains exactly one SHA-1 entry, RSA_PKCS1_SHA1
+            // ("For now, SHA-1 is still accepted but least preferable"), and
+            // NO ECDSA_SHA1 (that appears only in the SIGNING list
+            // kSignSignatureAlgorithms, :299-318) and NO ED25519. An
+            // ECDSA-SHA1 or Ed25519 ServerKeyExchange therefore fails
+            // tls12_check_peer_sigalg for a default BoringSSL client.
         ],
         certificate: ["ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512"],
     },
@@ -598,7 +608,10 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
         // — valid in every version and context (no curve requirement:
         // NID_undef).
         "certificate-verify": ["ed25519"],
-        "server-key-exchange": ["ed25519"],
+        // TLS 1.2 ServerKeyExchange: ED25519 is ABSENT from
+        // kVerifySignatureAlgorithms (ssl/extensions.cc:277-294), so a
+        // default BoringSSL client rejects an Ed25519-signed SKE — match it.
+        "server-key-exchange": [],
         certificate: ["ed25519"],
     },
     unsupported: {

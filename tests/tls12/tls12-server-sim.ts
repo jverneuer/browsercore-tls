@@ -157,6 +157,15 @@ function keyBlock(masterSecret: Uint8Array, serverRandom: Uint8Array, clientRand
     };
 }
 
+/** Deterministic LCG for the fragmentation splits. */
+function lcg(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+        state = (state * 1_664_525 + 1_013_904_223) >>> 0;
+        return state / 0x1_0000_0000;
+    };
+}
+
 /** Build an x25519 SPKI (RFC 8410) around a raw 32-byte public key. */
 function x25519Spki(raw: Uint8Array): Uint8Array {
     return new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00, ...raw]);
@@ -190,6 +199,12 @@ export interface Tls12SimOptions {
     readonly fragmentCertificate?: boolean;
     /** Skip the server ChangeCipherSpec (send the Finished in the clear). */
     readonly omitServerChangeCipherSpec?: boolean;
+    /**
+     * Split the sealed server Finished into several independently sealed
+     * records (RFC 5246 §6.2.1: each record sealed separately with its own
+     * sequence number). The seed drives the LCG split points.
+     */
+    readonly finishedFragmentSeed?: number;
     /** Record(s) the sim answers with instead of the genuine flight. */
     readonly flightOverride?: readonly Uint8Array[];
     /** Corrupt the CertificateStatus shape: wrong status_type, short length, or empty response. */
@@ -459,6 +474,7 @@ export class Tls12ServerSim {
         this.clientVerifyDataSeen = new Uint8Array(seenVerifyData);
         this.clientVerifyDataExpected = new Uint8Array(expected);
         this.clientFinishedVerified = Buffer.compare(Buffer.from(seenVerifyData), Buffer.from(expected)) === 0;
+        console.log("[sim] seen:", Buffer.from(seenVerifyData).toString("hex").slice(0, 24), "expected:", Buffer.from(expected).toString("hex").slice(0, 24), "verified:", this.clientFinishedVerified);
 
         // Server tail: [NewSessionTicket] CCS Finished (read sequence 0). The
         // server's Finished transcript additionally covers the client Finished.
@@ -524,7 +540,23 @@ export class Tls12ServerSim {
             this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 1n, 22, finishedMessage.subarray(split))));
             return;
         }
-        this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage)));
+        if (this.options.finishedFragmentSeed !== undefined) {
+            // Sealed independently per record (RFC 5246 §6.2.1): split the
+            // message at LCG points, seal each fragment with its own sequence
+            // number (0, 1, 2...), and queue the fragments in order.
+            const rng = lcg(this.options.finishedFragmentSeed);
+            let seq = 0n;
+            let offset = 0;
+            while (offset < finishedMessage.length) {
+                const size = 1 + Math.floor(rng() * Math.max(1, finishedMessage.length - offset));
+                const fragment = finishedMessage.subarray(offset, Math.min(offset + size, finishedMessage.length));
+                this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, seq, 22, fragment)));
+                seq += 1n;
+                offset += fragment.length;
+            }
+        } else {
+            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage)));
+        }
     }
 }
 

@@ -266,6 +266,8 @@ export const AlertDescription = {
     PROTOCOL_VERSION: 70,
     /** The ServerHello carried an extension this client cannot accept (BoringSSL SSL_AD_UNSUPPORTED_EXTENSION, include/openssl/tls1.h TLS1_AD_UNSUPPORTED_EXTENSION 110; an unsolicited ALPS ack takes the same alert). */
     UNSUPPORTED_EXTENSION: 110,
+    /** Renegotiation attempted after the handshake (RFC 5746 §4.1; BoringSSL SSL3_AD_NO_RENEGOTIATION 100, include/openssl/tls1.h:39 — sent for a post-handshake HelloRequest, ssl_lib.cc:773-797). */
+    NO_RENEGOTIATION: 100,
     /** Unexpected exception not covered by a more specific alert. */
     INTERNAL_ERROR: 80,
 } as const;
@@ -795,7 +797,7 @@ export class Tls12RecordOverflowError extends TlsHandshakeError {
  *
  * - a REQUIRED ServerKeyExchange that never arrives —
  *   `ssl_cipher_requires_server_key_exchange` is true exactly for the ECDHE
- *   suites (ssl/ssl_cipher.cc:1159-1163), so for this client's six ECDHE AEAD
+ *   suites (ssl/ssl_cipher.cc:1157-1161), so for this client's six ECDHE AEAD
  *   suites a flight that moves on without one aborts:
  *   ```
  *   if (msg.type != SSL3_MT_SERVER_KEY_EXCHANGE) {
@@ -810,7 +812,7 @@ export class Tls12RecordOverflowError extends TlsHandshakeError {
  *   SSL_R_UNEXPECTED_MESSAGE + SSL_AD_UNEXPECTED_MESSAGE, and the same
  *   disposition covers the excess-data check after ServerHelloDone
  *   (`SSL_R_EXCESS_HANDSHAKE_DATA` + SSL_AD_UNEXPECTED_MESSAGE,
- *   ssl/handshake_client.cc:1236-1241).
+ *   ssl/handshake_client.cc:1232-1238).
  *
  * WHY a dedicated class: the error-to-alert mapping routes by class identity
  * BEFORE the legacy message-substring fallback, so this error sends
