@@ -72,12 +72,17 @@ export default defineConfig({
             },
         },
         {
-            // The handshake orchestrator composes five layers (record,
+            // The two handshake orchestrators compose five layers (record,
             // handshake messages, key schedule, session resumption, connection
             // internals) through their direct submodules — the connection
-            // barrel is off limits to it (import cycle), so its module count
-            // legitimately exceeds the pedantic default of 10.
-            files: ["src/connection/handshake-driver.ts"],
+            // barrel is off limits to them (import cycle), so their module
+            // count legitimately exceeds the pedantic default of 10. The
+            // TLS 1.2 driver additionally consumes the resolved
+            // certificate-verification policy, as the TLS 1.3 driver does.
+            files: [
+                "src/connection/handshake-driver.ts",
+                "src/tls12/driver.ts",
+            ],
             rules: {
                 "import/max-dependencies": ["error", 12],
             },
