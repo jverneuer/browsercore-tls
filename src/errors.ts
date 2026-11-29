@@ -150,6 +150,8 @@ export type AlertLevel = "warning" | "fatal";
 export const AlertDescription = {
     /** Graceful close (RFC 8446 §6.1). */
     CLOSE_NOTIFY: 0,
+    /** A message arrived out of the negotiated sequence, or one the current key exchange requires was missing (RFC 5246 §7.4; BoringSSL SSL_AD_UNEXPECTED_MESSAGE, include/openssl/ssl3.h SSL3_AD_UNEXPECTED_MESSAGE 10). */
+    UNEXPECTED_MESSAGE: 10,
     /** Unacceptable cipher suite or version negotiation. */
     HANDSHAKE_FAILURE: 40,
     /** Certificate chain validation or hostname check failed. */
@@ -622,6 +624,49 @@ export class Tls13WrongSignatureSchemeError extends TlsHandshakeError {
         super("certificate_verify", { cause });
         this.name = "Tls13WrongSignatureSchemeError";
         this.schemeWire = schemeWire;
+    }
+}
+
+/**
+ * A server flight message arrived out of the sequence the negotiated TLS 1.2
+ * key exchange fixes, or one the sequence requires was missing. BoringSSL
+ * answers both shapes with SSL_R_UNEXPECTED_MESSAGE +
+ * SSL_AD_UNEXPECTED_MESSAGE:
+ *
+ * - a REQUIRED ServerKeyExchange that never arrives —
+ *   `ssl_cipher_requires_server_key_exchange` is true exactly for the ECDHE
+ *   suites (ssl/ssl_cipher.cc:1159-1163), so for this client's six ECDHE AEAD
+ *   suites a flight that moves on without one aborts:
+ *   ```
+ *   if (msg.type != SSL3_MT_SERVER_KEY_EXCHANGE) {
+ *     if (ssl_cipher_requires_server_key_exchange(hs->new_cipher)) {
+ *       OPENSSL_PUT_ERROR(SSL, SSL_R_UNEXPECTED_MESSAGE);
+ *       ssl_send_alert(ssl, SSL3_AL_FATAL, SSL_AD_UNEXPECTED_MESSAGE);
+ *   ```
+ *   (ssl/handshake_client.cc `do_read_server_key_exchange`:1073-1081).
+ * - a message of the wrong type where the sequence expects one —
+ *   `ssl_check_message_type` (ssl/handshake.cc:418-431) aborts with
+ *   SSL_R_UNEXPECTED_OPERATION_OR_DATA... on mismatch it raises
+ *   SSL_R_UNEXPECTED_MESSAGE + SSL_AD_UNEXPECTED_MESSAGE, and the same
+ *   disposition covers the excess-data check after ServerHelloDone
+ *   (`SSL_R_EXCESS_HANDSHAKE_DATA` + SSL_AD_UNEXPECTED_MESSAGE,
+ *   ssl/handshake_client.cc:1236-1241).
+ *
+ * WHY a dedicated class: the error-to-alert mapping routes by class identity
+ * BEFORE the legacy message-substring fallback, so this error sends
+ * unexpected_message (10) by TYPE. `phase` is the handshake position the
+ * expected message belongs to (the caller's diagnostics report WHERE the
+ * flight went wrong). A subclass of {@link TlsHandshakeError}.
+ */
+export class Tls12UnexpectedMessageError extends TlsHandshakeError {
+    /** The handshake message type the flight carried, if a message arrived at all. */
+    public readonly receivedTypeWire: number | undefined;
+
+    constructor(phase: HandshakePhase, message: string, receivedTypeWire?: number, options?: { cause?: Error }) {
+        const cause = options?.cause ?? new Error(message);
+        super(phase, { cause });
+        this.name = "Tls12UnexpectedMessageError";
+        this.receivedTypeWire = receivedTypeWire;
     }
 }
 

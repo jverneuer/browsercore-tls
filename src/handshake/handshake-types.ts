@@ -22,6 +22,8 @@ export const HandshakeType = {
     END_OF_EARLY_DATA: 5,
     ENCRYPTED_EXTENSIONS: 8,
     CERTIFICATE: 11,
+    /** RFC 5246 §7.4.2 CertificateStatus — the (optional) OCSP staple that follows Certificate when status_request was negotiated. */
+    CERTIFICATE_STATUS: 22,
     SERVER_KEY_EXCHANGE: 12,
     CERTIFICATE_REQUEST: 13,
     SERVER_HELLO_DONE: 14,

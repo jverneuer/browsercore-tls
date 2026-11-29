@@ -19,7 +19,8 @@
  *   Tls12ServerHelloDecodeError → DECODE_ERROR, Tls12IllegalParameterError →
  *   ILLEGAL_PARAMETER; the TLS 1.3 classes Tls13ServerHelloLegacyVersionError →
  *   DECODE_ERROR and Tls13WrongSignatureSchemeError (CertificateVerify scheme
- *   vs certificate key, plan item T3) → ILLEGAL_PARAMETER) — pinned with
+ *   vs certificate key) → ILLEGAL_PARAMETER; the TLS 1.2 flight class
+ *   Tls12UnexpectedMessageError → UNEXPECTED_MESSAGE) — pinned with
  *   substring-free messages so disabling the class branch fails
  * - errorToAlertDescription: TlsHandshakeError phase "certificate_request" → DECODE_ERROR
  * - handleKeyUpdate: body.length === 0 → throws TlsHandshakeError
@@ -34,6 +35,7 @@ import {
     Tls12ProtocolVersionError,
     Tls12ServerHelloDecodeError,
     Tls12UnsupportedExtensionError,
+    Tls12UnexpectedMessageError,
     Tls12UnsupportedGroupError,
     Tls12WrongSignatureSchemeError,
     Tls13ServerHelloLegacyVersionError,
@@ -231,6 +233,20 @@ describe("errorToAlertDescription — TLS 1.2 classes route before legacy substr
         expect(handshakeError.versionWire).toBe(0x0302);
         expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.PROTOCOL_VERSION);
         expect(AlertDescription.PROTOCOL_VERSION).toBe(70);
+    });
+
+    it("maps Tls12UnexpectedMessageError to UNEXPECTED_MESSAGE (10) — SSL_R_UNEXPECTED_MESSAGE", () => {
+        const handshakeError = new Tls12UnexpectedMessageError(
+            "server_key_exchange",
+            "expected ServerKeyExchange (handshake type 12) in the TLS 1.2 server flight, got handshake type 14",
+            14,
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("server_key_exchange");
+        expect(handshakeError.receivedTypeWire).toBe(14);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.UNEXPECTED_MESSAGE);
+        expect(AlertDescription.UNEXPECTED_MESSAGE).toBe(10);
     });
 
     it("maps Tls12UnsupportedExtensionError to UNSUPPORTED_EXTENSION (110) — SSL_R_UNEXPECTED_EXTENSION", () => {

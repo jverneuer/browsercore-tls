@@ -312,26 +312,27 @@ describe("buildClientHello edge cases", () => {
         grease: true,
     };
 
-    it("emits an empty ALPN body when alpnProtocols is undefined", async () => {
+    it("OMITS the ALPN extension when alpnProtocols is undefined (an empty ProtocolNameList is a decode_error on real peers)", async () => {
         const kps = await keyPairs(["x25519"]);
         const hello = buildClientHello(baseConfig, kps, () => Math.random(), crypto);
-        // ALPN (type 16) is in the profile's extension order, so the extension
-        // IS emitted — but with an empty body when no protocols are configured.
+        // RFC 7301 §3.1: the ALPN extension body is a ProtocolNameList, which
+        // carries at least one ProtocolName — an empty list cannot be
+        // advertised, so the extension is omitted even though type 16 is in
+        // the profile's extension order (peers answer an empty list with
+        // decode_error, e.g. OpenSSL tls_parse_ctos_alpn).
         const extBlock = extractClientHelloExtensions(hello);
         const parsed = parseExtensionsForTest(extBlock);
         const alpn = parsed.find((e) => e.type === ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION);
-        expect(alpn).toBeDefined();
-        expect(alpn!.data.length).toBe(0);
+        expect(alpn).toBeUndefined();
     });
 
-    it("emits an empty ALPN body when alpnProtocols is an empty array", async () => {
+    it("OMITS the ALPN extension when alpnProtocols is an empty array", async () => {
         const kps = await keyPairs(["x25519"]);
         const hello = buildClientHello({ ...baseConfig, alpnProtocols: [] }, kps, () => Math.random(), crypto);
         const extBlock = extractClientHelloExtensions(hello);
         const parsed = parseExtensionsForTest(extBlock);
         const alpn = parsed.find((e) => e.type === ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION);
-        expect(alpn).toBeDefined();
-        expect(alpn!.data.length).toBe(0);
+        expect(alpn).toBeUndefined();
     });
 
     it("emits a populated ALPN body when alpnProtocols is non-empty", async () => {

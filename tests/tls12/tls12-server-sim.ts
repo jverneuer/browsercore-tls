@@ -1,0 +1,535 @@
+/**
+ * An INDEPENDENT TLS 1.2 server implementation for driver tests — TEST-ONLY
+ * harness.
+ *
+ * Deliberately shares NO TLS code with src/: the PRF runs through
+ * reference-prf.ts (its no-shared-code oracle), the AEAD records are sealed
+ * and opened with node:ciphers directly, the ECDHE key exchange and the
+ * ServerKeyExchange signature use node:crypto primitives, and the handshake
+ * messages are hand-built byte arrays. The harness therefore cross-checks the
+ * driver's transcript hash, key schedule and record protection against an
+ * independently written implementation: if the driver derived the master
+ * secret (or assembled the signed data) wrongly, its Finished would fail to
+ * verify HERE.
+ *
+ * Only the x25519 + ECDHE_RSA (AES-128-GCM, SHA-256 PRF) shape is implemented
+ * — the shape the driver tests exercise; the full six-suite matrix is covered
+ * by the loopback node:tls tests.
+ */
+
+import { constants, createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, createSign, diffieHellman, generateKeyPairSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { pemToDer } from "../../src/certificates/pem.js";
+import { referencePrf } from "./reference-prf.js";
+
+/** The fixture pair the sim authenticates with. */
+export const SIM_PAIR = "rsa-pss-sha384";
+const FIXTURES = new URL("../fixtures/certs/", import.meta.url);
+const readFixture = (pair: string, file: string): string => readFileSync(new URL(`${pair}/${file}`, FIXTURES), "utf8");
+
+/** Handshake message types (RFC 5246 §7.4). */
+const HS_CLIENT_HELLO = 1;
+const HS_CERTIFICATE = 11;
+const HS_SERVER_KEY_EXCHANGE = 12;
+const HS_CERTIFICATE_REQUEST = 13;
+const HS_SERVER_HELLO_DONE = 14;
+const HS_CLIENT_KEY_EXCHANGE = 16;
+const HS_FINISHED = 20;
+const HS_CERTIFICATE_STATUS = 22;
+const HS_NEW_SESSION_TICKET = 4;
+
+/** One hand-built TLS record: header (type, 0x0303, u16 length) || fragment. */
+export function record(contentType: number, fragment: Uint8Array): Uint8Array {
+    const out = new Uint8Array(5 + fragment.length);
+    out[0] = contentType;
+    out[1] = 0x03;
+    out[2] = 0x03;
+    out[3] = (fragment.length >> 8) & 0xff;
+    out[4] = fragment.length & 0xff;
+    out.set(fragment, 5);
+    return out;
+}
+
+/** Wrap a complete handshake MESSAGE in a handshake record (driver-side helper). */
+export function handshakeToRecord(message: Uint8Array): Uint8Array {
+    return record(22, message);
+}
+
+/** Wrap a handshake message (type + u24 length + body) in a handshake record. */
+function handshakeRecord(type: number, body: Uint8Array): Uint8Array {
+    const message = new Uint8Array(4 + body.length);
+    message[0] = type;
+    message[1] = (body.length >> 16) & 0xff;
+    message[2] = (body.length >> 8) & 0xff;
+    message[3] = body.length & 0xff;
+    message.set(body, 4);
+    return record(22, message);
+}
+
+/** Wrap a handshake message WITHOUT emitting it (transcript bookkeeping). */
+function handshakeMessage(type: number, body: Uint8Array): Uint8Array {
+    const message = new Uint8Array(4 + body.length);
+    message[0] = type;
+    message[1] = (body.length >> 16) & 0xff;
+    message[2] = (body.length >> 8) & 0xff;
+    message[3] = body.length & 0xff;
+    message.set(body, 4);
+    return message;
+}
+
+/** Concatenate byte arrays (harness-local). */
+function concatBytes(...chunks: readonly Uint8Array[]): Uint8Array {
+    const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return out;
+}
+
+/** SHA-256 over the concatenation (the transcript hash for the SHA-256 PRF suite). */
+function transcriptHash(transcript: readonly Uint8Array[]): Uint8Array {
+    return new Uint8Array(createHash("sha256").update(concatBytes(...transcript)).digest());
+}
+
+/** TLS 1.2 AEAD (AES-128-GCM) seal with the RFC 5288 §3 nonce/AAD layout. */
+function sealGcm(key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType: number, plaintext: Uint8Array): Uint8Array {
+    const explicit = new Uint8Array(8);
+    let remaining = seq;
+    for (let i = 7; i >= 0; i--) {
+        explicit[i] = Number(remaining & 0xffn);
+        remaining >>= 8n;
+    }
+    const nonce = concatBytes(fixedIv, explicit);
+    const aad = new Uint8Array(13);
+    aad.set(explicit, 0);
+    aad[8] = contentType;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    const length = plaintext.length;
+    aad[11] = (length >> 8) & 0xff;
+    aad[12] = length & 0xff;
+    const cipher = createCipheriv("aes-128-gcm", key, Buffer.from(nonce));
+    cipher.setAAD(Buffer.from(aad));
+    const encrypted = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()]);
+    return new Uint8Array(concatBytes(explicit, new Uint8Array(encrypted), new Uint8Array(cipher.getAuthTag())));
+}
+
+/** TLS 1.2 AEAD (AES-128-GCM) open — the mirror of {@link sealGcm} (the
+ * explicit nonce is read FROM the fragment, like BoringSSL's Open path; the
+ * local sequence only feeds the AAD's first 8 bytes, which the explicit bytes
+ * below are — kept for signature symmetry with sealGcm). */
+function openGcm(key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType: number, fragment: Uint8Array): Uint8Array {
+    void seq;
+    const explicit = fragment.subarray(0, 8);
+    const nonce = concatBytes(fixedIv, explicit);
+    const ciphertext = fragment.subarray(8, fragment.length - 16);
+    const tag = fragment.subarray(fragment.length - 16);
+    const aad = new Uint8Array(13);
+    aad.set(new Uint8Array(explicit), 0);
+    aad[8] = contentType;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    const length = ciphertext.length;
+    aad[11] = (length >> 8) & 0xff;
+    aad[12] = length & 0xff;
+    const decipher = createDecipheriv("aes-128-gcm", key, Buffer.from(nonce));
+    decipher.setAAD(Buffer.from(aad));
+    decipher.setAuthTag(Buffer.from(tag));
+    return new Uint8Array(Buffer.concat([decipher.update(Buffer.from(ciphertext)), decipher.final()]));
+}
+
+/** RFC 5246 §6.3 key block for the AES-128-GCM suite (4-byte fixed IVs, SHA-256 PRF). */
+function keyBlock(masterSecret: Uint8Array, serverRandom: Uint8Array, clientRandom: Uint8Array): {
+    readonly clientKey: Uint8Array;
+    readonly serverKey: Uint8Array;
+    readonly clientIv: Uint8Array;
+    readonly serverIv: Uint8Array;
+} {
+    const block = referencePrf(masterSecret, "key expansion", concatBytes(serverRandom, clientRandom), 2 * 16 + 2 * 4, "sha256");
+    return {
+        clientKey: block.subarray(0, 16),
+        serverKey: block.subarray(16, 32),
+        clientIv: block.subarray(32, 36),
+        serverIv: block.subarray(36, 40),
+    };
+}
+
+/** Build an x25519 SPKI (RFC 8410) around a raw 32-byte public key. */
+function x25519Spki(raw: Uint8Array): Uint8Array {
+    return new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00, ...raw]);
+}
+
+/** One plaintext handshake message the sim parsed from the client's flight. */
+export interface SimClientMessage {
+    readonly type: number;
+    readonly whole: Uint8Array;
+}
+
+/** Knobs the tests use to inject flight defects. */
+export interface Tls12SimOptions {
+    /** Sign the ServerKeyExchange with a throwaway key (bad-signature case). */
+    readonly wrongSkeKey?: boolean;
+    /** Leave the ServerKeyExchange out of the flight (ECDHE requires one). */
+    readonly omitServerKeyExchange?: boolean;
+    /** Put a ServerHelloDone FIRST, where Certificate is expected. */
+    readonly wrongFirstMessage?: boolean;
+    /** Append an excess handshake message after ServerHelloDone. */
+    readonly excessAfterHelloDone?: boolean;
+    /** Flip a byte of the server Finished verify_data. */
+    readonly corruptServerFinished?: boolean;
+    /** Include a CertificateRequest in the flight. */
+    readonly certificateRequest?: boolean;
+    /** Include a CertificateStatus right after the Certificate. */
+    readonly certificateStatus?: boolean;
+    /** Include a NewSessionTicket before the server ChangeCipherSpec. */
+    readonly newSessionTicket?: boolean;
+    /** Split the Certificate message across two handshake records. */
+    readonly fragmentCertificate?: boolean;
+    /** Skip the server ChangeCipherSpec (send the Finished in the clear). */
+    readonly omitServerChangeCipherSpec?: boolean;
+    /** Record(s) the sim answers with instead of the genuine flight. */
+    readonly flightOverride?: readonly Uint8Array[];
+    /** Corrupt the CertificateStatus shape: wrong status_type, short length, or empty response. */
+    readonly certificateStatusMalformed?: "wrongType" | "shortLength" | "emptyResponse";
+    /** The byte carried in the server ChangeCipherSpec record (must be 0x01). */
+    readonly changeCipherSpecByte?: number;
+    /** What the sim sends after the client flight instead of [CCS, Finished]. */
+    readonly postClientFlight?: "alertRecord" | "protectedAlert" | "closeNotifyProtected" | "wrongProtectedHandshakeType" | "fragmentServerFinished" | "applicationDataAtCcs";
+}
+
+/** What one sim run observed. */
+export interface Tls12SimResult {
+    /** Every record the sim queued for the driver (flight + tail). */
+    readonly outgoing: Uint8Array[];
+    /** The client's plaintext handshake messages, in arrival order. */
+    readonly clientMessages: readonly SimClientMessage[];
+    /** True when the sim opened AND verified the client's Finished (seq 0). */
+    readonly clientFinishedVerified: boolean;
+    /** The decrypted client Finished verify_data (empty when the open failed). */
+    readonly clientVerifyDataSeen: Uint8Array;
+    /** The sim's own expected client Finished verify_data. */
+    readonly clientVerifyDataExpected: Uint8Array;
+}
+
+/**
+ * The "server" half of one TLS 1.2 handshake, driven by the client's writes.
+ *
+ * Usage: construct with the committed ServerHello message + ServerHello.random,
+ * feed every client write through {@link onClientWrite}, and queue the
+ * returned records on the transport the driver reads.
+ */
+export class Tls12ServerSim {
+    private readonly outgoing: Uint8Array[] = [];
+    private readonly clientMessages: SimClientMessage[] = [];
+    private clientFinishedVerified = false;
+    private clientVerifyDataSeen: Uint8Array = new Uint8Array(0);
+    private clientVerifyDataExpected: Uint8Array = new Uint8Array(0);
+    private readonly simX25519 = generateKeyPairSync("x25519");
+    private clientFinishedSeen = false;
+    /** The sim's own flight messages (headers included) — part of the transcript hash. */
+    private readonly flightTranscript: Uint8Array[] = [];
+
+    public constructor(
+        private readonly clientHello: Uint8Array,
+        private readonly serverHelloMessage: Uint8Array,
+        private readonly serverRandom: Uint8Array,
+        private readonly options: Tls12SimOptions = {},
+    ) {}
+
+    /** Records to queue before any client write (the server flight). */
+    public initialRecords(): readonly Uint8Array[] {
+        if (this.options.flightOverride !== undefined) {
+            this.outgoing.push(...this.options.flightOverride);
+            return this.options.flightOverride;
+        }
+        this.outgoing.push(...this.buildFlight());
+        return this.outgoing.slice();
+    }
+
+    /**
+     * Consume one client write. Returns the records the sim queues in answer
+     * (the server tail once the client's ChangeCipherSpec + Finished arrived).
+     */
+    public onClientWrite(write: Uint8Array): readonly Uint8Array[] {
+        const before = this.outgoing.length;
+        this.consumeClientWrite(write);
+        return this.outgoing.slice(before);
+    }
+
+    /** The observations collected so far. */
+    public result(): Tls12SimResult {
+        return {
+            outgoing: [...this.outgoing],
+            clientMessages: [...this.clientMessages],
+            clientFinishedVerified: this.clientFinishedVerified,
+            clientVerifyDataSeen: this.clientVerifyDataSeen,
+            clientVerifyDataExpected: this.clientVerifyDataExpected,
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Server flight.
+    // ------------------------------------------------------------------
+
+    private buildFlight(): Uint8Array[] {
+        const leafDer = pemToDer(readFixture(SIM_PAIR, "leaf.pem"));
+        const leafKeyPem = readFixture(SIM_PAIR, "leaf-key.pem");
+        const clientRandom = this.clientHello.subarray(6, 38);
+
+        const flight: Uint8Array[] = [];
+        const noteFlight = (type: number, body: Uint8Array, bytes: Uint8Array): void => {
+            this.flightTranscript.push(handshakeMessage(type, body));
+            void bytes;
+        };
+        if (this.options.wrongFirstMessage === true) {
+            const done = new Uint8Array(0);
+            this.flightTranscript.push(handshakeMessage(HS_SERVER_HELLO_DONE, done));
+            flight.push(handshakeRecord(HS_SERVER_HELLO_DONE, done));
+            return flight;
+        }
+
+        const certList = concatBytes(
+            new Uint8Array([(leafDer.length >> 16) & 0xff, (leafDer.length >> 8) & 0xff, leafDer.length & 0xff]),
+            leafDer,
+        );
+        const certificateBody = concatBytes(
+            new Uint8Array([(certList.length >> 16) & 0xff, (certList.length >> 8) & 0xff, certList.length & 0xff]),
+            certList,
+        );
+        const certificateMessage = concatBytes(
+            new Uint8Array([HS_CERTIFICATE, (certificateBody.length >> 16) & 0xff, (certificateBody.length >> 8) & 0xff, certificateBody.length & 0xff]),
+            certificateBody,
+        );
+        this.flightTranscript.push(handshakeMessage(HS_CERTIFICATE, certificateBody));
+        if (this.options.fragmentCertificate === true) {
+            flight.push(record(22, certificateMessage.subarray(0, 10)));
+            flight.push(record(22, certificateMessage.subarray(10)));
+        } else {
+            flight.push(record(22, certificateMessage));
+        }
+        if (this.options.certificateStatus === true) {
+            const ocsp = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+            const statusBody = this.options.certificateStatusMalformed === "wrongType"
+                ? concatBytes(new Uint8Array([0]), new Uint8Array([0, 0, 4]), ocsp)
+                : this.options.certificateStatusMalformed === "shortLength"
+                    ? concatBytes(new Uint8Array([1]), new Uint8Array([0, 0, 4]), ocsp.subarray(0, 1))
+                    : this.options.certificateStatusMalformed === "emptyResponse"
+                        ? new Uint8Array([1, 0, 0, 0])
+                        : concatBytes(new Uint8Array([1, (ocsp.length >> 16) & 0xff, (ocsp.length >> 8) & 0xff, ocsp.length & 0xff]), ocsp);
+            this.flightTranscript.push(handshakeMessage(HS_CERTIFICATE_STATUS, statusBody));
+            flight.push(handshakeRecord(HS_CERTIFICATE_STATUS, statusBody));
+        }
+        if (this.options.omitServerKeyExchange !== true) {
+            const simPublicKey = new Uint8Array(this.simX25519.publicKey.export({ format: "der", type: "spki" }).subarray(12));
+            const params = concatBytes(new Uint8Array([3, 0x00, 0x1d, 32]), simPublicKey);
+            const signer = createSign("sha384");
+            signer.update(Buffer.from(concatBytes(clientRandom, this.serverRandom, params)));
+            const signingKey = this.options.wrongSkeKey === true
+                ? generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+                : createPrivateKey(leafKeyPem);
+            const signature = new Uint8Array(signer.sign({
+                key: signingKey,
+                padding: constants.RSA_PKCS1_PSS_PADDING,
+                saltLength: 48,
+            }));
+            const skeBody = concatBytes(
+                params,
+                new Uint8Array([0x08, 0x05, (signature.length >> 8) & 0xff, signature.length & 0xff]),
+                signature,
+            );
+            this.flightTranscript.push(handshakeMessage(HS_SERVER_KEY_EXCHANGE, skeBody));
+            flight.push(handshakeRecord(HS_SERVER_KEY_EXCHANGE, skeBody));
+        }
+        if (this.options.certificateRequest === true) {
+            // certificate_types(1) || one signature pair (u16 len 2) || empty
+            // authorities (u16 len 0).
+            const requestBody = new Uint8Array([1, 1, 0x00, 0x02, 0x08, 0x05, 0x00, 0x00]);
+            this.flightTranscript.push(handshakeMessage(HS_CERTIFICATE_REQUEST, requestBody));
+            flight.push(handshakeRecord(HS_CERTIFICATE_REQUEST, requestBody));
+        }
+        const helloDoneMessage = handshakeMessage(HS_SERVER_HELLO_DONE, new Uint8Array(0));
+        this.flightTranscript.push(helloDoneMessage);
+        if (this.options.excessAfterHelloDone === true) {
+            // The excess message is NOT part of the genuine transcript — it is
+            // the defect the driver must abort on. It arrives COALESCED into
+            // the same record as ServerHelloDone, mirroring BoringSSL's
+            // buffered-data check (has_unprocessed_handshake_data).
+            const excess = handshakeMessage(HS_CERTIFICATE_STATUS, new Uint8Array([1, 0, 0, 1, 0x00]));
+            flight.push(record(22, concatBytes(helloDoneMessage, excess)));
+        } else {
+            flight.push(record(22, helloDoneMessage));
+        }
+        void noteFlight;
+        return flight;
+    }
+
+    // ------------------------------------------------------------------
+    // Client flight consumption.
+    // ------------------------------------------------------------------
+
+    private consumeClientWrite(write: Uint8Array): void {
+        let offset = 0;
+        while (offset + 5 <= write.length) {
+            const lengthByte3 = write[offset + 3];
+            const lengthByte4 = write[offset + 4];
+            if (lengthByte3 === undefined || lengthByte4 === undefined) {
+                return;
+            }
+            const length = (lengthByte3 << 8) | lengthByte4;
+            const fragment = write.subarray(offset + 5, offset + 5 + length);
+            const recordType = write[offset];
+            if (recordType === undefined) {
+                return;
+            }
+            this.consumeClientRecord(recordType, fragment);
+            offset += 5 + length;
+        }
+    }
+
+    private clientChangeCipherSpecSeen = false;
+
+    private consumeClientRecord(contentType: number, fragment: Uint8Array): void {
+        if (contentType === 20) {
+            // The client's ChangeCipherSpec: its Finished (a PROTECTED type-22
+            // record — TLS 1.2 records keep their real content type) follows.
+            this.clientChangeCipherSpecSeen = true;
+            return;
+        }
+        if (contentType !== 22) {
+            return;
+        }
+        const type = fragment[0] ?? 0;
+        if (this.clientChangeCipherSpecSeen && !this.clientFinishedSeen) {
+            this.clientFinishedSeen = true;
+            this.verifyAndAnswerClientFinished(fragment);
+            return;
+        }
+        if (type !== HS_CLIENT_HELLO) {
+            // The ClientHello is not a flight message the sim replays in the
+            // transcript — the caller supplied its bytes directly.
+            this.clientMessages.push({ type, whole: new Uint8Array(fragment) });
+        }
+    }
+
+    private verifyAndAnswerClientFinished(fragment: Uint8Array): void {
+        const keyExchangeMessage = this.clientMessages.find((message) => message.type === HS_CLIENT_KEY_EXCHANGE);
+        if (keyExchangeMessage === undefined) {
+            // Without the client's key exchange the sim cannot derive keys —
+            // nothing sensible to queue.
+            return;
+        }
+        const clientRandom = this.clientHello.subarray(6, 38);
+        const pointLength = keyExchangeMessage.whole[4];
+        if (pointLength === undefined) {
+            return;
+        }
+        const clientPublicKey = keyExchangeMessage.whole.subarray(5, 5 + pointLength);
+
+        // Independent key schedule: node:crypto ECDHE + the reference PRF.
+        const shared = new Uint8Array(diffieHellman({
+            privateKey: this.simX25519.privateKey,
+            publicKey: createPublicKey({ key: Buffer.from(x25519Spki(clientPublicKey).slice()), format: "der", type: "spki" }),
+        }));
+        const masterSecret = referencePrf(shared, "master secret", concatBytes(clientRandom, this.serverRandom), 48, "sha256");
+        const keys = keyBlock(masterSecret, this.serverRandom, clientRandom);
+
+        // Open and verify the CLIENT's Finished (write sequence 0).
+        let clientFinishedPlaintext: Uint8Array | undefined;
+        try {
+            clientFinishedPlaintext = openGcm(keys.clientKey, keys.clientIv, 0n, 22, fragment);
+        } catch {
+            this.clientFinishedVerified = false;
+            return;
+        }
+        // The client's Finished transcript covers ClientHello..ClientKeyExchange:
+        // the sim's own flight messages, then the client's.
+        const transcript: Uint8Array[] = [this.clientHello, this.serverHelloMessage, ...this.flightTranscript];
+        for (const message of this.clientMessages) {
+            if (message.type !== HS_FINISHED) {
+                transcript.push(message.whole);
+            }
+        }
+        const expected = referencePrf(masterSecret, "client finished", transcriptHash(transcript), 12, "sha256");
+        // The record fragment carries the whole handshake message (type +
+        // u24 length + verify_data) — the verify_data starts at offset 4.
+        const seenVerifyData = clientFinishedPlaintext.length >= 16 ? clientFinishedPlaintext.subarray(4) : clientFinishedPlaintext;
+        this.clientVerifyDataSeen = new Uint8Array(seenVerifyData);
+        this.clientVerifyDataExpected = new Uint8Array(expected);
+        this.clientFinishedVerified = Buffer.compare(Buffer.from(seenVerifyData), Buffer.from(expected)) === 0;
+
+        // Server tail: [NewSessionTicket] CCS Finished (read sequence 0). The
+        // server's Finished transcript additionally covers the client Finished.
+        const newSessionTicketBody = (() => {
+            if (this.options.newSessionTicket !== true) {
+                return undefined;
+            }
+            const ticket = new Uint8Array([0, 1, 2, 3]);
+            return concatBytes(
+                new Uint8Array([0, 0, 0, 30, (ticket.length >> 8) & 0xff, ticket.length & 0xff]),
+                ticket,
+            );
+        })();
+        if (newSessionTicketBody !== undefined) {
+            this.outgoing.push(handshakeRecord(HS_NEW_SESSION_TICKET, newSessionTicketBody));
+        }
+        const post = this.options.postClientFlight;
+        if (post === "alertRecord") {
+            // A plaintext fatal alert record at the position where the server
+            // ChangeCipherSpec was expected.
+            this.outgoing.push(record(21, new Uint8Array([2, 40])));
+            return;
+        }
+        if (post === "applicationDataAtCcs") {
+            this.outgoing.push(record(23, new Uint8Array([0x01, 0x02])));
+            return;
+        }
+        if (this.options.omitServerChangeCipherSpec !== true) {
+            this.outgoing.push(record(20, new Uint8Array([this.options.changeCipherSpecByte ?? 0x01])));
+        }
+        transcript.push(new Uint8Array(clientFinishedPlaintext));
+        // The NewSessionTicket is hashed AFTER the client Finished (it is sent
+        // after it on the wire, ssl/handshake_client.cc do_read_session_ticket).
+        if (newSessionTicketBody !== undefined) {
+            transcript.push(handshakeMessage(HS_NEW_SESSION_TICKET, newSessionTicketBody));
+        }
+        const serverVerifyData = referencePrf(masterSecret, "server finished", transcriptHash(transcript), 12, "sha256");
+        const verifyData = this.options.corruptServerFinished === true
+            ? serverVerifyData.map((byte, index) => (index === 0 ? byte ^ 0xff : byte))
+            : serverVerifyData;
+        // TLS 1.2 protected records keep their REAL content type: the server
+        // Finished is a type-22 record (no TLS 1.3 application_data wrapping).
+        const finishedMessage = concatBytes(new Uint8Array([HS_FINISHED, 0, 0, 12]), verifyData);
+        if (post === "protectedAlert") {
+            this.outgoing.push(record(21, sealGcm(keys.serverKey, keys.serverIv, 0n, 21, new Uint8Array([2, 80]))));
+            return;
+        }
+        if (post === "closeNotifyProtected") {
+            this.outgoing.push(record(21, sealGcm(keys.serverKey, keys.serverIv, 0n, 21, new Uint8Array([1, 0]))));
+            return;
+        }
+        if (post === "wrongProtectedHandshakeType") {
+            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, handshakeMessage(14, new Uint8Array(0)))));
+            return;
+        }
+        if (post === "fragmentServerFinished") {
+            // TLS 1.2 seals EACH record independently: the handshake message is
+            // split into two fragments, each sealed with its own sequence
+            // number (RFC 5246 §6.2.1 allows fragmenting messages across
+            // records).
+            const split = 8;
+            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage.subarray(0, split))));
+            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 1n, 22, finishedMessage.subarray(split))));
+            return;
+        }
+        this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage)));
+    }
+}
+
+/** Test hook: the ServerHello as a record (the version seam's first read). */
+export function serverHelloRecordForTestProbe(sim: Tls12ServerSim): Uint8Array {
+    void sim;
+    return new Uint8Array(0);
+}

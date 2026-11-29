@@ -9,14 +9,16 @@
  * record layer and the handshake state machine.
  */
 
-import type { CryptoProvider, HashId } from "@browsercore/contracts";
+import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
-import type { SignatureScheme, TrafficSecrets } from "../types.js";
+import type { TrafficSecrets } from "../types.js";
 import { Tls13WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord, readContentType } from "../record/record.js";
-import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
+import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type Certificate, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
+
+export type { Certificate };
 import { certificateVerifySchemeAcceptable, transcriptHash } from "./key-exchange.js";
 import { readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, xorNonce } from "./record-layer.js";
 
@@ -244,6 +246,25 @@ export async function validateCertificateChain(
     provider: CryptoProvider,
 ): Promise<CertificateChain> {
     const chain = parseCertificateMessage(body);
+    await validateParsedCertificateChain(chain, serverName, trustAnchors, now, provider);
+    return chain;
+}
+
+/**
+ * Validate an ALREADY-PARSED chain: hostname check against the leaf, then the
+ * signature-algorithm policy sweep, then full chain verification when trust
+ * anchors are available. This is the body-independent half of
+ * {@link validateCertificateChain}, shared with the TLS 1.2 handshake whose
+ * Certificate message parser (RFC 5246 §7.4.2: no request context, no
+ * per-entry extensions) produces the same {@link CertificateChain} shape.
+ */
+export async function validateParsedCertificateChain(
+    chain: CertificateChain,
+    serverName: string,
+    trustAnchors: readonly Uint8Array[],
+    now: number,
+    provider: CryptoProvider,
+): Promise<void> {
     if (!validateHostname(chain.leaf, serverName)) {
         throw new TlsHandshakeError("certificate", {
             cause: new Error(`hostname "${serverName}" does not match the leaf certificate`),
@@ -284,7 +305,6 @@ export async function validateCertificateChain(
         // cheap repeated predicate, not a behavioral difference.
         await verifyChain(chain, anchors, serverName, now, provider);
     }
-    return chain;
 }
 
 /**

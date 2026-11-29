@@ -24,8 +24,7 @@
  * CryptoProvider (`verifySignature`), never node:crypto directly.
  */
 
-import type { CryptoProvider } from "@browsercore/contracts";
-import type { SignatureScheme } from "../types.js";
+import type { CryptoProvider, SignatureScheme } from "@browsercore/contracts";
 import type { Certificate } from "../certificates/certificates.js";
 import {
     parseSubjectPublicKeyInfo,
@@ -33,10 +32,13 @@ import {
     type PeerKey,
 } from "../certificates/key-algorithms.js";
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
+import type { Tls12ServerHelloAccepted } from "./server-hello.js";
 import { serverKeyExchangeSignedData, type Tls12ParsedServerKeyExchange } from "./messages.js";
 import { Tls12BadSignatureError, Tls12WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
 import { SIGNATURE_SCHEME_CODES } from "../iana/signature-schemes.js";
 import { assertNever } from "../utils.js";
+
+export type { Tls12ServerHelloAccepted };
 
 /** Inputs for {@link verifyServerKeyExchange}. */
 export interface VerifyServerKeyExchangeInput {

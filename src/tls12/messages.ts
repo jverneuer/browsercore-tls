@@ -28,12 +28,24 @@
  */
 
 import type { SignatureScheme } from "../types.js";
-import { parseCertificate, type Certificate } from "../certificates/certificates.js";
-import { Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
+import { parseCertificateDetails, type Certificate, type ParsedCertificate } from "../certificates/certificates.js";
 import { HandshakeType } from "../handshake/handshake-types.js";
+import { constantTimeEqual } from "../utils.js";
+import { Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
 import { NAMED_GROUP_CODES } from "../iana/named-groups.js";
 import { TLS12_VERIFY_DATA_LENGTH } from "./key-derivation.js";
 import { TLS12_ECDHE_GROUP_CODES, type Tls12EcdheGroup } from "./key-agreement.js";
+
+// ---------------------------------------------------------------------------
+// Re-exports: the TLS 1.2 message surface. The handshake driver consumes the
+// message layer through THIS module alone, so its vocabulary (the handshake
+// type constants, the constant-time comparison the Finished check needs, the
+// parsed certificate type) is re-exported from one place.
+// ---------------------------------------------------------------------------
+
+export { HandshakeType };
+export { constantTimeEqual };
+export type { Certificate };
 
 // ---------------------------------------------------------------------------
 // Wire constants (RFC 5246 §7.4, RFC 4492 §5.4).
@@ -225,18 +237,19 @@ function wireToSignatureSchemeOrUndefined(wire: number): SignatureScheme | undef
  * requests a certificate and the client has none) — that case is a serializer,
  * not this parser.
  *
- * Each DER blob is parsed with the package's certificate parser, so a malformed
- * certificate fails with the certificate-phase typed error exactly like the
- * TLS 1.3 path.
+ * Each DER blob is parsed with the package's detailed certificate parser
+ * ({@link parseCertificateDetails} — the same parse the TLS 1.3 Certificate
+ * path feeds into chain validation), so a malformed certificate fails with the
+ * certificate-phase typed error exactly like the TLS 1.3 path.
  */
-export function parseTls12Certificate(body: Uint8Array): readonly Certificate[] {
+export function parseTls12Certificate(body: Uint8Array): readonly ParsedCertificate[] {
     const reader = bodyReader("certificate", body);
     const listLength = reader.readU24();
     if (listLength > reader.remaining()) {
         throw malformed("certificate", `certificate_list length ${listLength} exceeds message body (${reader.remaining()} bytes)`);
     }
     const listEnd = reader.offset() + listLength;
-    const certificates: Certificate[] = [];
+    const certificates: ParsedCertificate[] = [];
     while (reader.offset() < listEnd) {
         const certLength = reader.readU24();
         if (certLength === 0) {
@@ -247,7 +260,7 @@ export function parseTls12Certificate(body: Uint8Array): readonly Certificate[] 
         if (reader.offset() + certLength > listEnd) {
             throw malformed("certificate", `certificate entry ${certificates.length} length ${certLength} exceeds the certificate_list boundary`);
         }
-        certificates.push(parseCertificate(reader.take(certLength, `certificate entry ${certificates.length}`)));
+        certificates.push(parseCertificateDetails(reader.take(certLength, `certificate entry ${certificates.length}`)));
     }
 
     if (certificates.length === 0) {

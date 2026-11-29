@@ -25,6 +25,7 @@ import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId 
 import type { Transport } from "@browsercore/transport";
 import {
     systemClock,
+    TLS_1_2,
     TLS_1_3,
     type ApplicationData,
     type ApplicationTrafficSecrets,
@@ -39,9 +40,9 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import { Tls12BadEcdhePointError, Tls12BadSignatureError, Tls12IllegalParameterError, Tls12ProtocolVersionError, Tls12ServerHelloDecodeError, Tls12UnsupportedExtensionError, Tls12UnexpectedMessageError, Tls12UnsupportedGroupError, Tls12WrongSignatureSchemeError, Tls13ServerHelloLegacyVersionError, Tls13WrongSignatureSchemeError, TlsHandshakeError, TlsDecryptError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
 import { createId } from "./utils.js";
-import { ContentType, type encryptRecord } from "./record/record.js";
+import { ContentType, MAX_PLAINTEXT_FRAGMENT, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
 import {
     ensureOpen,
@@ -49,12 +50,16 @@ import {
     withTimeout,
     readEncryptedRecord,
     writeEncryptedRecord,
-    runHandshake,
+    runClientHandshake,
     splitHandshakeMessages,
     updateTrafficSecrets,
+    readHeaderBytes,
+    readRawRecord,
+    writeRecord,
     type Certificate,
     type HandshakeContext,
 } from "./connection/index.js";
+import { writeProtectedRecord as writeTls12ProtectedRecord, type Tls12SessionState } from "./tls12/driver.js";
 import { SessionCache, parseNewSessionTicket, type ResumptionTicket } from "./session/session-cache.js";
 
 /** Default handshake timeout in milliseconds. */
@@ -215,6 +220,13 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public hsTrafficReady = false;
     /** Mutable: current handshake phase, updated by the driver for timeout attribution. */
     public currentPhase: HandshakePhase = "init";
+    /**
+     * Mutable TLS 1.2 session state — set by the handshake flow as soon as the
+     * TLS 1.2 handshake activates the client write keys (client
+     * ChangeCipherSpec sent), so alerts and application records protect with
+     * them. Undefined for the whole TLS 1.3 flow and until then.
+     */
+    public tls12Session: Tls12SessionState | undefined;
     /** Optional debug trace callback, set from TlsOptions.onDebug. */
     public onDebug: ((msg: string) => void) | undefined;
 
@@ -355,6 +367,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      */
     public async read(): Promise<ApplicationData> {
         ensureOpen(this.state);
+        if (this.tls12Session !== undefined) {
+            return this.readTls12();
+        }
         if (this.appReadQueue.length > 0) {
             const payload = this.appReadQueue.shift();
             if (payload === undefined) {
@@ -416,9 +431,93 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         return run;
     }
 
+    /**
+     * TLS 1.2 application-data read loop: open each record with the server
+     * write keys at the read sequence number (the outer record type IS the
+     * content type — TLS 1.2 AEAD records carry no inner type byte) and
+     * dispatch like the TLS 1.3 loop: application data resolves, alerts
+     * transition/emitting, protected handshake messages (e.g. a late
+     * NewSessionTicket) are discarded.
+     */
+    private async readTls12(): Promise<ApplicationData> {
+        const session = this.tls12Session;
+        if (session === undefined) {
+            throw new TlsHandshakeError("application", {
+                cause: new Error("TLS 1.2 read attempted without an established session"),
+            });
+        }
+        for (;;) {
+            // Sequential by necessity: each record mutates readBuffer and
+            // serverHsSeq-equivalent state in order.
+            // eslint-disable-next-line no-await-in-loop
+            const header = await readHeaderBytes(this.readBuffer, this.transport, this.onDebug);
+            // eslint-disable-next-line no-await-in-loop
+            const record = await readRawRecord(header.readBuffer, this.transport, header, this.onDebug);
+            this.readBuffer = record.readBuffer;
+            const plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
+            session.serverReadSeq += 1n;
+            if (record.type === ContentType.APPLICATION_DATA) {
+                return { payload: plaintext };
+            }
+            if (record.type === ContentType.ALERT) {
+                // eslint-disable-next-line no-await-in-loop
+                await this.handlePostHandshakeRecord(ContentType.ALERT, plaintext);
+                if (this.state.state === "closed") {
+                    throw new TlsHandshakeError("application", {
+                        cause: new Error("connection closed by a TLS alert"),
+                    });
+                }
+                continue;
+            }
+            if (record.type === ContentType.HANDSHAKE) {
+                // RFC 5077 §3.3 lets the server send NewSessionTicket messages
+                // post-handshake; they are parsed (discarding the ticket) so a
+                // malformed one is at least diagnosed, anything else is
+                // unexpected.
+                const typeByte = plaintext[0];
+                if (typeByte === undefined || plaintext.length < 4) {
+                    throw new TlsHandshakeError("application", {
+                        cause: new Error("protected handshake record truncated in the TLS 1.2 session"),
+                    });
+                }
+                if (typeByte !== 4) {
+                    throw new TlsHandshakeError("application", {
+                        cause: new Error(`unexpected protected handshake message type ${typeByte} in the TLS 1.2 session`),
+                    });
+                }
+                this.onDebug?.("TLS 1.2 session: post-handshake NewSessionTicket discarded");
+                continue;
+            }
+            throw new TlsHandshakeError("application", {
+                cause: new Error(`unexpected post-handshake record type ${record.type}`),
+            });
+        }
+    }
+
+    /** TLS 1.2 application-data write path: seal and frame at the 2^14 record cap. */
+    private async writeTls12(data: Uint8Array): Promise<void> {
+        const session = this.tls12Session;
+        if (session === undefined) {
+            throw new TlsHandshakeError("application", {
+                cause: new Error("TLS 1.2 write attempted without an established session"),
+            });
+        }
+        for (let offset = 0; offset < data.length; offset += MAX_PLAINTEXT_FRAGMENT) {
+            const fragment = data.subarray(offset, Math.min(offset + MAX_PLAINTEXT_FRAGMENT, data.length));
+            // Sequential by necessity: each record consumes the next write
+            // sequence number.
+            // eslint-disable-next-line no-await-in-loop
+            await writeTls12ProtectedRecord(this.transport, session, ContentType.APPLICATION_DATA, fragment);
+        }
+    }
+
     private async writeAppData(data: Uint8Array): Promise<void> {
         try {
             ensureOpen(this.state);
+            if (this.tls12Session !== undefined) {
+                await this.writeTls12(data);
+                return;
+            }
             const traffic = this.applicationSecrets.client;
             // Split into record-sized plaintext fragments (TLS records cap at 2^14 bytes).
             for (let offset = 0; offset < data.length; offset += 16_384) {
@@ -455,6 +554,10 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             try {
                 await this.enqueueWrite(async () => {
                     const alert = new Uint8Array([0x01, 0x00]); // warning / close_notify
+                    if (this.tls12Session !== undefined) {
+                        await writeTls12ProtectedRecord(this.transport, this.tls12Session, ContentType.ALERT, alert);
+                        return;
+                    }
                     await writeEncryptedRecord(
                         this.transport,
                         this.aead,
@@ -496,7 +599,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         this.state = { state: "handshaking" };
         const now = Math.floor(this.clock.now() / 1000);
         try {
-            this.applicationSecrets = await runHandshake(
+            const outcome = await runClientHandshake(
                 this,
                 this.profile,
                 this.serverName,
@@ -504,6 +607,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 (groups) => generateKeyShares(groups, this.crypto),
                 now,
             );
+            if (outcome.kind === "tls12") {
+                // The TLS 1.2 session is already live (the driver activated
+                // the write keys at its ChangeCipherSpec); expose the
+                // negotiated parameters on the same public surface.
+                this.tls12Session = outcome.session;
+                this.cipherSuite = outcome.cipherSuite;
+                this.protocolVersion = TLS_1_2;
+                this.peerCertificate = outcome.peerCertificate;
+                if (outcome.alpn !== undefined) {
+                    this.alpnProtocol = outcome.alpn;
+                }
+            } else {
+                this.applicationSecrets = outcome.applicationSecrets;
+                this.protocolVersion = this.serverHello.selectedVersion;
+            }
         } catch (cause) {
             // Best-effort: send a fatal alert mapped to the error type, then
             // close the transport. Never let cleanup failures mask the original.
@@ -517,9 +635,6 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.transition({ state: "closed", reason: { kind: "error", error } });
             throw cause;
         }
-        // Expose the negotiated parameters the driver wrote onto the context.
-        this.protocolVersion = this.serverHello.selectedVersion;
-
         // Transition to the open state. Under exactOptionalPropertyTypes,
         // `alpnProtocol?` must be omitted (not `undefined`) when unset.
         this.transition({
@@ -544,6 +659,20 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public async sendAlert(level: AlertLevel, description: number): Promise<void> {
         try {
             const alertBody = new Uint8Array([level === "fatal" ? 0x02 : 0x01, description]);
+            if (this.tls12Session !== undefined) {
+                const session = this.tls12Session;
+                if (session.clientWriteActive) {
+                    // After the client ChangeCipherSpec alerts are protected
+                    // records under the client write keys (RFC 5246: the
+                    // connection state is in force once the CCS is sent).
+                    await writeTls12ProtectedRecord(this.transport, session, ContentType.ALERT, alertBody);
+                } else {
+                    // Before it, BoringSSL has no write keys and alerts go out
+                    // as plaintext records.
+                    await writeRecord(this.transport, ContentType.ALERT, alertBody, 0x0303);
+                }
+                return;
+            }
             if (this.state.state === "handshaking" && this.hsTrafficReady) {
                 await writeEncryptedRecord(
                     this.transport,
@@ -598,6 +727,8 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *   ServerHello negotiated a version outside this client's set
      * - `unsupported_extension` (110): Tls12UnsupportedExtensionError — a
      *   TLS 1.2 ServerHello carried an extension that must not be there
+     * - `unexpected_message` (10): Tls12UnexpectedMessageError — a TLS 1.2
+     *   server flight message out of sequence, or a required one missing
      * - `bad_certificate` (42): certificate chain or hostname validation failure
      * - `decode_error` (50): Tls12ServerHelloDecodeError (malformed TLS 1.2
      *   ServerHello/extension structure), Tls13ServerHelloLegacyVersionError
@@ -633,6 +764,16 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // (ssl/extensions.cc ssl_scan_serverhello_tlsext:4143-4159,
                 // forbid_parse_serverhello:480-490).
                 return AlertDescription.UNSUPPORTED_EXTENSION;
+            }
+            if (cause instanceof Tls12UnexpectedMessageError) {
+                // SSL_R_UNEXPECTED_MESSAGE → SSL_AD_UNEXPECTED_MESSAGE (a
+                // required ServerKeyExchange that never arrives,
+                // ssl/handshake_client.cc do_read_server_key_exchange:1073-1081
+                // — the six ECDHE AEAD suites this client offers all require
+                // one, ssl/ssl_cipher.cc ssl_cipher_requires_server_key_exchange
+                // — and wrong-type / excess flight messages via
+                // ssl_check_message_type and the ServerHelloDone excess check).
+                return AlertDescription.UNEXPECTED_MESSAGE;
             }
             if (cause instanceof Tls12ServerHelloDecodeError || cause instanceof Tls13ServerHelloLegacyVersionError) {
                 // SSL_R_DECODE_ERROR → SSL_AD_DECODE_ERROR (the ServerHello

@@ -57,6 +57,7 @@ import {
     encryptRecord,
     type ContentType,
 } from "../record/record.js";
+export type { Tls12RecordProtection } from "./record-types.js";
 import {
     TLS12_AEAD_TAG_LENGTH,
     TLS12_AAD_LENGTH,
