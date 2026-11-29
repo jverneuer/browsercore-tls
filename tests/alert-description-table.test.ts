@@ -23,8 +23,10 @@ const EXPECTED_KEYS = [
     "DECODE_ERROR",
     "DECRYPT_ERROR",
     "RECORD_OVERFLOW",
-    "UNSUPPORTED_EXTENSION",
     "INTERNAL_ERROR",
+    "MISSING_EXTENSION",
+    "UNKNOWN_PSK_IDENTITY",
+    "UNSUPPORTED_EXTENSION",
 ] as const;
 
 describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin 0a0009998fa180695f3e2071805dc03c9a5f3124)", () => {
@@ -75,6 +77,18 @@ describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin
     it("UNSUPPORTED_EXTENSION is 110", () => {
         // TLS1_AD_UNSUPPORTED_EXTENSION 110 (include/openssl/tls1.h:41); RFC 8446 §6.2 unsupported_extension(110).
         expect(AlertDescription.UNSUPPORTED_EXTENSION).toBe(110);
+    });
+
+    it("MISSING_EXTENSION is 109", () => {
+        // TLS1_AD_MISSING_EXTENSION 109 (include/openssl/tls1.h:40); RFC 8446 §6.2 missing_extension(109) —
+        // the resumption acceptance rules send it for a PSK selection without key_share.
+        expect(AlertDescription.MISSING_EXTENSION).toBe(109);
+    });
+
+    it("UNKNOWN_PSK_IDENTITY is 115", () => {
+        // TLS1_AD_UNKNOWN_PSK_IDENTITY 115 (include/openssl/tls1.h:46); RFC 8446 §6.2 unknown_psk_identity(115) —
+        // the resumption acceptance rules send it for a selected_identity other than 0.
+        expect(AlertDescription.UNKNOWN_PSK_IDENTITY).toBe(115);
     });
 
     it("INTERNAL_ERROR is 80", () => {

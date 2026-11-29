@@ -383,7 +383,7 @@ describe("mock handshake derives application traffic keys", () => {
             compressionMethod: 0,
             selectedVersion: TLS_1_3,
             extensions: new Uint8Array(0),
-        });
+        }, false);
         phase = advanceHandshake(phase, HandshakeType.ENCRYPTED_EXTENSIONS);
         phase = advanceHandshake(phase, HandshakeType.CERTIFICATE);
         phase = advanceHandshake(phase, HandshakeType.CERTIFICATE_VERIFY);

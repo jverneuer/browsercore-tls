@@ -256,12 +256,24 @@ export function deriveTrafficSecrets(
  * @param sharedSecret    (EC)DHE shared secret from @browsercore/crypto.
  * @param helloTranscript Transcript hash of ClientHello..ServerHello.
  * @param cipherSuite     Negotiated cipher suite (selects hash + AEAD sizes).
+ * @param psk             The resumption PSK when the server accepted the
+ *                        ClientHello's `pre_shared_key` offer. RFC 8446 §7.1
+ *                        makes it the early secret's HKDF-Extract IKM (the
+ *                        salt stays zero); omitted — a full handshake —
+ *                        extracts from zeros as before (bssl:tls13_client.cc
+ *                        `tls13_init_key_schedule(hs, session_reused ?
+ *                        session_secret : zeros)`). The (EC)DHE shared secret
+ *                        is still folded into the handshake secret: with
+ *                        psk_dhe_ke the DHE input enters AFTER the early
+ *                        secret via `HKDF-Extract(derived, dhe)` — never in
+ *                        place of the PSK.
  */
 export function deriveHandshakeTrafficSecrets(
     sharedSecret: Uint8Array,
     helloTranscript: Uint8Array,
     cipherSuite: CipherSuite,
     provider: CryptoProvider,
+    psk?: Uint8Array,
 ): {
     masterSecret: Uint8Array;
     clientTrafficSecret: Uint8Array;
@@ -271,8 +283,10 @@ export function deriveHandshakeTrafficSecrets(
     const hashLen = hashLengthFor(hash);
     const zeros = new Uint8Array(hashLen);
 
-    // early_secret = HKDF-Extract(0, 0)
-    const earlySecret = hkdfExtract(hash, zeros, zeros, provider)
+    // early_secret = HKDF-Extract(0, psk ?? 0) — the PSK is the IKM, the salt
+    // stays zero (RFC 8446 §7.1; the binder key of §4.2.11.2 derives from this
+    // same secret).
+    const earlySecret = hkdfExtract(hash, zeros, psk ?? zeros, provider)
 
     // Derive-Secret(., "derived", "") = HKDF-Expand-Label(., "derived", Hash(""), Hash.length)
     // The context for "derived" is Transcript-Hash of an empty message list,
@@ -310,12 +324,15 @@ export function deriveHandshakeTrafficSecrets(
  * @param sharedSecret    (EC)DHE shared secret from @browsercore/crypto.
  * @param helloTranscript Transcript hash of ClientHello..ServerHello.
  * @param cipherSuite     Negotiated cipher suite (selects hash + AEAD sizes).
+ * @param psk             Resumption PSK when resuming (see
+ *                        {@link deriveHandshakeTrafficSecrets}).
  */
 export function deriveHandshakeSecrets(
     sharedSecret: Uint8Array,
     helloTranscript: Uint8Array,
     cipherSuite: CipherSuite,
     provider: CryptoProvider,
+    psk?: Uint8Array,
 ): {
     masterSecret: Uint8Array;
     traffic: ApplicationTrafficSecrets;
@@ -326,6 +343,7 @@ export function deriveHandshakeSecrets(
         helloTranscript,
         cipherSuite,
         provider,
+        psk,
     );
 
     return {

@@ -29,7 +29,7 @@
  */
 
 import type { NamedGroup } from "../types.js";
-import { TlsHandshakeError } from "../errors.js";
+import { AlertDescription, TlsHandshakeError, TlsPskSelectionError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions, wireToNamedGroup } from "../extensions/extensions.js";
 import { HandshakeType } from "./handshake-types.js";
 import { constantTimeEqual } from "../utils.js";
@@ -84,6 +84,18 @@ export interface HelloRetryRequestExtensions {
  */
 export function parseHelloRetryRequestExtensions(extensions: Uint8Array): HelloRetryRequestExtensions {
     const parsed = parseExtensions(extensions);
+
+    // pre_shared_key is never solicited in an HRR (the offer is decided by the
+    // ClientHello_1 the server just rejected with the HRR); BoringSSL's HRR
+    // parse runs with ignore_unknown=false (bssl:tls13_client.cc:243-250), so
+    // an unsolicited extension aborts with unsupported_extension.
+    if (parsed.some((ext) => ext.type === ExtensionType.PRE_SHARED_KEY)) {
+        throw new TlsPskSelectionError(
+            "unsolicited",
+            "server sent pre_shared_key in the HelloRetryRequest, where it is never legal",
+            AlertDescription.UNSUPPORTED_EXTENSION,
+        );
+    }
 
     // key_share in HRR: exactly 2 bytes — the selected_group (no key data).
     const keyShare = findExtension(parsed, ExtensionType.KEY_SHARE);

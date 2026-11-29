@@ -21,7 +21,7 @@
  * this file focused on the public surface.
  */
 
-import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId } from "@browsercore/contracts";
+import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId, TlsResumptionTicket } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
 import {
     systemClock,
@@ -39,7 +39,18 @@ import {
     type TlsState,
     type TrafficSecrets,
 } from "./types.js";
-import { TlsHandshakeError, TlsDecryptError, TlsHandshakeFramingError, AlertDescription, ensureTlsError, type AlertLevel, type HandshakePhase, type TlsError } from "./errors.js";
+import {
+    AlertDescription,
+    ensureTlsError,
+    TlsDecryptError,
+    TlsHandshakeError,
+    TlsHandshakeFramingError,
+    TlsPskSelectionError,
+    TlsUnexpectedMessageError,
+    type AlertLevel,
+    type HandshakePhase,
+    type TlsError,
+} from "./errors.js";
 import { createId } from "./utils.js";
 import { ContentType, type encryptRecord } from "./record/record.js";
 import { HandshakeType, type ServerHello } from "./handshake/handshake.js";
@@ -180,6 +191,8 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     public cipherSuite: CipherSuite = "TLS_AES_128_GCM_SHA256";
     public protocolVersion: ProtocolVersion = TLS_1_3;
     public alpnProtocol?: string;
+    /** True when the server accepted this connection's PSK offer (resumption). */
+    public sessionReused = false;
     /** The peer's leaf certificate, once the handshake has validated it. */
     public peerCertificate?: Certificate;
 
@@ -190,6 +203,8 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     private readonly profile!: ClientHelloConfig;
     private readonly serverName!: string;
     private readonly trustAnchors: readonly Uint8Array[] = [];
+    /** Caller-supplied resumption ticket offered in the ClientHello, if any. */
+    private readonly resumptionTicket: TlsResumptionTicket | undefined;
     /** Time source — the canonical contracts Clock (defaults to systemClock). Injected via TlsOptions.clock. */
     private readonly clock: Clock;
     /** Cryptographic provider, injected via the constructor (never defaulted). */
@@ -288,6 +303,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.transport = options.transport;
             this.serverName = options.serverName;
             this.trustAnchors = options.trustAnchors ?? [];
+            this.resumptionTicket = options.resumptionTicket;
             this.onDebug = options.onDebug;
 
             this.compression = options.compression;
@@ -526,6 +542,12 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     private async performHandshake(): Promise<void> {
         this.state = { state: "handshaking" };
         const now = Math.floor(this.clock.now() / 1000);
+        // The caller-supplied resumption offer (RFC 8446 §4.2.11): read the
+        // clock once, here in the orchestrator, so the driver stays pure.
+        const resumptionOffer =
+            this.resumptionTicket === undefined
+                ? undefined
+                : { ticket: this.resumptionTicket, nowMs: this.clock.now() };
         try {
             this.applicationSecrets = await runHandshake(
                 this,
@@ -534,6 +556,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 this.trustAnchors,
                 (groups) => generateKeyShares(groups, this.crypto),
                 now,
+                resumptionOffer,
             );
         } catch (cause) {
             // Best-effort: send a fatal alert mapped to the error type, then
@@ -637,6 +660,15 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             return cause.alertDescription;
         }
         if (cause instanceof TlsHandshakeError) {
+            // Typed alerts: the PSK-selection and unexpected-message errors
+            // carry the exact RFC 8446 §6 description for their rule — forward
+            // it instead of guessing from the message.
+            if (cause instanceof TlsPskSelectionError) {
+                return cause.alert;
+            }
+            if (cause instanceof TlsUnexpectedMessageError) {
+                return cause.alert;
+            }
             const message = cause.cause?.message ?? "";
             if (message.includes("downgrade") || message.includes("illegal")) {
                 return AlertDescription.ILLEGAL_PARAMETER;

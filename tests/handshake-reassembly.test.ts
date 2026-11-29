@@ -109,6 +109,7 @@ function makeContext(transport: FakeTransport, provider: ReturnType<typeof creat
         crypto: provider,
         compression: undefined,
         readBuffer: new Uint8Array(0),
+        sessionReused: false,
         transcript: [],
         cipherSuite: "TLS_AES_128_GCM_SHA256",
         aead: "AES-128-GCM",
