@@ -93,7 +93,9 @@ await tls.close();
 | --- | --- | --- |
 | `TlsConnection` | interface | Public contract higher layers depend on |
 | `connectTls()` | function | Perform the TLS handshake over a transport |
-| `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `clock`, `compression`, `onDebug` |
+| `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug` |
+| `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch: `"none"` (no checks — parse + CertificateVerify only), `"chrome"` (Chrome's policy over the caller's anchors), `"custom"` (the same engine, each sub-policy overridable). Absent = the legacy behaviour: hostname + signature-algorithm sweep always, path validation only with `trustAnchors` |
+| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"` — every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected in `"chrome"` mode and without an explicit mode |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
 | `TlsState` | discriminated union | `connecting \| handshaking \| open \| closed` |
 | `CloseReason` | discriminated union | Why a TLS connection closed |
@@ -103,10 +105,11 @@ await tls.close();
 | `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
+| `TlsOptionsError` | class | Contradictory or unsatisfiable `TlsOptions` (e.g. an explicit mode without anchors, `"chrome"` with a policy override, double anchors) — thrown at option resolution, before any transport I/O |
 | `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
 | `TlsMalformedExtensionError` | class | A known extension whose VALUE is structurally malformed; carries `extensionOid` (extends `TlsHandshakeError`, phase `"certificate"`) |
 | `ensureTlsError()` | function | Narrow a caught error to a typed `TlsError`, wrapping foreign errors |
-| `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long`, `unsupported-critical-extension`, `missing-server-auth-eku`, `name-constraint-violation` |
+| `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long`, `unsupported-critical-extension`, `missing-server-auth-eku`, `name-constraint-violation`, `hostname-mismatch`, `weak-signature`, `weak-key`, `missing-digital-signature`, `self-signed`, `untrusted-root` |
 | `TlsDecryptError` | class | Record decryption / auth failure |
 | `TlsAlertError` | class | TLS alert with level + description |
 | `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields; the canonical contract type) |
@@ -147,8 +150,9 @@ Ed25519 (parameters absent).
 
 ### Rejection policy
 
-`validateCertificateChain` enforces signature-algorithm policy in EVERY mode —
-with or without trust anchors — the way Chrome does: a chain certificate whose
+`validateCertificateChain` enforces signature-algorithm policy in every
+VERIFYING mode (absent, `"chrome"`, `"custom"` — not `"none"`) — with or
+without trust anchors — the way Chrome does: a chain certificate whose
 signature algorithm is `rejected` fails the handshake with a typed
 `TlsHandshakeError` (phase `"certificate"`) naming the certificate (index +
 issuer), the reason, and the OID. Self-signed certificates are EXEMPT: their
@@ -163,6 +167,78 @@ Related diagnostics: the "certificate data may be compressed (RFC 8879)" hint
 in a `Certificate`-message parse failure appears only when the offending entry
 does not start with a DER SEQUENCE tag (0x30); a 0x30-prefixed entry surfaces
 the parser's own error unchanged.
+
+## Certificate verification modes
+
+`TlsOptions.certificateVerification` is the certificate-authentication big
+switch. The DEFAULT root store is whatever the caller supplies — this package
+never resolves a platform store itself (the composition root hands it over,
+tracked in #96/#97). Conflict rules are enforced where the options are
+resolved (`resolveCertificatePolicy`) and throw `TlsOptionsError` BEFORE any
+transport I/O.
+
+| Mode | Verifies against | Checks |
+| --- | --- | --- |
+| absent (default) | nothing (or `trustAnchors` for path validation) | hostname (RFC 6125 matcher with CommonName fallback) + signature-algorithm sweep; anchored path validation only when `trustAnchors` are supplied — the pre-mode behaviour |
+| `"none"` | — | NOTHING: no hostname check, no signature-algorithm sweep, no path validation, no policy. The Certificate message must still parse (a structurally invalid list aborts) and the CertificateVerify signature over the transcript is still verified (proof of possession of the leaf key is protocol, not policy) |
+| `"chrome"` | `trustAnchors` (required, else `TlsOptionsError`) | the Chromium-parity hostname matcher, the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value; `certificatePolicy` must be absent — chrome pins every field |
+| `"custom"` | `certificatePolicy.trustAnchors ?? trustAnchors` (required; both set = `TlsOptionsError`) | the same engine with the same defaults, each sub-policy overridable below |
+
+`"chrome"` mode means **Chrome's verification policy against the platform's
+root store** — it does not ship Google's root-store bytes (the anchors are
+data the caller passes in).
+
+### Sub-policy flags
+
+Defaults = Chrome 140 (BoringSSL `0a0009998fa180695f3e2071805dc03c9a5f3124` /
+Chromium `140.0.7339.185`).
+
+| Flag | Kind | Default | Effect |
+| --- | --- | --- | --- |
+| `trustAnchors` | anchors | — | raw DER root certificates for `"custom"` mode; required there |
+| `verifyHostname` | custom-only | `true` | verifies the leaf against `serverName` with the Chromium-parity matcher; `false` skips the check entirely (unsafe) |
+| `allowCommonNameFallback` | leniency | `false` | falls back to the subject CommonName when no SAN dNSName matched — the pre-parity matcher's behaviour, for old internal appliances |
+| `validityToleranceSeconds` | leniency | `0` | tolerates notBefore/notAfter skew by this many seconds, whole path |
+| `allowUntrustedRoot` | leniency | `false` | accepts a chain that terminates in a server-sent self-signed root (a private PKI) |
+| `allowSelfSigned` | leniency | `false` | accepts a self-signed leaf (it is then pinned as its own anchor; the path checks still run on it) |
+| `allowSha1Signatures` | leniency | `false` | accepts SHA-1 certificate signatures (the sweep skips them and the path builder verifies them with the provider's sha1 scheme); MD5 and non-conforming PSS parameters stay rejected |
+| `minimumRsaKeyBits` | strictness | `1024` | RSA modulus floor (Chrome's `kMinRsaModulusLengthBits`); raising is free, lowering below 1024 is a `TlsOptionsError` |
+| `enforceNameConstraints` | custom-only strictness | `true` | `false` skips RFC 5280 nameConstraints enforcement |
+| `enforceServerAuthEku` | custom-only strictness | `true` | `false` skips the serverAuth/anyExtendedKeyUsage EKU rule |
+| `enforceCriticalExtensions` | custom-only strictness | `true` | `false` skips the unrecognized-critical-extension rejection |
+| `requireSct` | strictness | `false` | setting it to `true` is a `TlsOptionsError`: enforcing a valid SCT list needs Certificate-Transparency infrastructure this package does not have |
+| `maxIntermediates` | strictness | `8` | maximum intermediates in a built path (stricter than Chrome, which bounds the search by iteration count instead) |
+
+In addition to the toggles above, `"chrome"`/`"custom"` modes enforce two
+checks the legacy path does not have: the leaf must carry a keyUsage
+extension WITH the digitalSignature bit when it carries keyUsage at all
+(`missing-digital-signature` — BoringSSL enforces the same on every TLS 1.3
+leaf, ssl/tls13_both.cc "TLS 1.3 always uses certificate keys for signing"),
+and a public key below the strength floor fails with `weak-key` (RSA modulus
+≥ `minimumRsaKeyBits`; ECDSA restricted to P-256/P-384/P-521 — the anchor is
+checked like any other certificate).
+
+### Hostname matching (`"chrome"`/`"custom"` modes)
+
+The modes run Chromium 140's matcher (`X509Certificate::VerifyHostname`,
+net/cert/x509_certificate.cc), which BoringSSL matches with
+`X509_CHECK_FLAG_NEVER_CHECK_SUBJECT` (crypto/x509/v3_utl.cc:975): the
+subject CommonName is NEVER consulted — an empty SAN set fails outright
+(unless `allowCommonNameFallback` restores the fallback). IP-literal hosts
+match ONLY against iPAddress SAN entries, byte-compared within the address
+family (IPv4 and IPv6 textual forms parse, including `::` compression and an
+embedded IPv4 tail). dNSNames are compared ASCII-case-insensitively with one
+trailing dot stripped from both sides. A wildcard is the WHOLE left-most
+label (`*.example.com` matches `a.example.com`, not `a.b.example.com` and not
+`example.com`); partial-label patterns (`w*.example.com`) never match; a
+wildcard is refused when the reference host's domain is registry-controlled
+or the host is purely numeric. The public-suffix DATASET is not shipped: the
+registry-controlled rule is enforced through its structural consequence — the
+reference host must carry at least three labels for any wildcard to match
+(`*.com` never matches; a multi-label public suffix like `co.uk` is not
+recognized, tracked in #98). The ABSENT mode keeps the legacy RFC 6125
+matcher (SAN DNS names, then CommonName, one-label wildcard without these
+restrictions) unchanged.
 
 ## Certificate chain validation
 
@@ -217,9 +293,13 @@ no (real) issuer, so it fails with `no-issuer`.
 
 Exactly what is checked, and when:
 
-1. **Hostname** — always, first: SAN DNS names, then the legacy CommonName
-   (RFC 6125). A mismatch fails before anything else, in every mode (before
-   even the no-anchors guard in `verifyChain`).
+1. **Hostname** — always, first. The ABSENT mode matches SAN DNS names, then
+   the legacy CommonName (RFC 6125); the `"chrome"`/`"custom"` modes run the
+   Chromium-parity matcher (see [Certificate verification modes](#certificate-
+   verification-modes)). A mismatch fails before anything else (before even
+   the no-anchors guard in `verifyChain`) with the typed reason
+   `hostname-mismatch`; `certificatePolicy.verifyHostname: false` (custom
+   only) skips the check entirely.
 2. **Signature-algorithm policy** — always: a `rejected` algorithm on a
    non-self-signed chain certificate fails the handshake (see the previous
    section). Self-signed certificates are exempt.
@@ -375,7 +455,13 @@ Every certificate-phase failure is a `TlsCertificateError` (a
 vacuous success), `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`,
 `not-a-ca`, `missing-key-cert-sign`, `path-too-long`,
 `unsupported-critical-extension`, `missing-server-auth-eku`,
-`name-constraint-violation`. The message names the offending certificate (wire
+`name-constraint-violation`, `hostname-mismatch` (the leaf does not match the
+server name), `weak-signature` (a rejected signature algorithm on a chain
+certificate), `weak-key` (a public key below the policy's strength floor),
+`missing-digital-signature` (a leaf keyUsage without the digitalSignature
+bit), `self-signed` (a self-signed leaf that is not an anchor) and
+`untrusted-root` (a chain ending at a self-signed non-anchor — the last four
+plus `weak-key` arise in the `"chrome"`/`"custom"` modes). The message names the offending certificate (wire
 index + issuer DN — and, for the extension, EKU and name-constraint failures,
 the offending OID / offending name) so an operator can identify it without
 re-running the handshake. A malformed extension VALUE at PARSE time throws a
@@ -383,15 +469,21 @@ re-running the handshake. A malformed extension VALUE at PARSE time throws a
 "certificate" carrying the `extensionOid`).
 
 Explicit limitations of the current implementation: no revocation checking of any kind (no
-CRL, no OCSP — neither stapled nor fetched); no AIA fetching; no policy
+CRL, no OCSP — neither stapled nor fetched); no AIA fetching (a server that
+sends its intermediate only via AIA fails where Chrome succeeds); no CT/SCT
+verification (`certificatePolicy.requireSct` rejects with `TlsOptionsError`;
+the certificate entry's SCT list is not parsed); no public-suffix dataset —
+the wildcard gate is structural (see [Certificate verification
+modes](#certificate-verification-modes)); no policy
 constraints / policy mappings / certificate-policies ENFORCEMENT (the
 critical-acceptance of those OIDs mirrors BoringSSL's parseability bar and the
 values are parsed per rule 10 — but the policy GRAPH is not evaluated, exactly
 like BoringSSL's own policy processing which this verifier does not implement;
 under Chrome's SERVER_AUTH verification the initial policy set is {anyPolicy},
-so these cannot make Chrome reject a path this verifier would accept); no
-IP-address SAN matching for the HOSTNAME check (name-constraint iPAddress
-checking IS implemented — rule 9). Additionally, DN comparison for path
+so these cannot make Chrome reject a path this verifier would accept); the
+ABSENT mode has no IP-address SAN matching for the HOSTNAME check (the
+`"chrome"`/`"custom"` modes match iPAddress SANs; name-constraint iPAddress
+checking is implemented — rule 9). Additionally, DN comparison for path
 BUILDING is byte-exact: a path whose issuer/subject encodings differ for the
 same DN (rare; real CAs copy the DER bytes) fails with `no-issuer` rather than
 being leniently matched (the name-constraint DN matcher, by contrast, is
@@ -557,6 +649,17 @@ non-resuming build.
   (`TlsConnection.getResumptionTicket()`), but the PSK is never offered in a
   subsequent ClientHello (tracked in #91)
 - Mutual TLS (client certificate)
+- Certificate-Transparency: the SCT list inside a certificate entry is not
+  parsed and no CT policy is enforced (`certificatePolicy.requireSct` is
+  rejected with `TlsOptionsError`) — Chrome enforces CT for publicly trusted
+  certificates
+- AIA fetching — a chain whose intermediate is only reachable via an AIA
+  issuer URL fails with `no-issuer`
+- A bundled root store — the trust anchors are whatever the caller supplies
+  (the composition root provides the runtime's store); no public-suffix
+  dataset — the hostname wildcard gate is structural (three-label minimum)
+  and does not recognize multi-label public suffixes like `co.uk` (tracked
+  in #98)
 - Key-share groups beyond X25519, secp256r1, secp384r1, X25519MLKEM768, Secp256r1MLKEM768 and Secp384r1MLKEM1024: groups without a crypto backend (secp521r1, x448, FFDHE) are skipped — supported_groups keeps the full profile list — and only a profile whose key-share groups are ALL unsupported fails the handshake with a typed error. X25519Kyber768 sends a classical-only X25519 share under the hybrid group id (strict peers may reject it)
 
 ## Development
