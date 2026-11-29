@@ -85,11 +85,15 @@ interface ObservedConnection {
  * Start a node:tls echo server that records `isSessionReused()` + the
  * negotiated ALPN of every connection, in arrival order. The live sockets are
  * tracked so {@link closeServer} can force them shut — a failed assertion
- * must not leave an open socket hanging the teardown.
+ * must not leave an open socket hanging the teardown. `overrides` patch the
+ * default server options (e.g. restricting the cipher suites).
  */
-async function startEchoServer(observed: ObservedConnection[]): Promise<{ server: tls.Server; sockets: Set<net.Socket> }> {
+async function startEchoServer(
+    observed: ObservedConnection[],
+    overrides: { ciphers?: readonly string[] } = {},
+): Promise<{ server: tls.Server; sockets: Set<net.Socket> }> {
     const sockets = new Set<net.Socket>();
-    const server = tls.createServer(TLS_SERVER_OPTIONS, (sock) => {
+    const server = tls.createServer({ ...TLS_SERVER_OPTIONS, ciphers: overrides.ciphers?.join(":") }, (sock) => {
         sockets.add(sock);
         sock.on("close", () => sockets.delete(sock));
         sock.on("data", (chunk: Buffer) => {
@@ -174,6 +178,9 @@ describe("session resumption against a real node:tls server", () => {
             expect(ticket).toBeDefined();
             expect(ticket!.ticket.length).toBeGreaterThan(0);
             expect(ticket!.psk.length).toBeGreaterThan(0);
+            // The NewSessionTicket's lifetime u32 is kept on the record — the
+            // data an expiry gate needs (RFC 8446 §4.6.1).
+            expect(ticket!.lifetimeSeconds).toBeGreaterThan(0);
             await closeQuietly(conn1);
 
             // Handshake 2 — offer the ticket: the server must report RESUMED.
@@ -227,6 +234,53 @@ describe("session resumption against a real node:tls server", () => {
             }
         } finally {
             await closeServer(issuer);
+        }
+    }, 20_000);
+
+    it("resumes end to end under the SHA-384 suite (TLS_AES_256_GCM_SHA384)", async () => {
+        const observed: ObservedConnection[] = [];
+        const serverHandle = await startEchoServer(observed, {
+            ciphers: ["TLS_AES_256_GCM_SHA384"],
+        });
+        const port = (serverHandle.server.address() as { port: number }).port;
+        try {
+            const profile: ClientHelloConfig = { ...PROFILE, cipherSuites: ["TLS_AES_256_GCM_SHA384"] };
+            const connectWith = async (resumptionTicket?: TlsResumptionTicket): Promise<TlsConnection> =>
+                connectTls({
+                    transport: await connect({
+                        host: "127.0.0.1",
+                        port,
+                        ipv6: false,
+                        net: nodeNet,
+                        dns: nodeDns,
+                        events: createMockEventProvider(),
+                    }),
+                    crypto: createTestCryptoProvider(),
+                    serverName: "localhost",
+                    profile,
+                    events: createMockEventProvider(),
+                    ...(resumptionTicket === undefined ? {} : { resumptionTicket }),
+                });
+
+            const conn1 = await connectWith();
+            expect(conn1.cipherSuite).toBe("TLS_AES_256_GCM_SHA384");
+            expect(await echoRoundtrip(conn1, "warm384")).toBe("echo:warm384;");
+            const ticket = conn1.getResumptionTicket("localhost");
+            expect(ticket).toBeDefined();
+            expect(ticket!.cipherSuite).toBe("TLS_AES_256_GCM_SHA384");
+            await closeQuietly(conn1);
+
+            const conn2 = await connectWith(ticket);
+            expect(conn2.sessionReused).toBe(true);
+            expect(conn2.cipherSuite).toBe("TLS_AES_256_GCM_SHA384");
+            expect(await echoRoundtrip(conn2, "resumed384")).toBe("echo:resumed384;");
+            await closeQuietly(conn2);
+
+            expect(observed.length).toBe(2);
+            expect(observed[0]!.reused).toBe(false);
+            expect(observed[1]!.reused).toBe(true);
+        } finally {
+            await closeServer(serverHandle);
         }
     }, 20_000);
 

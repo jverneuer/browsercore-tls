@@ -112,7 +112,10 @@ export function parseNewSessionTicket(
         return undefined;
     }
 
-    // ticket_lifetime(4) — not needed for PSK derivation; skip 4 bytes.
+    // ticket_lifetime(4) — the server's reuse hint in seconds (RFC 8446
+    // §4.6.1); without it a caller cannot expire the ticket, so it is kept on
+    // the record rather than skipped.
+    const lifetimeSeconds = readUint32(body, 0);
     // ticket_age_add(4)
     const ticketAgeAdd = readUint32(body, 4);
 
@@ -177,6 +180,7 @@ export function parseNewSessionTicket(
         ticket: {
             ticket: new Uint8Array(ticket),
             ticketAgeAdd,
+            lifetimeSeconds,
             maxEarlyDataSize,
             psk,
             cipherSuite,

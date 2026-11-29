@@ -185,10 +185,10 @@ export interface ServerOptions {
      */
     resumedFlight?: "normal" | "certificate" | "tampered-finished";
     /**
-     * Pure transform over the final ServerHello's extension list, applied
-     * BEFORE serialization and before any key is derived — so the flight is
-     * always cryptographically consistent with the (possibly mutated)
-     * ServerHello the client sees. Violation tests express their ServerHello
+     * Pure transform over the ServerHello extension list (the HRR's and the
+     * final one), applied BEFORE serialization and before any key is derived
+     * — so the flight is always cryptographically consistent with the
+     * (possibly mutated) hello the client sees. Violation tests express their
      * mutation here.
      */
     serverHelloExtensions?: (extensions: TlsExtension[]) => TlsExtension[];
@@ -354,7 +354,16 @@ export class TlsServerSim {
             cookieData.set(hrrCookie, 2);
             parts.push(this.extension(ExtensionType.COOKIE, cookieData));
         }
-        const extBytes = concatBytes(...parts);
+        // The same pure extension mutator the final ServerHello uses — a test
+        // can inject an illegal pre_shared_key into the HRR with it.
+        const extBytes = this.opts.serverHelloExtensions === undefined
+            ? concatBytes(...parts)
+            : concatBytes(...this.opts.serverHelloExtensions(
+                parts.map((wrapped) => ({
+                    type: ((wrapped[0]! << 8) | wrapped[1]!) as import("../src/extensions/extensions.js").ExtensionType,
+                    data: wrapped.subarray(4),
+                })),
+            ).map((ext) => this.extension(ext.type, ext.data)));
 
         const body = new Uint8Array(2 + 32 + 1 + 2 + 1 + 2 + extBytes.length);
         let o = 0;

@@ -2,8 +2,7 @@
  * ServerHello `pre_shared_key` acceptance rules (RFC 8446 §2.2, §4.2.11).
  *
  * The rules and their alerts mirror BoringSSL's client (pinned revision
- * 0a0009998fa180695f3e2071805dc03c9a5f3124) rule-for-rule, in the same order
- * BoringSSL applies them:
+ * 0a0009998fa180695f3e2071805dc03c9a5f3124), applied in the same order:
  *
  *   1. Solicitation — the extension may appear only in response to a PSK
  *      offer on our ClientHello (bssl:tls13_client.cc:424-431 builds the
@@ -12,25 +11,34 @@
  *      SSL_R_UNEXPECTED_EXTENSION → SSL_AD_UNSUPPORTED_EXTENSION).
  *   2. Duplicates — bssl:handshake.cc:216-221 (SSL_R_DUPLICATE_EXTENSION →
  *      SSL_AD_ILLEGAL_PARAMETER).
- *   3. Position — the extension must be the LAST extension of the ServerHello.
- *      This mirrors BoringSSL's own must-be-last enforcement, which it applies
- *      in the ClientHello direction (bssl:extensions.cc:1965-1972,
- *      SSL_R_PRE_SHARED_KEY_MUST_BE_LAST → SSL_AD_ILLEGAL_PARAMETER); the
- *      symmetric ServerHello check keeps both directions strict.
- *   4. Identity — the selected index must be 0: we advertise exactly ONE PSK
- *      identity ("We only advertise one PSK identity, so the only legal index
- *      is zero", bssl:extensions.cc:1950-1956 → SSL_R_PSK_IDENTITY_NOT_FOUND
- *      → SSL_AD_UNKNOWN_PSK_IDENTITY).
- *   5. Forward secrecy — a PSK selection without a key_share is illegal: we
- *      offer psk_dhe_ke only, and BoringSSL "require[s] per-connection
+ *   3. Forward secrecy (the extension-combination check, which BoringSSL
+ *      applies BEFORE the PSK body parse, tls13_client.cc:466-472 preceding
+ *      extensions.cc:1940+) — a PSK selection without a key_share is illegal:
+ *      we offer psk_dhe_ke only, and BoringSSL "require[s] per-connection
  *      forward secrecy and do[es] not support psk_ke"
- *      (bssl:tls13_client.cc:466-472, SSL_R_MISSING_KEY_SHARE →
- *      SSL_AD_MISSING_EXTENSION).
- *   6. PRF hash — the ticket's cipher PRF hash must equal the selected
+ *      (SSL_R_MISSING_KEY_SHARE → SSL_AD_MISSING_EXTENSION).
+ *   4. Identity (the body parse, extensions.cc:1940-1962) — the selected
+ *      index must be 0: we advertise exactly ONE PSK identity ("We only
+ *      advertise one PSK identity, so the only legal index is zero",
+ *      extensions.cc:1950-1956 → SSL_AD_UNKNOWN_PSK_IDENTITY).
+ *   5. PRF hash — the ticket's cipher PRF hash must equal the selected
  *      cipher's (bssl:tls13_client.cc:499-505,
  *      SSL_R_OLD_SESSION_PRF_HASH_MISMATCH → SSL_AD_ILLEGAL_PARAMETER; the
  *      ticket-version guard at :492-498 is structural here — our client only
  *      negotiates TLS 1.3, and parseServerHello already validated the version).
+ *
+ * Position: NOT a rule here. RFC 8446 §4.2 requires `pre_shared_key` to be
+ * the last extension of the CLIENTHELLO, but permits it anywhere in the
+ * ServerHello extensions block, and BoringSSL's client reads only the body —
+ * its `SSL_R_PRE_SHARED_KEY_MUST_BE_LAST` guard exists solely in the
+ * ClientHello parse direction (extensions.cc:1965-1972). A ServerHello
+ * carrying the extension in any position is accepted.
+ *
+ * Alerts, RFC vs BoringSSL: RFC 8446 §4.2.11 mandates "illegal_parameter"
+ * whenever the server's selection is inconsistent with the offer (identity,
+ * key exchange, or hash). BoringSSL — and this client with it — sends the
+ * more specific `unknown_psk_identity` for the identity, `missing_extension`
+ * for the key_share, and `illegal_parameter` for the hash mismatch.
  *
  * The extension's ABSENCE means the server declined the offer — a full
  * handshake proceeds and this function reports `resumed: false` without
@@ -99,13 +107,13 @@ export function acceptServerHelloPsk(input: PskAcceptanceInput): PskAcceptance {
         );
     }
 
-    // 3. Position: the selection must be the final extension.
-    const last = extensions.at(-1);
-    if (last === undefined || last.type !== ExtensionType.PRE_SHARED_KEY) {
+    // 3. Forward secrecy: psk_dhe_ke requires the key_share alongside the PSK
+    //    (the combination check precedes the body parse, like BoringSSL's).
+    if (findExtension(extensions, ExtensionType.KEY_SHARE) === undefined) {
         throw new TlsPskSelectionError(
-            "not-last",
-            "server's pre_shared_key extension is not the last ServerHello extension",
-            AlertDescription.ILLEGAL_PARAMETER,
+            "missing-key-share",
+            "server accepted the PSK without a key_share extension — psk_dhe_ke requires (EC)DHE key agreement",
+            AlertDescription.MISSING_EXTENSION,
         );
     }
 
@@ -118,16 +126,7 @@ export function acceptServerHelloPsk(input: PskAcceptanceInput): PskAcceptance {
         );
     }
 
-    // 5. Forward secrecy: psk_dhe_ke requires the key_share alongside the PSK.
-    if (findExtension(extensions, ExtensionType.KEY_SHARE) === undefined) {
-        throw new TlsPskSelectionError(
-            "missing-key-share",
-            "server accepted the PSK without a key_share extension — psk_dhe_ke requires (EC)DHE key agreement",
-            AlertDescription.MISSING_EXTENSION,
-        );
-    }
-
-    // 6. The ticket's PRF hash must equal the selected cipher's (exact-suite
+    // 5. The ticket's PRF hash must equal the selected cipher's (exact-suite
     //    equality is NOT required — BoringSSL compares algorithm_prf).
     const ticketHash: HashId | undefined =
         ticketCipherSuite === undefined ? undefined : cipherSuiteToHash(ticketCipherSuite);

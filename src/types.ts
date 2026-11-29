@@ -326,27 +326,16 @@ export interface ApplicationData {
 }
 
 /**
- * A parsed NewSessionTicket plus the derived resumption PSK.
- *
- * Domain type (lives here per the types.ts one-source-of-truth rule) because it
- * crosses the module boundary: `TlsConnection.getResumptionTicket` returns it
- * to higher layers offering PSK-based session resumption.
- * `session/session-cache.ts` re-exports it for import-site compatibility.
+ * A parsed NewSessionTicket plus the derived resumption PSK — THE canonical
+ * contracts record (`TlsResumptionTicket`) under its historical local name:
+ * `getResumptionTicket` hands exactly that shape to higher layers offering
+ * PSK-based session resumption, so a ticket read here is directly usable as
+ * `TlsOptions.resumptionTicket` on a later connection, server lifetime hint
+ * included. `session/session-cache.ts` re-exports it for import-site
+ * compatibility (code-standards §22: one cross-package definition, aliased
+ * rename-free).
  */
-export interface ResumptionTicket {
-    /** The opaque ticket identity the server issued (to echo in a future ClientHello). */
-    readonly ticket: Uint8Array;
-    /** Obfuscated age addend from the ticket (RFC 8446 §4.6.1). */
-    readonly ticketAgeAdd: number;
-    /** Maximum early-data size in bytes, or 0 if the ticket disallows 0-RTT. */
-    readonly maxEarlyDataSize: number;
-    /** Derived resumption PSK (HKDF-Expand-Label of the resumption_master_secret). */
-    readonly psk: Uint8Array;
-    /** Cipher suite under which the original handshake negotiated the ticket. */
-    readonly cipherSuite: CipherSuite;
-    /** Epoch milliseconds when the ticket was received (for TTL enforcement). */
-    readonly receivedAt: number;
-}
+export type ResumptionTicket = TlsResumptionTicket;
 
 /**
  * One offered PSK identity in wire-ready form — the value `buildClientHello`

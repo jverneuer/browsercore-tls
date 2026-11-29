@@ -101,9 +101,9 @@ await tls.close();
 | `CipherSuite` | string-literal union | Offered + negotiated cipher suites (AEAD + hash); TLS 1.3 negotiates one of the four AEAD suites |
 | `ClientHelloConfig` | interface | ClientHello configuration — browser profiles (e.g. from `@browsercore/profiles`) translate into this shape |
 | `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
-| `TlsResumptionTicket` | interface (re-export) | THE canonical contracts record for one NewSessionTicket (ticket bytes, resumption PSK, `ticketAgeAdd`, issuing `cipherSuite`, `receivedAt`, server `lifetimeSeconds`, `maxEarlyDataSize`) — the shape `TlsOptions.resumptionTicket` consumes and `getResumptionTicket` returns |
+| `TlsResumptionTicket` | interface (re-export) | THE canonical contracts record for one NewSessionTicket (ticket bytes, resumption PSK, `ticketAgeAdd`, issuing `cipherSuite`, `receivedAt`, server `lifetimeSeconds`, `maxEarlyDataSize`) — the shape `TlsOptions.resumptionTicket` consumes and `getResumptionTicket` returns; `ResumptionTicket` is the same record under its historical local name |
 | `TlsPskSelectionError` | class | The ServerHello's `pre_shared_key` selection violated an acceptance rule; carries the typed `reason` and the RFC 8446 §6 `alert` BoringSSL sends for that rule (extends `TlsHandshakeError`, phase `"server_hello"`) |
-| `PskSelectionFailureReason` | string-literal union | `unsolicited`, `duplicate`, `not-last`, `malformed`, `unknown-identity`, `missing-key-share`, `prf-hash-mismatch` |
+| `PskSelectionFailureReason` | string-literal union | `unsolicited`, `duplicate`, `malformed`, `unknown-identity`, `missing-key-share`, `prf-hash-mismatch` |
 | `TlsUnexpectedMessageError` | class | A handshake message the negotiated flight shape forbids (e.g. a Certificate in a resumed handshake); `expected`/`received` names and the `unexpected_message` alert (extends `TlsHandshakeError`) |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
@@ -121,7 +121,7 @@ await tls.close();
 | `buildCertificatePath()` / `parseCertificateDetails()` | functions | The pure RFC 5280 §6.1 path builder; the full internal parse behind `parseCertificate` |
 | `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
 | `SessionCache` | class | In-memory store of parsed NewSessionTickets keyed by server name |
-| `ResumptionTicket` | interface | A parsed NewSessionTicket plus its derived resumption PSK (returned by `TlsConnection.getResumptionTicket`) |
+| `ResumptionTicket` | interface (alias) | THE contracts `TlsResumptionTicket` under its historical local name — what `TlsConnection.getResumptionTicket` returns, with the server's `lifetimeSeconds` from the NewSessionTicket |
 | `runHandshake()` / `HandshakeContext` | function + interface | The engine SPI `TlsHandshakeEngine` consumers drive directly: the driver mutates the context's state and returns the application secrets |
 | `generateKeyShares()` | function | Key shares for the requested groups (delegates to `CryptoProvider`; unsupported groups are skipped) |
 | `hkdfExpandLabel()` / `deriveHandshakeSecrets()` / `deriveHandshakeTrafficSecrets()` / `deriveApplicationSecrets()` | functions | TLS 1.3 key schedule primitives (RFC 8446 §7.1) |
@@ -528,14 +528,16 @@ drives the outcome end to end:
 
 - The ServerHello's answer is validated rule-for-rule in BoringSSL's order
   (RFC 8446 §2.2, §4.2.11): the extension may appear only in response to an
-  offer (`unsupported_extension`), only once (`illegal_parameter`), only as
-  the LAST ServerHello extension (`illegal_parameter`), with a body of exactly
-  one uint16 (`decode_error`), selecting identity 0 — the only identity we
-  advertise (`unknown_psk_identity`), alongside the `key_share` psk_dhe_ke
-  requires (`missing_extension`), with the ticket's PRF hash equal to the
-  selected cipher's (`illegal_parameter`). Every violation is the typed
-  `TlsPskSelectionError` carrying that alert; the connection's abort path
-  sends it before closing.
+  offer (`unsupported_extension`), only once (`illegal_parameter`), with a
+  body of exactly one uint16 (`decode_error`), selecting identity 0 — the
+  only identity we advertise (`unknown_psk_identity`), alongside the
+  `key_share` psk_dhe_ke requires (`missing_extension`), with the ticket's
+  PRF hash equal to the selected cipher's (`illegal_parameter`). RFC 8446
+  §4.2 lets the ServerHello carry the extension in ANY position (must-be-last
+  binds the ClientHello only), so position is not checked. Every violation is
+  the typed `TlsPskSelectionError` carrying that alert; the connection's
+  abort path sends it before closing. An unsolicited `pre_shared_key` inside
+  a HelloRetryRequest aborts the same way.
 - No `pre_shared_key` in the ServerHello means the server declined: the full
   handshake proceeds unchanged.
 - On acceptance, the key schedule mixes the ticket PSK as the early secret's

@@ -371,20 +371,16 @@ describe("acceptServerHelloPsk — the ServerHello acceptance rules", () => {
         }
     });
 
-    it("rejects a pre_shared_key that is not the last extension (illegal_parameter)", () => {
-        // bssl:extensions.cc:1965-1972 — SSL_R_PRE_SHARED_KEY_MUST_BE_LAST.
-        const reordered = parseSh([
+    it("accepts a pre_shared_key placed BEFORE other extensions (RFC 8446 §4.2 permits any ServerHello position)", () => {
+        // RFC 8446 §4.2: must-be-last binds the ClientHello only; BoringSSL's
+        // client reads only the body (extensions.cc:1940-1962) and its
+        // SSL_R_PRE_SHARED_KEY_MUST_BE_LAST guard exists solely in the
+        // ClientHello parse direction. A leading selection is accepted.
+        const leading = parseSh([
             { type: ExtensionType.PRE_SHARED_KEY, data: new Uint8Array([0x00, 0x00]) },
             ...baseExtensions(),
         ]);
-        try {
-            acceptance({ sh: reordered });
-            expect.unreachable();
-        } catch (e) {
-            const err = e as TlsPskSelectionError;
-            expect(err.reason).toBe("not-last");
-            expect(err.alert).toBe(AlertDescription.ILLEGAL_PARAMETER);
-        }
+        expect(acceptance({ sh: leading })).toEqual({ resumed: true });
     });
 
     it("rejects a selected_identity other than 0 (unknown_psk_identity)", () => {
@@ -549,6 +545,31 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
         expect(transport.written[1]![0]).toBe(23);
     });
 
+    it("rejects an unsolicited pre_shared_key inside the HelloRetryRequest", async () => {
+        // An HRR may carry only key_share and cookie (RFC 8446 §4.1.4);
+        // BoringSSL's HRR parse runs with ignore_unknown=false
+        // (bssl:tls13_client.cc:243-250) → unsupported_extension.
+        const ticket = resumptionTicket();
+        const sim = new TlsServerSim({
+            resumption: { ticket: ticket.ticket, psk: ticket.psk },
+            helloRetryRequest: { selectedGroup: "x25519" },
+            serverHelloExtensions: (exts) => [
+                ...exts,
+                { type: ExtensionType.PRE_SHARED_KEY, data: new Uint8Array([0x00, 0x00]) },
+            ],
+        });
+        try {
+            await connectTls(resumingConnectOptions(sim, ticket));
+            expect.unreachable("expected the HRR pre_shared_key to abort the handshake");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsPskSelectionError);
+            const err = e as TlsPskSelectionError;
+            expect(err.reason).toBe("unsolicited");
+            expect(err.alert).toBe(AlertDescription.UNSUPPORTED_EXTENSION);
+            expect(err.cause?.message).toMatch(/HelloRetryRequest/);
+        }
+    });
+
     it("re-offers the PSK after an HRR and resumes (binder over the message_hash transcript)", async () => {
         const ticket = resumptionTicket();
         const sim = new TlsServerSim({
@@ -692,16 +713,23 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
         }
     }
 
-    it("rejects a ServerHello whose pre_shared_key is not the last extension", async () => {
-        await expectSelectionError(
-            (exts) => {
+    it("resumes with pre_shared_key placed BEFORE other extensions (RFC 8446 §4.2)", async () => {
+        // The sim's ServerHello mutator moves ext 41 to the front; the
+        // handshake must complete RESUMED — position is not an acceptance
+        // rule for the ServerHello direction.
+        const ticket = resumptionTicket();
+        const sim = new TlsServerSim({
+            resumption: { ticket: ticket.ticket, psk: ticket.psk },
+            serverHelloExtensions: (exts) => {
                 const psk = exts.find((e) => e.type === ExtensionType.PRE_SHARED_KEY);
                 const rest = exts.filter((e) => e.type !== ExtensionType.PRE_SHARED_KEY);
                 return psk === undefined ? exts : [psk, ...rest];
             },
-            "not-last",
-            AlertDescription.ILLEGAL_PARAMETER,
-        );
+        });
+        const conn = await connectTls(resumingConnectOptions(sim, ticket));
+        expect(conn.state.state).toBe("open");
+        expect(conn.sessionReused).toBe(true);
+        expect(conn.peerCertificate).toBeUndefined();
     });
 
     it("rejects a ServerHello with a duplicate pre_shared_key", async () => {

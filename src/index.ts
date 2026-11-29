@@ -117,10 +117,10 @@ export type {
 export type { CertificateSignatureAlgorithm } from "./certificates/signature-algorithm.js";
 
 export { SessionCache } from "./session/session-cache.js";
-export type { ResumptionTicket } from "./session/session-cache.js";
-// The canonical cross-package resumption record (contracts) — the shape
-// TlsOptions.resumptionTicket consumes and getResumptionTicket returns.
-export type { TlsResumptionTicket } from "./types.js";
+// ResumptionTicket is the contracts TlsResumptionTicket under its historical
+// local name (alias in types.ts) — the same record TlsOptions.resumptionTicket
+// consumes and getResumptionTicket returns, server lifetime hint included.
+export type { ResumptionTicket, TlsResumptionTicket } from "./types.js";
 
 export {
     hkdfExpandLabel,

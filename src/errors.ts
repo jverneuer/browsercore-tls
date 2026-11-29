@@ -329,8 +329,6 @@ export type PskSelectionFailureReason =
     | "unsolicited"
     /** The extension appeared more than once in the ServerHello. */
     | "duplicate"
-    /** The extension was not the last extension of the ServerHello. */
-    | "not-last"
     /** The body was not exactly one uint16 (selected_identity). */
     | "malformed"
     /** selected_identity was not 0 — we advertise exactly one identity. */
