@@ -590,12 +590,22 @@ drives the outcome end to end:
 - The outcome is exposed as `TlsConnection.sessionReused` (false after every
   full handshake, including a declined offer); the negotiated suite of the
   resumed session is `TlsConnection.cipherSuite` as always.
+- A resumed connection gets the same post-ServerHello machinery as a full
+  one: the server flight is consumed through the reassembly buffer
+  (coalesced or fragmented records alike), an ALPS ack in the resumed
+  EncryptedExtensions obligates the client's application_settings message
+  before its Finished exactly as on a full handshake (BoringSSL carries
+  `has_application_settings` across the resume — ssl/tls13_client.cc
+  `do_send_client_encrypted_extensions` has no session_reused guard), and
+  post-handshake NewSessionTickets are reassembled, parsed, and cached the
+  same way.
 
 What the client does not do: it never obtains tickets across connections by
 itself — the per-connection `SessionCache` holds only what THIS connection
-received, and there is no cross-connection store and no offer policy
-(when-to-offer, expiry, single-use pop). The caller supplies the ticket;
-plumbing a store through `TlsOptions` is tracked in #91.
+received (a resumed connection's NewSessionTickets land there too), and
+there is no cross-connection store and no offer policy (when-to-offer,
+expiry, single-use pop). The caller supplies the ticket; plumbing a store
+through `TlsOptions` is tracked in #91.
 
 ## Not implemented
 
