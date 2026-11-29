@@ -26,7 +26,7 @@
 // maintaining a local mirror, and every import site (barrel, tests, consumers)
 // keeps its import path through this module.
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
-import { TlsCertificateError, TlsHandshakeError, ensureTlsError } from "../errors.js";
+import { TlsHandshakeError, TlsMalformedExtensionError, TlsCertificateError, ensureTlsError } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
 import { validateHostname } from "./hostname.js";
 import {
@@ -35,28 +35,56 @@ import {
     readTlv,
 } from "./der.js";
 import { parseSignatureAlgorithm, type CertificateSignatureAlgorithm } from "./signature-algorithm.js";
-import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT, parsePathLenConstraint } from "./ca-constraints.js";
+import { hasKeyUsageBit, KEY_USAGE_KEY_CERT_SIGN_BIT } from "./ca-constraints.js";
 import {
     buildCertificatePath,
     type CertificateChain,
+    type CertificateExtension,
     type ParsedCertificate,
     type TrustAnchor,
 } from "./certificate-path.js";
 import {
     parseBasicConstraints,
     parseCommonName,
+    parseExtendedKeyUsage,
     parseExtensionsBlock,
     parseKeyUsage,
     parseName,
     parseSubjectAltNames,
+    parseNameConstraints,
+    BASIC_CONSTRAINTS_OID,
+    EXTENDED_KEY_USAGE_OID,
+    KEY_USAGE_OID,
+    SUBJECT_ALT_NAME_OID,
+    type GeneralNames,
+    type NameConstraints,
 } from "./cert-extensions.js";
+import {
+    parseAuthorityInfoAccess,
+    parseCertificatePolicies,
+    parseInhibitAnyPolicy,
+    parsePolicyConstraints,
+    parsePolicyMappings,
+    parseSubjectKeyIdentifier,
+    parseAuthorityKeyIdentifier,
+    AUTHORITY_INFO_ACCESS_OID,
+    AUTHORITY_KEY_IDENTIFIER_OID,
+    CERTIFICATE_POLICIES_OID,
+    INHIBIT_ANY_POLICY_OID,
+    NAME_CONSTRAINTS_OID,
+    POLICY_CONSTRAINTS_OID,
+    POLICY_MAPPINGS_OID,
+    SUBJECT_KEY_IDENTIFIER_OID,
+} from "./extension-values.js";
 
 export type { Certificate };
 
 // The chain/anchor types live in the path module (its dependency-leaf position
 // lets certificates.ts import them one-way, no cycle); re-exported so the
 // historical import path (certificates.js) stays the single public surface.
-export type { CertificateChain, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
+// CertificateExtension is re-exported because ParsedCertificate.extensions is
+// part of the public parsed-certificate shape.
+export type { CertificateChain, CertificateExtension, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
 export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificate-path.js";
 
 /**
@@ -179,34 +207,123 @@ export function parseCertificateDetails(buf: Uint8Array): ParsedCertificate {
     // keyCertSign when the extension is there at all.
     let keyUsagePresent = false;
     let keyUsageKeyCertSign = false;
+    // extendedKeyUsage PRESENCE is tracked separately from its OID list for
+    // the same reason: an EMPTY EKU sequence is "present, permitting nothing"
+    // and fails the SERVER_AUTH rule, while an absent extension is accepted
+    // (Chrome's kEkuNotPresent warning only).
+    let extendedKeyUsagePresent = false;
+    let extendedKeyUsage: readonly string[] = [];
     let isCa = false;
     let pathLenConstraint: number | null = null;
     let commonName: string | undefined;
+    // The strict parse-time VALUE checks (see the module comment of
+    // extension-values.ts): every extension BoringSSL's
+    // ParsedCertificate::Create parses — critical or not — gets its value
+    // validated here, in the SAME order as parsed_certificate.cc so the
+    // reported failure matches Chrome's when several values are malformed.
+    let nameConstraints: NameConstraints | null = null;
+    let sanDetails: GeneralNames | null = null;
+    // The full ordered extension inventory — every extension with its critical
+    // flag and raw extnValue contents — is what the critical-extension policy
+    // iterates on the built path (RFC 5280 §4.2 via BoringSSL
+    // VerifyNoUnconsumedCriticalExtensions).
+    let extensionInventory: readonly CertificateExtension[] = [];
 
     while (o < tbs.end) {
         const tag = peekTag(buf, o);
         if (tag === 0xa3) {
             // extensions [3] EXPLICIT: a SEQUENCE OF Extension inside a [3] wrapper.
             const extWrapper = readTlv(buf, o);
-            const extensions = parseExtensionsBlock(buf, extWrapper.valueStart, extWrapper.end);
-            for (const ext of extensions) {
-                switch (ext.oid) {
-                    case "2.5.29.17":
-                        subjectAltNames = parseSubjectAltNames(ext.value);
-                        break;
-                    case "2.5.29.15":
-                        keyUsagePresent = true;
-                        ({ digitalSignature: keyUsageDigitalSignature, keyEncipherment: keyUsageKeyEncipherment } =
-                            parseKeyUsage(ext.value));
-                        keyUsageKeyCertSign = hasKeyUsageBit(ext.value, KEY_USAGE_KEY_CERT_SIGN_BIT);
-                        break;
-                    case "2.5.29.19":
-                        isCa = parseBasicConstraints(ext.value);
-                        pathLenConstraint = parsePathLenConstraint(ext.value);
-                        break;
-                    default:
-                        break;
+            extensionInventory = parseExtensionsBlock(buf, extWrapper.valueStart, extWrapper.end);
+            const byOid = new Map(extensionInventory.map((ext) => [ext.oid, ext]));
+            // ParsedCertificate::Create's processing order (parsed_certificate.cc
+            // 154-288) — the FIRST malformed value in this order is the failure
+            // Chrome reports, so the order is part of the parity contract.
+            const basicConstraintsExt = byOid.get(BASIC_CONSTRAINTS_OID);
+            if (basicConstraintsExt !== undefined) {
+                // kFailedParsingBasicConstraints — a malformed value rejects
+                // the certificate whether the extension is critical or not.
+                ({ isCa, pathLenConstraint } = parseBasicConstraints(basicConstraintsExt.value));
+            }
+            const keyUsageExt = byOid.get(KEY_USAGE_OID);
+            if (keyUsageExt !== undefined) {
+                keyUsagePresent = true;
+                ({ digitalSignature: keyUsageDigitalSignature, keyEncipherment: keyUsageKeyEncipherment } =
+                    parseKeyUsage(keyUsageExt.value));
+                keyUsageKeyCertSign = hasKeyUsageBit(keyUsageExt.value, KEY_USAGE_KEY_CERT_SIGN_BIT);
+            }
+            const extendedKeyUsageExt = byOid.get(EXTENDED_KEY_USAGE_OID);
+            if (extendedKeyUsageExt !== undefined) {
+                // SEQUENCE OF KeyPurposeId; a malformed value throws
+                // here (BoringSSL kFailedParsingEku rejects the
+                // certificate at parse time the same way).
+                extendedKeyUsagePresent = true;
+                extendedKeyUsage = parseExtendedKeyUsage(extendedKeyUsageExt.value);
+            }
+            const subjectAltNameExt = byOid.get(SUBJECT_ALT_NAME_OID);
+            if (subjectAltNameExt !== undefined) {
+                // kFailedParsingSubjectAltName: GeneralNames::Create parses
+                // the value for EVERY certificate carrying the extension.
+                sanDetails = parseSubjectAltNames(subjectAltNameExt.value);
+                subjectAltNames = sanDetails.dnsNames;
+                // RFC 5280 §4.1.2.6 via parsed_certificate.cc:193-202 — a
+                // certificate whose subject is EMPTY must carry the SAN
+                // extension as critical ("then the subject name MUST be an
+                // empty sequence and the subjectAltName extension MUST be
+                // critical"); kSubjectAltNameNotCritical otherwise rejects.
+                // (An empty subject SEQUENCE is `30 00` — its content span is
+                // empty, i.e. valueStart === end.)
+                if (subjectTlv.valueStart >= subjectTlv.end && !subjectAltNameExt.critical) {
+                    throw new TlsMalformedExtensionError(
+                        SUBJECT_ALT_NAME_OID,
+                        "subject is empty, so the subjectAltName extension MUST be critical (RFC 5280 §4.1.2.6; kSubjectAltNameNotCritical)",
+                    );
                 }
+            }
+            const nameConstraintsExt = byOid.get(NAME_CONSTRAINTS_OID);
+            if (nameConstraintsExt !== undefined) {
+                // kFailedParsingNameConstraints: the value is parsed for
+                // EVERY certificate carrying the extension — a malformed
+                // nameConstraints value rejects the certificate critical or
+                // not (parsed_certificate.cc:206-213).
+                nameConstraints = parseNameConstraints(nameConstraintsExt.value, nameConstraintsExt.critical);
+            }
+            const authorityInfoAccessExt = byOid.get(AUTHORITY_INFO_ACCESS_OID);
+            if (authorityInfoAccessExt !== undefined) {
+                // kFailedParsingAia (parsed_certificate.cc:216-225).
+                parseAuthorityInfoAccess(authorityInfoAccessExt.value, AUTHORITY_INFO_ACCESS_OID);
+            }
+            const certificatePoliciesExt = byOid.get(CERTIFICATE_POLICIES_OID);
+            if (certificatePoliciesExt !== undefined) {
+                // kFailedParsingPolicies — parse-time mode tolerates unknown
+                // qualifier OIDs (fail_parsing_unknown_qualifier_oids=false)
+                // but still polices the exact structure.
+                parseCertificatePolicies(certificatePoliciesExt.value, CERTIFICATE_POLICIES_OID);
+            }
+            const policyConstraintsExt = byOid.get(POLICY_CONSTRAINTS_OID);
+            if (policyConstraintsExt !== undefined) {
+                // kFailedParsingPolicyConstraints (parsed_certificate.cc:239-246).
+                parsePolicyConstraints(policyConstraintsExt.value, POLICY_CONSTRAINTS_OID);
+            }
+            const policyMappingsExt = byOid.get(POLICY_MAPPINGS_OID);
+            if (policyMappingsExt !== undefined) {
+                // kFailedParsingPolicyMappings (parsed_certificate.cc:249-255).
+                parsePolicyMappings(policyMappingsExt.value, POLICY_MAPPINGS_OID);
+            }
+            const inhibitAnyPolicyExt = byOid.get(INHIBIT_ANY_POLICY_OID);
+            if (inhibitAnyPolicyExt !== undefined) {
+                // kFailedParsingInhibitAnyPolicy (parsed_certificate.cc:258-264).
+                parseInhibitAnyPolicy(inhibitAnyPolicyExt.value, INHIBIT_ANY_POLICY_OID);
+            }
+            const subjectKeyIdentifierExt = byOid.get(SUBJECT_KEY_IDENTIFIER_OID);
+            if (subjectKeyIdentifierExt !== undefined) {
+                // kFailedParsingSubjectKeyIdentifier (parsed_certificate.cc:267-275).
+                parseSubjectKeyIdentifier(subjectKeyIdentifierExt.value, SUBJECT_KEY_IDENTIFIER_OID);
+            }
+            const authorityKeyIdentifierExt = byOid.get(AUTHORITY_KEY_IDENTIFIER_OID);
+            if (authorityKeyIdentifierExt !== undefined) {
+                // kFailedParsingAuthorityKeyIdentifier (parsed_certificate.cc:278-287).
+                parseAuthorityKeyIdentifier(authorityKeyIdentifierExt.value, AUTHORITY_KEY_IDENTIFIER_OID);
             }
             o = extWrapper.end;
         } else if (tag === 0xa1 || tag === 0xa2) {
@@ -246,6 +363,9 @@ export function parseCertificateDetails(buf: Uint8Array): ParsedCertificate {
         keyUsageKeyEncipherment,
         keyUsagePresent,
         keyUsageKeyCertSign,
+        extensions: extensionInventory,
+        extendedKeyUsagePresent,
+        extendedKeyUsage,
         signatureAlgorithm,
         selfSigned,
         signatureValue,
@@ -254,6 +374,16 @@ export function parseCertificateDetails(buf: Uint8Array): ParsedCertificate {
         subjectDn,
         issuerDn,
         pathLenConstraint,
+        // The strict parse-time results the name-constraint engine consumes:
+        // the parsed SAN (null when the extension is absent) and the parsed
+        // nameConstraints (null when absent). The subject/issuer RDNSequence
+        // VALUEs (outer SEQUENCE tag stripped) are the DN-matching operands —
+        // the same form BoringSSL passes as normalized_subject() /
+        // directoryName constraint bytes.
+        sanNames: sanDetails,
+        nameConstraints,
+        subjectNameValue: buf.subarray(subjectTlv.valueStart, subjectTlv.end),
+        issuerNameValue: buf.subarray(issuerTlv.valueStart, issuerTlv.end),
     };
     // Under exactOptionalPropertyTypes, an optional `?:` property must be
     // omitted rather than set to undefined. Only attach `commonName` when we
@@ -351,7 +481,7 @@ export function verifyChain(
         //    the first fully valid one, never verify a pair twice.
         const built = buildCertificatePath(chain, trustAnchors, provider, now);
         if (built.kind === "unanchored") {
-            throw new TlsCertificateError(built.reason, built.message);
+            throw new TlsCertificateError(built.reason, built.message, built.details === undefined ? undefined : { details: built.details });
         }
         return Promise.resolve();
     } catch (cause) {

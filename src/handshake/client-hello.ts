@@ -14,12 +14,17 @@ import type {
     ClientHelloConfig,
     KeyPair,
     NamedGroup,
+    PskIdentity,
     ProtocolVersion,
     SignatureScheme,
 } from "../types.js";
 import { TlsHandshakeError } from "../errors.js";
 import { ExtensionType, isGreaseValue, namedGroupToWire, signatureSchemeToWire } from "../extensions/extensions.js";
 export { isGreaseValue } from "../extensions/extensions.js";
+// The wire-ready PSK identity is a domain type (types.ts one-source-of-truth);
+// re-exported here so ClientHello consumers find it at the builder's surface.
+export type { PskIdentity };
+import { buildPskExtensionBody } from "../session/psk-extension.js";
 import { HandshakeType } from "./handshake-types.js";
 import { CIPHER_SUITE_CODES } from "../iana/index.js";
 import { computePaddingExtensionBody } from "../record/record-padding.js";
@@ -197,6 +202,19 @@ export function cipherSuiteToWire(suite: CipherSuite): number {
  * The `random` source and `provider` are required (no singleton
  * fallback) so callers control all randomness; tests pin `random` for
  * deterministic sentinels.
+ *
+ * When `psk` is supplied, the `pre_shared_key` extension (RFC 8446 §4.2.11) is
+ * appended as the ABSOLUTE last extension — after the trailing GREASE and the
+ * padding extension (BoringSSL: "The PSK extension must be last, including
+ * after the padding", ssl/extensions.cc `ssl_add_clienthello_tlsext`). Its
+ * binder is a ZERO placeholder of the ticket hash's length; the caller
+ * computes the real binder over the truncated message afterwards (see
+ * `session/binder.ts` — truncate → `computePskBinder` → `patchPskBinder`,
+ * BoringSSL's build-then-patch order in ssl/handshake_client.cc
+ * `ssl_add_client_hello`). The padding probe includes the PSK extension's
+ * bytes (bssl:extensions.cc adds `psk_extension_len` into the header length
+ * before choosing the padding). Without `psk` the output is byte-identical to
+ * a non-resuming ClientHello (no ext 41 bytes anywhere).
  */
 export function buildClientHello(
     config: ClientHelloConfig,
@@ -204,6 +222,7 @@ export function buildClientHello(
     random: () => number,
     provider: CryptoProvider,
     cookie?: Uint8Array,
+    psk?: PskIdentity,
 ): Uint8Array {
     const sentinels = config.grease ? drawGreaseSentinels(random) : undefined;
 
@@ -244,12 +263,21 @@ export function buildClientHello(
 
     // Build base extensions (with zero padding) to measure the ClientHello size.
     // The GREASE sentinels are drawn once above so the probe and the padded
-    // rebuild emit byte-identical sentinel values.
-    const baseExtensions = buildClientHelloExtensions(config, keyPairs, sentinels, provider, cookie);
+    // rebuild emit byte-identical sentinel values. The PSK extension bytes
+    // (zero-placeholder binder) are deterministic, so the probe and the padded
+    // rebuild carry byte-identical pre_shared_key extensions.
+    const pskExtensionBytes = psk === undefined
+        ? undefined
+        : wrapExtension(ExtensionType.PRE_SHARED_KEY, buildPskExtensionBody(psk));
+    const baseExtensions = buildClientHelloExtensions(config, keyPairs, sentinels, provider, cookie, 0, pskExtensionBytes);
 
     // Record padding (RFC 7685 / RFC 8446 §4.1.2): measure the base ClientHello
     // (extensions built with zero padding), then rebuild with the computed
     // padding body so the total message hits `config.recordPadding` bytes.
+    // `baseExtensions` already carries the appended PSK extension, so the
+    // probe includes the PSK bytes — BoringSSL folds `psk_extension_len` into
+    // the header length before choosing the padding (ssl/extensions.cc
+    // `ssl_add_clienthello_tlsext`).
     let finalExtensions = baseExtensions;
     if (config.recordPadding !== undefined) {
         const bodyLenProbe =
@@ -260,7 +288,9 @@ export function buildClientHello(
         const probeMessageSize = 4 + bodyLenProbe;
         const paddingAmount = computePaddingExtensionBody(probeMessageSize, config);
         if (paddingAmount > 0) {
-            finalExtensions = buildClientHelloExtensions(config, keyPairs, sentinels, provider, cookie, paddingAmount);
+            finalExtensions = buildClientHelloExtensions(
+                config, keyPairs, sentinels, provider, cookie, paddingAmount, pskExtensionBytes,
+            );
         }
     }
 
@@ -304,6 +334,7 @@ function buildClientHelloExtensions(
     provider: CryptoProvider,
     cookie?: Uint8Array,
     paddingAmount = 0,
+    pskExtensionBytes?: Uint8Array,
 ): Uint8Array {
     const order = sentinels === undefined
         ? [...config.extensionOrder]
@@ -344,6 +375,17 @@ function buildClientHelloExtensions(
     // golden chrome-131 terminates with `5a5a 0001 00`.
     if (sentinels !== undefined) {
         parts.push(wrapExtension(sentinels.trailingExtension, new Uint8Array(1)));
+    }
+
+    // RFC 8446 §4.2.11: the pre_shared_key extension MUST be the last
+    // extension on the wire — after the padding extension AND after the
+    // trailing GREASE ("The PSK extension must be last, including after the
+    // padding", bssl:extensions.cc `ssl_add_clienthello_tlsext`; servers
+    // reject otherwise with SSL_R_PRE_SHARED_KEY_MUST_BE_LAST →
+    // illegal_parameter). The body carries a zero placeholder binder; the
+    // caller patches the real binder post-serialization (session/binder.ts).
+    if (pskExtensionBytes !== undefined) {
+        parts.push(pskExtensionBytes);
     }
 
     let total = 0;

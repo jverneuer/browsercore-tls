@@ -54,7 +54,19 @@
 
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
 import { TlsCertificateError, type CertificateFailureReason } from "../errors.js";
-import { constantTimeEqual } from "../utils.js";
+import { assertNever, constantTimeEqual } from "../utils.js";
+import type { GeneralNames } from "./general-names.js";
+import { nameMatchesExact } from "./name-match.js";
+import {
+    nameConstraintViolation,
+    type NameConstraintViolation,
+    type NameConstraints,
+} from "./name-constraints.js";
+import {
+    isCriticalExtensionHandled,
+    serverAuthEkuAcceptable,
+    CERTIFICATE_POLICIES_OID,
+} from "./extension-policy.js";
 
 // ONE definition rule (code-standards §22): `Certificate` is the canonical
 // contract shape; everything here is the tls-internal superset needed for path
@@ -63,12 +75,30 @@ import { constantTimeEqual } from "../utils.js";
 // import cycle; certificates.ts re-exports them unchanged.
 
 /**
+ * One entry of the ordered extension inventory of a parsed certificate
+ * (RFC 5280 §4.1.2.9): the dotted extnID, the critical flag (DEFAULT FALSE per
+ * §4.2), and the CONTENTS of the extnValue OCTET STRING. Produced by
+ * parseExtensionsBlock; consumed by the critical-extension policy
+ * (pathCriticalExtensionsError via extension-policy.ts).
+ */
+export interface CertificateExtension {
+    /** Dotted extnID OBJECT IDENTIFIER (RFC 5280 §4.1.2.9). */
+    readonly oid: string;
+    /** critical BOOLEAN, DEFAULT FALSE (RFC 5280 §4.2). */
+    readonly critical: boolean;
+    /** CONTENTS of the extnValue OCTET STRING (the DER-encoded extension value). */
+    readonly value: Uint8Array;
+}
+
+/**
  * tls-internal parsed certificate: the contract's {@link Certificate} plus the
  * fields path building needs that the contract deliberately does not carry.
  *
  * The DN byte spans are the issuer↔subject comparison key (see the module
  * comment); keyUsage presence and the keyCertSign bit, and the BasicConstraints
- * pathLenConstraint, feed the RFC 5280 §6.1.3 issuer-authorization checks.
+ * pathLenConstraint, feed the RFC 5280 §6.1.3 issuer-authorization checks; the
+ * extension inventory and the parsed extendedKeyUsage feed the extension-policy
+ * checks (RFC 5280 §4.2 criticals, SERVER_AUTH EKU).
  * `parseCertificate` keeps returning the bare contract type at the public
  * boundary — this superset travels only inside the package.
  */
@@ -87,6 +117,47 @@ export interface ParsedCertificate extends Certificate {
      * certificate and throws at parse time (see parsePathLenConstraint).
      */
     readonly pathLenConstraint: number | null;
+    /**
+     * The ordered extension inventory (RFC 5280 §4.1.2.9) — every extension
+     * the certificate carries, in wire order, with its critical flag and raw
+     * extnValue contents. The critical-extension policy iterates this list.
+     */
+    readonly extensions: readonly CertificateExtension[];
+    /**
+     * True when an extendedKeyUsage extension was present at all (RFC 5280
+     * §4.2.1.12). Presence matters independently of the OID list: an EMPTY
+     * EKU sequence is "present, permitting nothing" and fails the SERVER_AUTH
+     * rule, while an absent extension is accepted (Chrome's kEkuNotPresent
+     * warning only).
+     */
+    readonly extendedKeyUsagePresent: boolean;
+    /** The parsed EKU OID list (dotted, in order); empty when the extension is absent or empty. */
+    readonly extendedKeyUsage: readonly string[];
+    /**
+     * The parsed subjectAltName (RFC 5280 §4.2.1.6 GeneralNames) — null when
+     * the extension is absent. The name-constraint engine checks these names
+     * (BoringSSL IsPermittedCert's subject_alt_names operand); the presence
+     * of the EXTENSION (not the count of names) also decides whether the
+     * subject's emailAddress attributes fall under rfc822Name constraints.
+     */
+    readonly sanNames: GeneralNames | null;
+    /**
+     * The parsed nameConstraints extension (RFC 5280 §4.2.1.10) — null when
+     * absent. Its value is parsed for EVERY certificate carrying the
+     * extension (a malformed value is a rejected certificate, critical or
+     * not — kFailedParsingNameConstraints); its CONSTRAINTS apply to the
+     * certificates BELOW it on the path, never to itself.
+     */
+    readonly nameConstraints: NameConstraints | null;
+    /**
+     * The subject Name's RDNSequence VALUE bytes (outer SEQUENCE tag
+     * stripped) — the DN-matching operand for directoryName constraints and
+     * the self-issued test (BoringSSL's normalized_subject() operand, with
+     * the per-attribute normalization done inside the matcher).
+     */
+    readonly subjectNameValue: Uint8Array;
+    /** The issuer Name's RDNSequence VALUE bytes (tag stripped) — the self-issued test operand. */
+    readonly issuerNameValue: Uint8Array;
 }
 
 /**
@@ -146,6 +217,8 @@ export type CertificatePath =
         readonly reason: CertificatePathFailureReason;
         /** Diagnostic for the reported (deepest) failure; names the offender. */
         readonly message: string;
+        /** Structured outcome payload of the deepest failure, if it has one. */
+        readonly details?: Record<string, unknown> | undefined;
         /** The certificate the failure is attributed to. */
         readonly certificate: ParsedCertificate;
         /** Wire index of `certificate` in the server-sent list (leaf is 0). */
@@ -157,11 +230,17 @@ export type CertificatePath =
 /**
  * A structured path-check failure: the discriminated reason plus the fully
  * rendered diagnostic (narrowed to the path-check reasons — the cores never
- * produce "no-anchors", which verifyChain raises before building).
+ * produce "no-anchors", which verifyChain raises before building). `details`
+ * carries the structured outcome payload where one exists (the name-constraint
+ * check puts the discriminated BoringSSL outcome under `nameConstraint`);
+ * undefined otherwise. Exported because the extension-policy path checks live
+ * beside the other checks here and share the shape with their throwing
+ * wrappers.
  */
-interface PathCheckFailure {
+export interface PathCheckFailure {
     readonly reason: CertificatePathFailureReason;
     readonly message: string;
+    readonly details?: Record<string, unknown> | undefined;
 }
 
 /**
@@ -174,6 +253,7 @@ interface PathCheckFailure {
 interface AttemptFailure {
     readonly reason: CertificatePathFailureReason;
     readonly message: string;
+    readonly details?: Record<string, unknown> | undefined;
     readonly depth: number;
     readonly certificate: ParsedCertificate;
     readonly certificateIndex: number;
@@ -227,8 +307,12 @@ function findPinnedAnchor(cert: ParsedCertificate, trustAnchors: readonly TrustA
  * Run the path checks on a completed candidate path (RFC 5280 §6.1.2–§6.1.4,
  * in verifyChain's documented order) WITHOUT throwing; the first failure is
  * returned so the search can record it and backtrack. `anchor` is the trust
- * anchor that completed this path — exempt from all three checks (trusted a
- * priori), including when a pinned anchor sits at the top of the path.
+ * anchor that completed this path — exempt from all the checks (trusted a
+ * priori), including when a pinned anchor sits at the top of the path. The
+ * extension-policy checks run AFTER the EKU check to mirror Chrome's
+ * per-certificate processing order (EKU in BasicCertificateProcessing, the
+ * critical-extension sweep in PrepareForNextCertificate / WrapUp — both after
+ * VerifyExtendedKeyUsage).
  */
 function validateBuiltPath(
     path: readonly ParsedCertificate[],
@@ -238,7 +322,10 @@ function validateBuiltPath(
     return (
         pathValidityWindowError(path, now) ??
         pathCaConstraintsError(path) ??
-        pathLengthConstraintsError(path, anchor)
+        pathLengthConstraintsError(path, anchor) ??
+        pathNameConstraintsError(path, anchor) ??
+        pathServerAuthEkuError(path, anchor) ??
+        pathCriticalExtensionsError(path, anchor)
     );
 }
 
@@ -290,6 +377,7 @@ export function buildCertificatePath(
             note({
                 reason: invalid.reason,
                 message: invalid.message,
+                details: invalid.details,
                 depth: path.length + 1,
                 certificate: current,
                 certificateIndex: path.length - 1,
@@ -318,6 +406,7 @@ export function buildCertificatePath(
             note({
                 reason: invalid.reason,
                 message: invalid.message,
+                details: invalid.details,
                 depth: path.length + 1,
                 certificate: current,
                 certificateIndex: path.length - 1,
@@ -403,6 +492,7 @@ export function buildCertificatePath(
         kind: "unanchored",
         reason: failure.reason,
         message: failure.message,
+        details: failure.details,
         certificate: failure.certificate,
         certificateIndex: failure.certificateIndex,
         candidateCount: failure.candidateCount,
@@ -548,6 +638,270 @@ export function pathLengthConstraintsError(
 /** Throwing wrapper around {@link pathLengthConstraintsError} (see it for the WHY). */
 export function checkPathLengthConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
     const failure = pathLengthConstraintsError(path, anchor);
+    if (failure !== undefined) {
+        throw new TlsCertificateError(failure.reason, failure.message);
+    }
+}
+
+/**
+ * Render a BoringSSL name-constraint outcome into the diagnostic that names
+ * the constrained certificate, the constraint holder and the offending name,
+ * with the excluded / not-permitted distinction carried verbatim (BoringSSL
+ * reports both through kNotPermittedByNameConstraints / kTooManyName
+ * ConstraintChecks; the sub-kind is this verifier's added detail).
+ */
+function nameConstraintViolationMessage(
+    subjectIndex: number,
+    subject: ParsedCertificate,
+    holderDescription: string,
+    violation: NameConstraintViolation,
+): string {
+    const subjectName = `certificate at index ${subjectIndex} (issuer DN "${subject.issuer}")`;
+    switch (violation.kind) {
+        case "excluded":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                `${violation.form} "${violation.name}" matches an excludedSubtrees entry`
+            );
+        case "not-permitted":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                `${violation.form} "${violation.name}" matches no permittedSubtrees entry`
+            );
+        case "unsupported-name-form":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                `its subjectAltName carries a ${violation.form} constrained by a CRITICAL nameConstraints extension — ` +
+                "RFC 5280 §4.2.1.10 requires processing the constraint or rejecting the certificate"
+            );
+        case "subject-email-unreadable":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                "its subject (no subjectAltName present) carries an emailAddress attribute that cannot be parsed under an rfc822Name constraint"
+            );
+        case "too-many-checks":
+            return (
+                `${subjectName} violates the name constraints of ${holderDescription}: ` +
+                "the name × constraint combinations exceed the 2^20 DoS limit (kTooManyNameConstraintChecks)"
+            );
+        default:
+            // The union is exhausted; assertNever keeps it that way at
+            // compile time (code-standards §15).
+            return assertNever(violation);
+    }
+}
+
+/**
+ * nameConstraints enforcement along the built path (RFC 5280 §4.2.1.10,
+ * BoringSSL `NameConstraints::IsPermittedCert` driven from
+ * verify_certificate_chain.cc): the constraints of every certificate ABOVE a
+ * path certificate apply to it — the trust anchor's included, because this
+ * verifier's anchors are caller-supplied, exactly Chrome's
+ * `additional_trust_anchors_with_constraints` which Chromium's
+ * net/cert/cert_verify_proc_builtin.cc arms with
+ * `WithEnforceAnchorConstraints` —
+ * and NEVER the constraints of the certificate itself (BoringSSL accumulates
+ * `name_constraints_list_` in PrepareForNextCertificate and checks the NEXT
+ * certificates against it; the root's own name is never checked — "Don't do
+ * any other checks for root certificates"). A SELF-ISSUED non-target
+ * certificate skips the check ("If certificate i is self-issued and it is
+ * not the final certificate in the path, skip this step for certificate i" —
+ * verify_certificate_chain.cc:1176-1178; self-issued = normalized subject
+ * equals normalized issuer, IsSelfIssued at :132-134).
+ *
+ * Checking order mirrors BoringSSL's list: the anchor's constraints first
+ * (ApplyTrustAnchorConstraints pushes them at the root step), then the
+ * intermediates top-down. Runs ONLY from the anchor-supplied path builder —
+ * hostname-only mode never sees it.
+ */
+export function pathNameConstraintsError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+): PathCheckFailure | undefined {
+    for (const [subjectIndex, subject] of path.entries()) {
+        // The anchor certificate is exempt from being CHECKED (trusted a
+        // priori; BoringSSL's verification loop `continue`s past the root) —
+        // including when it sits ON the path as a pinned identity match.
+        if (isAnchorOnPath(subject, anchor)) {
+            continue;
+        }
+        const subjectIsTarget = subjectIndex === 0;
+        // IsSelfIssued (verify_certificate_chain.cc:132-134): normalized
+        // subject == normalized issuer. The exact-match name comparator is
+        // that test (see name-match.ts for the equivalence argument).
+        const selfIssued = nameMatchesExact(subject.subjectNameValue, subject.issuerNameValue);
+        // Constraint holders ABOVE the subject, in BoringSSL's list order:
+        // the anchor (when it is not itself the pinned top-of-path entry —
+        // that entry is covered by the path sweep below), then the path
+        // certificates from the top down to the one just above the subject.
+        const anchorIsOnPath = path.some((cert) => isAnchorOnPath(cert, anchor));
+        const holders: readonly { readonly description: string; readonly constraints: NameConstraints }[] = [
+            ...(anchorIsOnPath || anchor.nameConstraints === null
+                ? []
+                : [{ description: `the trust anchor (issuer DN "${anchor.issuer}")`, constraints: anchor.nameConstraints }]),
+            ...path
+                .slice(subjectIndex + 1)
+                .toReversed()
+                .filter((holder) => holder.nameConstraints !== null)
+                .map((holder) => ({
+                    description: `certificate at index ${path.indexOf(holder)} (issuer DN "${holder.issuer}")`,
+                    constraints: holder.nameConstraints as NameConstraints,
+                })),
+        ];
+        for (const holder of holders) {
+            const violation = nameConstraintViolation(
+                holder.constraints,
+                subject.sanNames,
+                subject.subjectNameValue,
+                subjectIsTarget,
+                selfIssued,
+            );
+            if (violation !== undefined) {
+                return {
+                    reason: "name-constraint-violation",
+                    message: nameConstraintViolationMessage(subjectIndex, subject, holder.description, violation),
+                    // The discriminated BoringSSL outcome rides in the thrown
+                    // error's `details.nameConstraint` (see
+                    // TlsCertificateError) — the caller-matchable form of the
+                    // message text.
+                    details: { nameConstraint: violation },
+                };
+            }
+        }
+    }
+    return undefined;
+}
+
+/** Throwing wrapper around {@link pathNameConstraintsError} (see it for the WHY). */
+export function checkPathNameConstraints(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
+    const failure = pathNameConstraintsError(path, anchor);
+    if (failure !== undefined) {
+        throw new TlsCertificateError(failure.reason, failure.message, failure.details === undefined ? undefined : { details: failure.details });
+    }
+}
+
+/**
+ * Whether `cert` IS the trust anchor on a completed path — the pinned identity
+ * match (self-signed, subject DN bytes AND SPKI bytes equal to the anchor's),
+ * exactly {@link findPinnedAnchor}'s rule. Only the anchor can sit ON a built
+ * path this way: when an anchor acts as the ISSUER of the top certificate it
+ * is never part of `path`, and any intermediate that matched an anchor by
+ * identity would have ended the path at that point. BoringSSL exempts the
+ * root the same way: ProcessRootCertificate runs and then `continue`s —
+ * "Don't do any other checks for root certificates" — so the trust anchor is
+ * never EKU- or critical-extension-checked (unless anchor-constraint
+ * enforcement is switched on, which Chrome does not do for root-store
+ * anchors).
+ */
+function isAnchorOnPath(cert: ParsedCertificate, anchor: TrustAnchor): boolean {
+    return (
+        cert.selfSigned &&
+        constantTimeEqual(anchor.subjectDn, cert.subjectDn) &&
+        constantTimeEqual(anchor.subjectPublicKeyInfo, cert.subjectPublicKeyInfo)
+    );
+}
+
+/**
+ * extendedKeyUsage as Chrome 140 enforces it (RFC 5280 §4.2.1.12, BoringSSL
+ * `VerifyExtendedKeyUsage` with KeyPurpose::SERVER_AUTH — the value
+ * cert_verify_proc_builtin.cc passes for every TLS-server verification): every
+ * certificate on the built path that carries an EKU extension must include
+ * id-kp-serverAuth (1.3.6.1.5.5.7.3.1) or anyExtendedKeyUsage (2.5.29.37.0);
+ * the deciding SERVER_AUTH error is `kEkuLacksServerAuth`, raised by "if
+ * (cert.has_extended_key_usage() && !has_server_auth_eku && !has_any_eku)" for
+ * the target and for EVERY issuer alike ("Legacy compatible" branch). A
+ * MISSING extension is accepted (leaf: only the kEkuNotPresent warning;
+ * intermediates: "At this time … some intermediates are lacking EKU in the
+ * world at large from common CA's, so we allow the noEKU case to permit
+ * everything."), and an EMPTY EKU sequence is present-but-permitting-nothing,
+ * so it fails. Code-signing/time-stamping/OCSP-signing EKUs alongside
+ * serverAuth are only warnings in this mode (`add_error_if_strict` → warning).
+ * The anchor is exempt (see {@link isAnchorOnPath}).
+ */
+export function pathServerAuthEkuError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+): PathCheckFailure | undefined {
+    for (const [index, cert] of path.entries()) {
+        if (isAnchorOnPath(cert, anchor)) {
+            continue;
+        }
+        if (!cert.extendedKeyUsagePresent) {
+            continue;
+        }
+        if (serverAuthEkuAcceptable(cert.extendedKeyUsage)) {
+            continue;
+        }
+        return {
+            reason: "missing-server-auth-eku",
+            message:
+                `certificate at index ${index} (issuer DN "${cert.issuer}") carries an extendedKeyUsage ` +
+                `extension without id-kp-serverAuth (1.3.6.1.5.5.7.3.1) or anyExtendedKeyUsage (2.5.29.37.0): ` +
+                `not usable for TLS server authentication`,
+        };
+    }
+    return undefined;
+}
+
+/** Throwing wrapper around {@link pathServerAuthEkuError} (see it for the WHY). */
+export function checkPathServerAuthEku(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
+    const failure = pathServerAuthEkuError(path, anchor);
+    if (failure !== undefined) {
+        throw new TlsCertificateError(failure.reason, failure.message);
+    }
+}
+
+/**
+ * Unrecognized critical extensions on the built path (RFC 5280 §4.2: "A
+ * certificate-using system MUST reject the certificate if it encounters a
+ * critical extension it does not recognize or a critical extension that
+ * contains information that it cannot process."), applied exactly like
+ * Chrome's built-in verifier: BoringSSL's `VerifyNoUnconsumedCriticalExtensions`
+ * runs for the target certificate (WrapUp) and for every intermediate
+ * (PrepareForNextCertificate), but NOT for the trust anchor ("Don't do any
+ * other checks for root certificates" in the verification loop; the anchor is
+ * only checked when trust-anchor CONSTRAINT enforcement is enabled, which
+ * Chrome does not do by default) — hence the {@link isAnchorOnPath} exemption.
+ * The recognized set is decided by extension-policy.ts
+ * ({@link isCriticalExtensionHandled}); nameConstraints (2.5.29.30) is in the
+ * recognized set because its constraints are now PROCESSED (see
+ * {@link pathNameConstraintsError}) — BoringSSL's IsHandledCriticalExtension
+ * accepts it for the same reason.
+ */
+export function pathCriticalExtensionsError(
+    path: readonly ParsedCertificate[],
+    anchor: TrustAnchor,
+): PathCheckFailure | undefined {
+    for (const [index, cert] of path.entries()) {
+        if (isAnchorOnPath(cert, anchor)) {
+            continue;
+        }
+        for (const ext of cert.extensions) {
+            if (!ext.critical) {
+                continue;
+            }
+            if (isCriticalExtensionHandled(ext.oid, ext.value, cert.extendedKeyUsagePresent)) {
+                continue;
+            }
+            const note =
+                ext.oid === CERTIFICATE_POLICIES_OID
+                    ? " (critical certificatePolicies must parse with only CPS or userNotice qualifiers — BoringSSL IsHandledCriticalExtension)"
+                    : "";
+            return {
+                reason: "unsupported-critical-extension",
+                message:
+                    `certificate at index ${index} (issuer DN "${cert.issuer}") carries an unrecognized ` +
+                    `critical extension (OID ${ext.oid}): RFC 5280 §4.2 requires rejecting critical ` +
+                    `extensions that cannot be processed${note}`,
+            };
+        }
+    }
+    return undefined;
+}
+
+/** Throwing wrapper around {@link pathCriticalExtensionsError} (see it for the WHY). */
+export function checkPathCriticalExtensions(path: readonly ParsedCertificate[], anchor: TrustAnchor): void {
+    const failure = pathCriticalExtensionsError(path, anchor);
     if (failure !== undefined) {
         throw new TlsCertificateError(failure.reason, failure.message);
     }

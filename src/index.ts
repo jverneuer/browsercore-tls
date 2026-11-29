@@ -21,6 +21,8 @@ export {
     TlsError,
     TlsHandshakeError,
     TlsCertificateError,
+    TlsMalformedExtensionError,
+    TlsPskError,
     TlsDecryptError,
     TlsAlertError,
     ensureTlsError,
@@ -74,6 +76,7 @@ export type {
     ServerHello,
     ServerHelloValidation,
     HandshakeType as TlsHandshakeType,
+    PskIdentity,
 } from "./handshake/handshake.js";
 
 export { ExtensionType, parseExtensions, findExtension, wireToNamedGroup } from "./extensions/extensions.js";
@@ -91,6 +94,7 @@ export { buildCertificatePath, MAX_PATH_INTERMEDIATES } from "./certificates/cer
 export type {
     Certificate,
     CertificateChain,
+    CertificateExtension,
     CertificatePath,
     CertificatePathFailureReason,
     ParsedCertificate,

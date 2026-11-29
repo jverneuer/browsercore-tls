@@ -97,7 +97,35 @@ export type CertificateFailureReason =
     /** An intermediate carries keyUsage but without the keyCertSign bit. */
     | "missing-key-cert-sign"
     /** A pathLenConstraint on an issuer is exceeded by the path below it. */
-    | "path-too-long";
+    | "path-too-long"
+    /**
+     * A path certificate (leaf or intermediate) carries a CRITICAL extension
+     * this verifier does not handle (RFC 5280 §4.2; BoringSSL
+     * `VerifyNoUnconsumedCriticalExtensions`). The message names the OID and
+     * the certificate. The trust anchor is exempt.
+     */
+    | "unsupported-critical-extension"
+    /**
+     * A path certificate (leaf or intermediate) carries an extendedKeyUsage
+     * extension that contains neither id-kp-serverAuth (1.3.6.1.5.5.7.3.1)
+     * nor anyExtendedKeyUsage (2.5.29.37.0) — BoringSSL
+     * `VerifyExtendedKeyUsage` KeyPurpose::SERVER_AUTH ("Legacy compatible",
+     * kEkuLacksServerAuth), the policy Chromium 140 enforces. A missing EKU
+     * EXTENSION is accepted; the message names the certificate.
+     */
+    | "missing-server-auth-eku"
+    /**
+     * A path certificate violates the nameConstraints extension of a
+     * certificate ABOVE it on the path (RFC 5280 §4.2.1.10; BoringSSL
+     * `NameConstraints::IsPermittedCert` → `kNotPermittedByNameConstraints`
+     * / `kTooManyNameConstraintChecks`, both SEVERITY_HIGH). The message
+     * names the constrained certificate (wire index + issuer DN), the
+     * constraint-holding certificate, and the offending name; the thrown
+     * error's `details.nameConstraint` carries the discriminated outcome.
+     * Constraints never apply to the certificate that carries them; the
+     * leaf's own nameConstraints apply to nothing (nothing follows it).
+     */
+    | "name-constraint-violation";
 
 /**
  * Certificate validation failed for a specific, typed reason (RFC 5280 §6.1
@@ -110,8 +138,14 @@ export type CertificateFailureReason =
  */
 export class TlsCertificateError extends TlsHandshakeError {
     public readonly reason: CertificateFailureReason;
+    /** Structured outcome payload where one exists (e.g. name-constraint outcomes); otherwise `{}`. */
+    public readonly details: Record<string, unknown>;
 
-    constructor(reason: CertificateFailureReason, message: string, options?: { cause?: Error }) {
+    constructor(
+        reason: CertificateFailureReason,
+        message: string,
+        options?: { cause?: Error; details?: Record<string, unknown> | undefined },
+    ) {
         // The detail message becomes the cause so TlsHandshakeError renders it
         // into the standard "TLS handshake failed during certificate: …"
         // message AND programmatic access to `.cause.message` stays uniform
@@ -120,6 +154,44 @@ export class TlsCertificateError extends TlsHandshakeError {
         super("certificate", { cause });
         this.name = "TlsCertificateError";
         this.reason = reason;
+        this.details = options?.details ?? {};
+    }
+}
+
+/**
+ * A certificate carries a KNOWN extension whose VALUE is structurally
+ * malformed (RFC 5280 §4.2 extension syntax; BoringSSL parses these values
+ * unconditionally in `ParsedCertificate::Create` — critical or not — and a
+ * failed parse rejects the whole certificate). A SUBCLASS of
+ * {@link TlsHandshakeError} (phase "certificate") so the existing phase-based
+ * alert mapping keeps working; `extensionOid` names the offending extension so
+ * callers can match without parsing messages.
+ */
+export class TlsMalformedExtensionError extends TlsHandshakeError {
+    public readonly extensionOid: string;
+
+    constructor(extensionOid: string, message: string) {
+        super("certificate", { cause: new Error(`${extensionOid}: ${message}`) });
+        this.name = "TlsMalformedExtensionError";
+        this.extensionOid = extensionOid;
+    }
+}
+
+/**
+ * A resumption-PSK input or wire artifact failed its validation (RFC 8446
+ * §4.2.11): a ticket outside the u16 identity range, a binder longer than the
+ * ClientHello it patches, or a ClientHello shorter than the binder tail that
+ * binder computation removes. Thrown instead of emitting or hashing corrupt
+ * bytes.
+ */
+export class TlsPskError extends Error {
+    public readonly kind = "TlsPskError" as const;
+    public override readonly cause: Error | undefined;
+
+    constructor(message: string, options?: { cause?: Error }) {
+        super(message);
+        this.name = "TlsPskError";
+        this.cause = options?.cause;
     }
 }
 

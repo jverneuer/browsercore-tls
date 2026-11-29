@@ -3,11 +3,15 @@
 [![npm version](https://img.shields.io/npm/v/@browsercore/tls)](https://www.npmjs.com/package/@browsercore/tls)
 [![CI](https://img.shields.io/github/actions/workflow/status/jverneuer/browsercore-tls/ci.yml?label=ci)](https://github.com/jverneuer/browsercore-tls/actions/workflows/ci.yml)
 
-A TLS 1.3-only client implemented entirely in TypeScript (RFC 8446). There is
-no TLS 1.2 fallback: a profile that cannot negotiate TLS 1.3 is rejected up
-front with a typed `TlsHandshakeError`, and a server that answers with a
-TLS 1.2 cipher suite or a downgrade sentinel aborts the handshake with the
-same typed error.
+A TLS 1.3 client implemented entirely in TypeScript (RFC 8446). The
+ClientHello is always the TLS 1.3 offer, and a server that answers with a
+downgrade sentinel aborts the handshake with a typed `TlsHandshakeError`. A
+server that instead selects TLS 1.2 completes a full TLS 1.2 handshake
+(RFC 5246: ECDHE with the six AEAD suites, session tickets consumed, no
+renegotiation) through the same `connectTls` API — a profile that cannot
+negotiate TLS 1.3 at all is still rejected up front. Full TLS 1.2 feature
+parity (resumption, client certificates, static-RSA suites) is tracked in
+#59.
 
 ## Responsibility
 
@@ -28,27 +32,62 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 ## Public API
 
 ```ts
-import { EventEmitter } from "node:events";
 import { connect } from "@browsercore/transport";
-import { connectTls, resolveProfile, TlsHandshakeError } from "@browsercore/tls";
+import { connectTls, TLS_1_3, type ClientHelloConfig, type CryptoProvider } from "@browsercore/tls";
+import type { DnsResolver, EventProvider, Net } from "@browsercore/contracts";
 
-const transport = await connect({ host: "example.com", port: 443 });
+// Injected by the composition root (browsersmith assembles the Platform):
+// the TCP + DNS adapters and the EventProvider backend. `crypto` and
+// `events` are REQUIRED injections with no fallback — the composition root
+// also supplies the Node-backed CryptoProvider.
+declare const platform: {
+    network: { tcp: Net; dns: DnsResolver };
+    events: EventProvider;
+};
+declare const crypto: CryptoProvider;
 
-// `events` is required: an injected EventProvider backend that decouples the
-// connection from node:events. Any runtime adapter satisfying the EventProvider
-// interface works (here a thin wrapper over Node's EventEmitter).
-const events = new EventEmitter();
+const transport = await connect({
+    host: "example.com",
+    port: 443,
+    net: platform.network.tcp,
+    dns: platform.network.dns,
+    events: platform.events,
+});
+
+// A browser profile translated into a ClientHelloConfig — cipher suites,
+// extension order, key shares, signature algorithms.
+const profile: ClientHelloConfig = {
+    cipherSuites: [
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_CHACHA20_POLY1305_SHA256",
+    ],
+    extensionOrder: [0, 10, 11, 13, 16, 23, 27, 35, 43, 45, 5, 51, 65281],
+    keyShareGroups: ["X25519MLKEM768", "x25519"],
+    signatureAlgorithms: [
+        "ecdsa_secp256r1_sha256",
+        "rsa_pss_rsae_sha256",
+        "rsa_pss_rsae_sha384",
+        "rsa_pss_rsae_sha512",
+        "ed25519",
+    ],
+    supportedVersions: [TLS_1_3],
+    serverName: "example.com",
+    grease: true,
+};
+
 const tls = await connectTls({
     transport,
     serverName: "example.com",
-    profile: resolveProfile("modern-tls13", "example.com"),
+    profile,
     alpnProtocols: ["h2", "http/1.1"],
     handshakeTimeoutMs: 10_000,
-    events,
+    crypto,
+    events: platform.events,
 });
 
-const response = await tls.read();
 await tls.write(new TextEncoder().encode("GET / HTTP/1.1\r\n"));
+const response = await tls.read();
 await tls.close();
 ```
 
@@ -58,27 +97,34 @@ await tls.close();
 | --- | --- | --- |
 | `TlsConnection` | interface | Public contract higher layers depend on |
 | `connectTls()` | function | Perform the TLS handshake over a transport |
+| `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `clock`, `compression`, `onDebug` |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
 | `TlsState` | discriminated union | `connecting \| handshaking \| open \| closed` |
 | `CloseReason` | discriminated union | Why a TLS connection closed |
 | `ProtocolVersion` | discriminated union | `TLS 1.2` / `TLS 1.3` with wire codes |
-| `CipherSuite` | string-literal union | Negotiated AEAD + hash |
-| `ClientHelloConfig` | interface | ClientHello configuration (placeholder for @browsercore/profiles) |
-| `TlsProfile` | interface | Named, reusable ClientHello config |
-| `resolveProfile()` | function | Look up a profile by name and fill in serverName |
+| `CipherSuite` | string-literal union | Offered + negotiated cipher suites (AEAD + hash); TLS 1.3 negotiates one of the four AEAD suites |
+| `ClientHelloConfig` | interface | ClientHello configuration — browser profiles (e.g. from `@browsercore/profiles`) translate into this shape |
+| `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
 | `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
-| `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long` |
+| `TlsMalformedExtensionError` | class | A known extension whose VALUE is structurally malformed; carries `extensionOid` (extends `TlsHandshakeError`, phase `"certificate"`) |
+| `ensureTlsError()` | function | Narrow a caught error to a typed `TlsError`, wrapping foreign errors |
+| `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long`, `unsupported-critical-extension`, `missing-server-auth-eku`, `name-constraint-violation` |
 | `TlsDecryptError` | class | Record decryption / auth failure |
 | `TlsAlertError` | class | TLS alert with level + description |
 | `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields; the canonical contract type) |
-| `ParsedCertificate` | interface | tls-internal superset of `Certificate` carrying the subject/issuer DN byte spans, keyUsage presence + keyCertSign bit, and `pathLenConstraint` |
-| `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order (breaking change in 0.4.19: the forced `root` field is gone) |
-| `TrustAnchor` | type alias | A parsed certificate trusted a priori (= `ParsedCertificate`; breaking change in 0.4.19: was `{ subjectPublicKeyInfo, subject }`) |
-| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored` — `reason` is one of `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long` (every certificate failure reason except `no-anchors`, which `verifyChain` raises before building), plus the fully rendered `message` and the certificate the failure names |
+| `ParsedCertificate` | interface | tls-internal superset of `Certificate` carrying the subject/issuer DN byte spans (plus the RDNSequence value spans for DN matching), keyUsage presence + keyCertSign bit, `pathLenConstraint`, the ordered extension inventory (`extensions`: `{ oid, critical, value }` per RFC 5280 §4.1.2.9), the parsed extendedKeyUsage OID list (`extendedKeyUsagePresent` + `extendedKeyUsage`), the parsed SAN (`sanNames`) and nameConstraints (`nameConstraints`) |
+| `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order — there is no `root` field |
+| `TrustAnchor` | type alias | A parsed certificate trusted a priori (= `ParsedCertificate`) |
+| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored` — `reason` is every `CertificateFailureReason` except `no-anchors` (which `verifyChain` raises before building), plus the fully rendered `message` and the certificate the failure names |
 | `buildCertificatePath()` / `parseCertificateDetails()` | functions | The pure RFC 5280 §6.1 path builder; the full internal parse behind `parseCertificate` |
 | `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
+| `SessionCache` | class | In-memory store of parsed NewSessionTickets keyed by server name |
+| `ResumptionTicket` | interface | A parsed NewSessionTicket plus its derived resumption PSK (returned by `TlsConnection.getResumptionTicket`) |
+| `runHandshake()` / `HandshakeContext` | function + interface | The engine SPI `TlsHandshakeEngine` consumers drive directly: the driver mutates the context's state and returns the application secrets |
+| `generateKeyShares()` | function | Key shares for the requested groups (delegates to `CryptoProvider`; unsupported groups are skipped) |
+| `hkdfExpandLabel()` / `deriveHandshakeSecrets()` / `deriveHandshakeTrafficSecrets()` / `deriveApplicationSecrets()` | functions | TLS 1.3 key schedule primitives (RFC 8446 §7.1) |
 | `Clock` | interface (re-export) | Canonical time source from `@browsercore/contracts`, injected via `TlsOptions.clock` |
 | `systemClock` | const | Default `Clock` over the plain JS globals (`Date.now`, `performance.now`, `setTimeout`) |
 
@@ -102,10 +148,6 @@ matters), ECDSA with SHA-256/384/512 (`ecdsa_secp256r1_sha256`,
 `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` — the curve in the name is
 the conventional pairing; verification uses the issuer's actual key), and
 Ed25519 (parameters absent).
-
-This is a breaking rename in 0.4.19: `Certificate.signatureScheme: SignatureScheme`
-(a scalar that threw at parse time for every OID outside four hardcoded
-entries) is replaced by `Certificate.signatureAlgorithm` above.
 
 ### Rejection policy
 
@@ -202,28 +244,164 @@ Exactly what is checked, and when:
    intermediate, and the anchor as issuer of the top intermediate — RFC 5280
    §6.1.1 (h) seeds the limit from the anchor) may have at most its
    `pathLenConstraint` non-self-issued intermediates below it.
+7. **extendedKeyUsage (SERVER_AUTH)** — on the built path, exactly as Chrome
+   140 enforces it (BoringSSL `VerifyExtendedKeyUsage` with
+   `KeyPurpose::SERVER_AUTH` — the value cert_verify_proc_builtin.cc passes for
+   every TLS-server verification — "Legacy compatible" branch): every path
+   certificate that CARRIES an EKU extension must include id-kp-serverAuth
+   (1.3.6.1.5.5.7.3.1) or anyExtendedKeyUsage (2.5.29.37.0), or the path fails
+   with `missing-server-auth-eku` (BoringSSL: `if (cert.has_extended_key_usage()
+   && !has_server_auth_eku && !has_any_eku) errors->AddError(kEkuLacksServerAuth)`
+   — raised for the target AND every issuer alike). An ABSENT extension is
+   accepted (on a leaf it is only Chrome's `kEkuNotPresent` warning; on
+   intermediates "we allow the noEKU case to permit everything"); an EMPTY EKU
+   sequence is present-but-permitting-nothing and fails; codeSigning /
+   timeStamping / OCSP-signing EKUs alongside serverAuth are warnings-only in
+   this mode (`add_error_if_strict`). The trust anchor is exempt (BoringSSL's
+   verification loop: "Don't do any other checks for root certificates").
+8. **Unrecognized critical extensions** — on the built path (RFC 5280 §4.2: "A
+   certificate-using system MUST reject the certificate if it encounters a
+   critical extension it does not recognize or a critical extension that
+   contains information that it cannot process"), mirroring BoringSSL's
+   `VerifyNoUnconsumedCriticalExtensions` + `IsHandledCriticalExtension` at the
+   BoringSSL revision Chromium 140 pins (0a0009998fa180695f3e2071805dc03c9a5f3124):
+   a CRITICAL extension fails the path with `unsupported-critical-extension`
+   (naming the OID and the certificate) unless it is in the recognized set —
+   exactly BoringSSL's: basicConstraints (2.5.29.19, processed),
+   keyUsage (2.5.29.15, keyCertSign processed; BoringSSL's own comment: "Key
+   Usage is NOT processed for end-entity certificates … however it is
+   considered 'handled' here in order to allow being marked as critical"),
+   extendedKeyUsage (2.5.29.37, processed — rule 7), subjectAltName
+   (2.5.29.17, processed — the hostname check), nameConstraints (2.5.29.30,
+   processed — rule 9; BoringSSL's branch is unconditional `return true`
+   BECAUSE it processes the constraints), policyMappings (2.5.29.33),
+   policyConstraints (2.5.29.36) and inhibitAnyPolicy (2.5.29.54) (accepted
+   like BoringSSL's unconditional `return true`; policy ENFORCEMENT is a
+   documented limitation below), certificatePolicies (2.5.29.32) when the
+   value parses with only CPS (1.3.6.1.5.5.7.2.1) or userNotice
+   (1.3.6.1.5.5.7.2.2) qualifiers — BoringSSL: "if the extension is marked
+   critical need to ensure there weren't any qualifiers other than User Notice
+   / CPS" — and MSApplicationPolicies (1.3.6.1.4.1.311.21.10) when an EKU
+   extension is also present (crbug.com/1439638). Everything else critical —
+   including cRLDistributionPoints (2.5.29.31), authorityInfoAccess
+   (1.3.6.1.5.5.7.1.1), the embedded SCT list (1.3.6.1.4.1.11129.2.4.2), the
+   CT poison extension (1.3.6.1.4.1.11129.2.4.3 — Chrome never accepts
+   pre-certificates here: `SimplePathBuilderDelegate::AcceptPreCertificates()`
+   returns false), and the Netscape certificate-type extension
+   (2.16.840.1.113730.1.1) — is rejected. The trust anchor is exempt in every
+   position (issuer or pinned identity — Chrome's loop skips the root), and
+   the checks run ONLY when trust anchors are supplied: hostname-only mode
+   performs no chain validation at all. The extension STRUCTURE is validated
+   at parse time like BoringSSL's `ParseExtensions`: at least one extension
+   when the block is present, every entry a SEQUENCE { OID, critical?,
+   OCTET STRING } with no trailing data, an explicit critical=FALSE rejected
+   (DER requires DEFAULT values be omitted, X.690 §11.5), duplicate OIDs
+   rejected, and a present-but-malformed EKU value rejected
+   (`kFailedParsingEku`).
+
+9. **nameConstraints (RFC 5280 §4.2.1.10)** — on the built path, processed
+   EXACTLY as BoringSSL pki/name_constraints.cc processes it for TLS server
+   authentication at the pinned revision. The extension VALUE is parsed for
+   EVERY certificate carrying it, critical or not (`kFailedParsingName
+   Constraints` rejects the certificate): the extnValue is one SEQUENCE {
+   permittedSubtrees [0] OPTIONAL, excludedSubtrees [1] OPTIONAL }, at least
+   one side present ("Conforming CAs MUST NOT issue certificates where name
+   constraints is an empty sequence"), each side SEQUENCE SIZE (1..MAX) OF
+   GeneralSubtree { base } with NO minimum/maximum (name_constraints.cc
+   179-181 rejects any element after the base — including an explicitly
+   encoded DEFAULT minimum), an iPAddress base of exactly 8 or 32 octets with
+   a contiguous-ones CIDR netmask, ASCII dNSName/rfc822Name bases, and no
+   unknown GeneralName tag. CONSTRAINTS apply to every certificate BELOW the
+   carrier — the trust anchor's included (Chrome arms caller-supplied
+   constrained anchors with `.WithEnforceAnchorConstraints()`) and never the
+   carrier itself ("Don't do any other checks for root certificates";
+   name_constraints_list_ is consumed by the NEXT certificates). A
+   SELF-ISSUED non-target certificate is skipped ("If certificate i is
+   self-issued and it is not the final certificate in the path, skip this
+   step for certificate i"). The per-name rules: dNSName suffix matching,
+   case-insensitive, label-boundary enforced ("foobar.com is not a match for
+   bar.com"), a leading-dot constraint permits SUBDOMAINS ONLY ("foo.bar.com
+   matches constraint .bar.com, but bar.com doesn't"), one trailing dot
+   stripped from BOTH sides, the EMPTY constraint matches everything,
+   wildcards are literal strings with BoringSSL's two special cases
+   (exclusions: "*.bar.com" matches constraint "foo.bar.com" — any expansion;
+   permissions: it matches only a constraint matching EVERY expansion);
+   iPAddress by netmask with no cross-family matching (an IPv6 SAN under
+   IPv4-only permitted subtrees is not permitted); directoryName by
+   RFC 5280 §7.1 subtree match (prefix-of-RDNs-in-order, per-attribute
+   normalization — verify_name_match.cc) applied to SAN directoryNames AND
+   the subject DN (unless the subject is empty with a SAN — RFC 5280 §4.1.2.6);
+   rfc822Name mailbox/domain forms plus the subject's emailAddress attributes
+   when NO SAN exists (RFC 5280 §4.2.1.10 legacy rule). commonName is NEVER
+   consulted: "this method does not check hostname or IP address in
+   commonName, which is deprecated (crbug.com/308330)"
+   (name_constraints.h:59-60) — and there is NO empty-SAN rejection rule at
+   the pinned revision (every check iterates the names actually present).
+   Constraints on forms BoringSSL does not process (URI, otherName,
+   x400Address, ediPartyName, registeredID) are ignored when the extension is
+   NON-critical (`constrained_name_types_ & kSupportedNameTypes` mask) and —
+   when critical — reject any certificate whose SAN carries that form
+   (name_constraints.cc:450-454, RFC 5280's MUST-process-or-reject). A DoS
+   ceiling caps name × constraint combinations at 2^20
+   (`kMaxChecks = 1048576`). Violations fail with
+   `name-constraint-violation`, naming the constrained certificate (wire
+   index + issuer DN), the constraint holder, the offending name and whether
+   it matched an excludedSubtrees entry or no permittedSubtrees entry. The
+   thrown error's `details.nameConstraint` carries the discriminated outcome:
+   `excluded` (matched an excludedSubtrees entry), `not-permitted` (matched
+   no permittedSubtrees entry), `unsupported-name-form`,
+   `subject-email-unreadable`, or `too-many-checks` (the DoS guard).
+
+10. **Malformed NON-critical extension values are rejected** —
+    BoringSSL's ParsedCertificate::Create parses the VALUE of basic
+    Constraints, keyUsage, extendedKeyUsage, subjectAltName, nameConstraints,
+    authorityInfoAccess, certificatePolicies, policyConstraints,
+    policyMappings, inhibitAnyPolicy, subjectKeyIdentifier and
+    authorityKeyIdentifier at certificate-parse time — critical or NOT — and
+    rejects the whole certificate on a malformed value (`kFailedParsing…`).
+    This verifier does the same with a typed `TlsMalformedExtensionError`
+    naming the extension OID. Faults per extension follow BoringSSL exactly
+    (e.g. an empty AIA list, an empty certificatePolicies sequence, duplicate
+    policy OIDs, qualifiers under anyPolicy restricted to CPS/userNotice —
+    unknown qualifier OIDs under OTHER policies are TOLERATED at parse time —
+    an empty policyConstraints sequence, an inhibitAnyPolicy that is not one
+    uint8 INTEGER, an authorityKeyIdentifier with only one of [1]/[2]);
+    explicitly-encoded cA=FALSE in basicConstraints is tolerated (BoringSSL's
+    own TODO — real certificates use the broken encoding), and an EMPTY
+    AuthorityKeyIdentifier SEQUENCE is legal. cRLDistributionPoints is
+    deliberately NOT value-parsed: `ParseCrlDistributionPoints` has no caller
+    in the parse path at the pinned revision, so a malformed value does not
+    reject the certificate in Chrome — and does not here.
 
 Every certificate-phase failure is a `TlsCertificateError` (a
 `TlsHandshakeError` with phase `"certificate"`) carrying a discriminated
 `reason`: `no-anchors` (verifyChain called with an empty anchor list — never a
 vacuous success), `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`,
-`not-a-ca`, `missing-key-cert-sign`, `path-too-long`. The message names the
-offending certificate (wire index + issuer DN) so an operator can identify it
-without re-running the handshake.
+`not-a-ca`, `missing-key-cert-sign`, `path-too-long`,
+`unsupported-critical-extension`, `missing-server-auth-eku`,
+`name-constraint-violation`. The message names the offending certificate (wire
+index + issuer DN — and, for the extension, EKU and name-constraint failures,
+the offending OID / offending name) so an operator can identify it without
+re-running the handshake. A malformed extension VALUE at PARSE time throws a
+`TlsMalformedExtensionError` (a `TlsHandshakeError` subclass with phase
+"certificate" carrying the `extensionOid`).
 
-Explicit limitations — current scope, tracked as a separate follow-up subset
-(not permanent design decisions): no revocation checking of any kind (no
-CRL, no OCSP — neither stapled nor fetched); no name constraints (RFC 5280
-§4.2.1.10); no AIA fetching; no policy constraints or certificate policies
-processing; no IP-address SAN matching; extended key usage is PARSED but NOT
-enforced (a leaf without serverAuth EKU is accepted); and unrecognized
-CRITICAL certificate extensions are currently ignored, although RFC 5280
-§4.2 requires rejecting a certificate with an unsupported critical extension.
-Additionally, DN comparison is byte-exact: a path whose issuer/subject
-encodings differ for the same DN (rare; real CAs copy the DER bytes) fails
-with `no-issuer` rather than being leniently matched, and the inner/outer
-AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced (the
-TBSCertificate identifier is authoritative).
+Explicit limitations of the current implementation: no revocation checking of any kind (no
+CRL, no OCSP — neither stapled nor fetched); no AIA fetching; no policy
+constraints / policy mappings / certificate-policies ENFORCEMENT (the
+critical-acceptance of those OIDs mirrors BoringSSL's parseability bar and the
+values are parsed per rule 10 — but the policy GRAPH is not evaluated, exactly
+like BoringSSL's own policy processing which this verifier does not implement;
+under Chrome's SERVER_AUTH verification the initial policy set is {anyPolicy},
+so these cannot make Chrome reject a path this verifier would accept); no
+IP-address SAN matching for the HOSTNAME check (name-constraint iPAddress
+checking IS implemented — rule 9). Additionally, DN comparison for path
+BUILDING is byte-exact: a path whose issuer/subject encodings differ for the
+same DN (rare; real CAs copy the DER bytes) fails with `no-issuer` rather than
+being leniently matched (the name-constraint DN matcher, by contrast, is
+BoringSSL's normalized per-attribute comparison — rule 9), and the
+inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced
+(the TBSCertificate identifier is authoritative).
 
 ## Dependency graph
 
@@ -236,11 +414,9 @@ TBSCertificate identifier is authoritative).
 
 `@browsercore/contracts` provides the `EventProvider` interface the connection
 composes (dependency injection, no `node:events` import), the canonical
-`Clock` (see [Time](#time--the-canonical-clock)), and the `TlsHandshakeEngine`
+`Clock` (see [Time](#time-the-canonical-clock)), and the `TlsHandshakeEngine`
 contract tls satisfies (see
-[TlsHandshakeEngine conformance](#tlshandshakeengine-conformance-contracts-026)).
-Shared build, lint, and test config comes from `@browsercore/dev` (see
-[Development](#development)).
+[TlsHandshakeEngine conformance](#tlshandshakeengine-conformance)).
 
 ## Architecture
 
@@ -267,6 +443,8 @@ connection.
 | `src/connection/handshake-messages.ts` | EncryptedExtensions/Certificate/Finished parsing, client Finished builder |
 | `src/handshake/hello-retry-request.ts` | HelloRetryRequest detection (RFC 8446 §4.1.3 sentinel) and cookie handling |
 | `src/connection/lifecycle.ts` | Timeouts (with phase-attributed errors), alerts, state transitions, post-handshake record dispatch |
+| `src/session/session-cache.ts` | NewSessionTicket parsing, resumption-PSK derivation, per-server ticket store |
+| `src/iana/` | Wire-code tables for cipher suites, named groups, signature schemes, and versions |
 
 Errors all carry a `kind` discriminator so callers can narrow and inspect
 without leaking backend specifics (`TlsHandshakeError(phase)`,
@@ -274,74 +452,103 @@ without leaking backend specifics (`TlsHandshakeError(phase)`,
 
 ## Time: the canonical Clock
 
-Since 0.4.17 this package has **no local Clock type**. `TlsOptions.clock`
-accepts the canonical `Clock` from `@browsercore/contracts` (`src/time.ts`,
-0.2.6), the single time contract the entire stack migrates onto (five
-package-local sibling clocks existed before; tls's `{ now; sleep }` shape was
-one of them and is deleted). The default `systemClock` implements the FULL
+`TlsOptions.clock` accepts the canonical `Clock` from `@browsercore/contracts`
+(`src/time.ts`) — the single time contract for the entire stack. The default
+`systemClock` implements the FULL
 contract (`now` / `monotonic` / `sleep` / `setTimeout` / `clearTimeout`) over
 the plain JS globals, so the same object can serve as the whole stack's
 `Platform.time` without a second adapter.
 
-tls itself only calls `now` and `sleep` today:
+tls itself calls `now` and `sleep`:
 
 - handshake timeout: `withTimeout` races the handshake against `clock.sleep`
 - certificate `notBefore`/`notAfter` validation via `now()` (epoch seconds)
 - NewSessionTicket timestamps and connection-id generation via `now()`
 
-`monotonic()` is available on the same seam for future deadline hardening:
-timeout code can migrate from a single `sleep(ms)` race to monotonic deadline
-math (immune to wall-clock jumps) with no signature change at call sites (noted
-where the timeout is computed, `src/connection/lifecycle.ts`). Unit contract:
+`monotonic()` is available on the same seam for deadline math immune to
+wall-clock jumps; the handshake timeout is computed from a single `sleep(ms)`
+race (`src/connection/lifecycle.ts`). Unit contract:
 `now()` is wall time (epoch ms, can jump); `monotonic()` is elapsed-time ms
 and never goes backwards, so never compare the two.
 
-## TlsHandshakeEngine conformance (contracts 0.2.6)
+## TlsHandshakeEngine conformance
 
 `@browsercore/tls` is formally **an implementation of the contracts handshake
 engine**: `runHandshake`, `generateKeyShares`, and `cipherSuiteToAead`, wired
 from the public barrel, satisfy `TlsHandshakeEngine`
-(`@browsercore/contracts` `src/tls-engine.ts`, 0.2.6) with zero adaptation;
-the contract's signatures were lifted verbatim from this package.
+(`@browsercore/contracts` `src/tls-engine.ts`) with zero adaptation.
 
-The proof is type-level and checked in
+Conformance is type-level, checked in
 `tests/tls-engine-conformance.test.ts`: the real functions are assigned to a
 `TlsHandshakeEngine`-typed object (plus a negative `@ts-expect-error` control),
-compiled under the repo's strict compiler options. This is the foundation for
-the next batch: `@browsercore/quic` stops importing `@browsercore/tls`
-directly and receives the engine via injection, exactly like crypto/transport
-(no-hard-wires invariant).
+compiled under the repo's strict compiler options. `@browsercore/quic` consumes
+this interface: the engine is injected via its options (`handshakeEngine`),
+with a deprecated dynamic-import default loader for back-compat.
+
+## Session resumption offer (wire level)
+
+`buildClientHello` takes an optional `psk` argument (`PskIdentity`) that turns
+the ClientHello into a TLS 1.3 resumption offer (RFC 8446 §4.2.11). The caller
+supplies the identity: the ticket bytes verbatim, the ticket's resumption PSK
+(the binder input — it never crosses the wire), the hash of the TICKET's
+cipher suite (it sizes the binder), and the `obfuscatedTicketAge` u32. The
+`src/session/` helpers (package-internal) cover the rest of the caller's job:
+`mayOfferTicket` gates the offer on the ticket's suite being among the offered
+suites, `obfuscatedTicketAge` computes the u32 age
+(`(nowMs − receivedAt + ticketAgeAdd) mod 2^32`), and `buildPskIdentity`
+converts a stored ticket into the wire-ready identity.
+
+On the wire, a PSK-offering ClientHello carries:
+
+- `psk_key_exchange_modes` with the single `psk_dhe_ke` value;
+- `pre_shared_key` as the last extension — after the trailing GREASE and the
+  padding extension — with ONE identity (`ticket<16>` +
+  `obfuscated_ticket_age` u32) and ONE zero-placeholder binder sized by the
+  ticket hash. The padding probe counts the PSK bytes, and servers reject a
+  `pre_shared_key` that is not last with `illegal_parameter`.
+- the placeholder binder is then computed (`computePskBinder`,
+  RFC 8446 §4.2.11.2) as `HMAC(finished_key, Hash(transcript ‖ truncated
+  ClientHello))`, keyed through `HKDF-Extract(0, psk)` → `"res binder"` →
+  `"finished"`, and patched over the last `Hash.length` bytes of the message
+  (`truncateClientHelloForBinder` + `patchPskBinder`).
+
+Invalid inputs fail with the typed `TlsPskError`: a ticket outside the u16
+identity range, a binder longer than the ClientHello, or a ClientHello
+shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
+extension is emitted and the ClientHello is byte-identical to the
+non-resuming build.
 
 ## Not implemented
 
-- NewSessionTicket / session resumption / PSK / 0-RTT
-- Mutual TLS (client certificate)
-- Certificate compression
-- Key-share groups beyond X25519, secp256r1, secp384r1, and the X25519MLKEM768 hybrid (secp521r1 / x448 / FFDHE fail with a typed error — the crypto backend does not expose them)
+- Session resumption / PSK / 0-RTT — NewSessionTickets are parsed and cached
+  (`TlsConnection.getResumptionTicket()`), but the PSK is never offered in a
+  subsequent ClientHello (tracked in #91)
+- Mutual TLS (client certificate) — a TLS 1.2 server that requests a client
+  certificate gets the empty-Certificate answer (no CertificateVerify) and the
+  handshake completes; configuring a client certificate is not supported yet
+- TLS 1.2 resumption (session tickets are parsed and discarded), TLS 1.2
+  renegotiation, and static-RSA key exchange (this client offers only the six
+  ECDHE AEAD suites)
+- Key-share groups beyond X25519, secp256r1, secp384r1, X25519MLKEM768, Secp256r1MLKEM768 and Secp384r1MLKEM1024: groups without a crypto backend (secp521r1, x448, FFDHE) are skipped — supported_groups keeps the full profile list — and only a profile whose key-share groups are ALL unsupported fails the handshake with a typed error. X25519Kyber768 sends a classical-only X25519 share under the hybrid group id (strict peers may reject it)
 
 ## Development
 
-This repo shares tooling with the `@browsercore/*` family via
-[`@browsercore/dev`](https://www.npmjs.com/package/@browsercore/dev). That package
-is the single source of truth for:
+This repo owns its tooling configs directly:
 
-- `tsconfig` strict flags: `tsconfig.json` extends `@browsercore/dev/tsconfig.base.json`
-- `vitest` config: `vitest.config.ts` imports `definePackageConfig` from `@browsercore/dev/vitest`
-- `oxlint` config: `oxlint.config.ts` imports the base ruleset from `@browsercore/dev/oxlint`
-- `coverage-md` bin: shipped via `@browsercore/dev`'s `bin/`, used as `npx coverage-md`
-
-`@browsercore/dev` is declared in `devDependencies` as `"file:../dev"` for local
-development (the monorepo layout). When installing from npm, consumers resolve the
-published version.
+- `tsconfig.json` sets the strict compiler flags (`strict`,
+  `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, and more) — no
+  shared base config; `tsconfig.test.json` mirrors them for `tests/`
+- `vitest.config.ts` configures vitest with v8 coverage (thresholds: 94%
+  statements / 92% branches / 94% functions / 94% lines)
+- `oxlint.config.ts` holds the lint ruleset (type-aware oxlint)
 
 ### Scripts
 
 ```sh
-npm run typecheck   # tsc --noEmit (strict mode, noUncheckedIndexedAccess + exactOptionalPropertyTypes)
+npm run typecheck   # tsc --noEmit for src (tsconfig.json) and tests (tsconfig.test.json)
 npm run lint        # oxlint --type-aware src/ (tests excluded)
-npm test            # vitest run (in-process fixture server, no real network)
-npm run build       # tsc -p tsconfig.build.json → dist/
-npx coverage-md     # write COVERAGE.md + coverage/badge.json from coverage-summary.json
+npm test            # vitest run — in-process fixture server; live tests run only with RUN_LIVE_TESTS=1
+npm run build       # tsc -p tsconfig.json → dist/
 ```
 
 Run a single test file:
@@ -353,19 +560,17 @@ npx vitest run tests/handshake.test.ts
 Run tests by name pattern:
 
 ```sh
-npx vitest run -t "rejects a non-browser User-Agent"
+npx vitest run -t "skips groups the crypto backend cannot generate"
 ```
 
 ### Lint config
 
-Linting is type-aware oxlint via `oxlint.config.ts`. The file extends the shared
-`@browsercore/dev/oxlint` base (which enables the `typescript`, `unicorn`, `import`,
-`promise`, and `node` plugins with `correctness`/`suspicious`/`pedantic` as errors).
-The old `.oxlintrc.json` has been removed.
+Linting is type-aware oxlint via `oxlint.config.ts`. It enables the
+`typescript`, `unicorn`, `import`, `promise`, and `node` plugins with
+`correctness`/`suspicious`/`pedantic` as errors and style rules off.
 
-Private fields use the native TypeScript `private` keyword. The legacy
-`_`-prefixed naming convention has been fully migrated away, so no
-`no-underscore-dangle` allowlist is required.
+Private fields use the native TypeScript `private` keyword; the `_` prefix
+survives only on intentionally-unused parameters.
 
 Requires **Node >= 26**. ESM only (`"type": "module"`).
 
