@@ -23,6 +23,7 @@ import { TlsConnectionImpl, generateKeyShares } from "../src/tls.js";
 import {
     TlsError,
     TlsHandshakeError,
+    TlsOptionsError,
     AlertDescription,
     type TlsError as TlsErrorType,
 } from "../src/errors.js";
@@ -145,7 +146,7 @@ describe("generateKeyShares — PQ hybrid groups", () => {
 // -------------------------------------------------------------------------
 
 describe("TlsConnectionImpl constructor — missing EventProvider", () => {
-    it("throws TlsHandshakeError when options.events is undefined", () => {
+    it("throws TlsOptionsError when options.events is undefined", () => {
         // Intentionally omit `events` to exercise the composition-root guard.
         // The cast is safe: the constructor checks at runtime, not compile time.
         const optsWithoutEvents = {
@@ -155,15 +156,14 @@ describe("TlsConnectionImpl constructor — missing EventProvider", () => {
             crypto,
         } as Omit<TlsOptions, "events"> as TlsOptions;
 
-        expect(() => new TlsConnectionImpl(optsWithoutEvents, crypto)).toThrow(TlsHandshakeError);
+        expect(() => new TlsConnectionImpl(optsWithoutEvents, crypto)).toThrow(TlsOptionsError);
 
         try {
             new TlsConnectionImpl(optsWithoutEvents, crypto);
             expect.unreachable("expected constructor to throw");
         } catch (e) {
-            const err = e as TlsHandshakeError;
-            expect(err.phase).toBe("client_hello");
-            expect(err.cause?.message).toMatch(/requires an injected EventProvider/);
+            const err = e as TlsOptionsError;
+            expect(err.message).toMatch(/requires an injected EventProvider/);
         }
     });
 });

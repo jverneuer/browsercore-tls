@@ -3,8 +3,12 @@
 Throwaway certificates used by the certificate signature-algorithm tests
 (`tests/certificate-signature-algorithms.test.ts`), the certificate
 path-building tests (`tests/certificate-path.test.ts`,
-`tests/certificate-chain-validation.test.ts`), and the extension-policy tests
-(`tests/certificate-extension-policy.test.ts`).
+`tests/certificate-chain-validation.test.ts`), the extension-policy tests
+(`tests/certificate-extension-policy.test.ts`), and the
+certificate-verification-mode/policy/hostname tests
+(`tests/certificate-verification-mode.test.ts`,
+`tests/certificate-policy.test.ts`, `tests/hostname-verification.test.ts`,
+`tests/certificate-mode-live.test.ts`).
 
 Every supported-family directory holds a CA + leaf PAIR and a CA → intermediate
 → chain-leaf CHAIN sharing that one CA:
@@ -43,6 +47,25 @@ Path-building special cases (one directory each, real keys and signatures):
 | `name-constraints/` | one root CA (`nc-root.example`), one constraint carrier per shape (permitted/excluded dNSName, multi-subtree, iPAddress, NON-critical, critical URI, malformed excluded rfc822 `a@b@c`, wildcard-target `foo.example.com`), two constrained ROOT anchors, a self-issued intermediate, and one leaf per pairing (all certificates from the generator, fixed serials, shared throwaway leaf key) | the pairings the name-constraints chain tests (`tests/name-constraints-chains.test.ts`) assert end to end; the generator's NC-VERDICT records pin openssl's verdict per pairing next to Chrome's, including the five documented divergences (trailing-dot SAN accepted, IP-only/no-SAN leaves accepted under a dNSName constraint, wildcard-partial exclusion rejecting `*.example.com`, malformed excluded rfc822 `a@b@c` rejecting) |
 | `eku/` | root → intermediate WITHOUT EKU → six leaf variants sharing one key (`leaf.pem` serverAuth, `leaf-anyeku.pem`, `leaf-serverauth-clientauth.pem`, `leaf-clientauth.pem`, `leaf-empty.pem` EMPTY SEQUENCE, `leaf-noeku.pem` absent) + `int-clientauth.pem` (intermediate, clientAuth-only EKU) above `int-clientauth-leaf.pem` | Chrome's SERVER_AUTH rule: a PRESENT EKU needs serverAuth or anyEKU; an absent extension is fine; empty and clientAuth-only fail (leaf → index 0, the clientAuth intermediate → index 1). Plain `openssl verify` checks no purpose, so it accepts every variant — the generator only proves the chains are structurally verifiable |
 | `anchor-critical/` | root carrying a critical unknown OID above a standard intermediate + leaf | the anchor is exempt in issuer position (Chrome checks no extensions on a trust anchor; openssl does and rejects — divergence, not openssl-verified). The root also doubles as PINNED-anchor material: sent as the whole chain and used as its own anchor |
+
+Certificate-verification-mode fixtures (one directory each, structurally
+verifiable — openssl verifies every chain; the rejection comes from the
+mode's policy, never from a broken certificate):
+
+| Directory | Shape | Exercised behaviour |
+| --- | --- | --- |
+| `weak-rsa-512/` | standard root + a leaf whose KEY is RSA-512 | `weak-key` in chrome mode (below Chrome's 1024-bit floor under every policy) |
+| `weak-rsa-1024/` | same shape with an RSA-1024 leaf key | ON the floor: accepted at the default, rejected with `minimumRsaKeyBits: 2048` |
+| `no-digitalsignature/` | leaf with keyUsage = critical, keyEncipherment only | `missing-digital-signature` (BoringSSL's leaf keyUsage check) |
+| `cn-only/` | leaf with NO subjectAltName (CN=example.com) | rejected by the Chromium matcher (an empty SAN set fails outright); accepted with `allowCommonNameFallback`; the legacy matcher still matches the CN |
+| `wildcard/` | leaf with SAN `DNS:*.wild.example.com` | the legitimate whole-leftmost-label wildcard |
+| `wildcard-public-suffix/` | leaf with SAN `DNS:*.com` | the registry-controlled-reference rule: never matched |
+| `wildcard-partial/` | leaf with SAN `DNS:w*.wild.example.com` | a partial-label wildcard: never matched |
+| `ip-san/` | leaf with SAN `IP:192.0.2.5` | iPAddress SAN matched for the IP-literal host (and only there) |
+| `san-email-only/` | leaf with SAN `email:admin@example.com` only | a SAN with no dNSName/iPAddress: no CommonName fallback by default |
+| `sha1-intermediate/` | SHA-1 self-signed root + a SHA-1-signed intermediate + a SHA-256 chain-leaf | `weak-signature` at index 1 by default; accepted with `allowSha1Signatures` (the sweep exempts the self-signed root) |
+| `short-validity/` | root (100-year window) + `expired.pem` (2048..2049) + `not-yet-valid.pem` (2051..2061) around the suite's fixed 2050 test epoch | `expired` / `not-yet-valid` by default; accepted with `validityToleranceSeconds` wide enough to cover the skew |
+| `live-expired/` | standard leaf valid 2020..2021 | the RUN_LIVE_TESTS live check: a node:tls server serves it and the client reports `expired` against the real clock |
 
 | Directory | Signature algorithm | Parsed outcome |
 | --- | --- | --- |

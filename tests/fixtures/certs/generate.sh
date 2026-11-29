@@ -1489,10 +1489,225 @@ NC_LEAVES
 }
 
 
+# gen_weak_rsa <name> <leaf-rsa-bits> — the key-size-minimum fixtures: a
+# standard RSA-2048 root + SHA-256 chain and a leaf whose KEY is the weak
+# part (the signature-algorithm sweep does not see key sizes). 512 is below
+# Chrome's kMinRsaModulusLengthBits floor under every policy; 1024 sits ON
+# the floor (accepted at the default, rejected by a raised minimum).
+gen_weak_rsa() {
+    local name="$1" bits="$2"
+    local out="$DIR/$name"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=$name-root.example" -days "$DAYS" -set_serial 1100 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey "rsa:$bits" -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1101 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr"
+    "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1
+    echo "generated $name"
+}
+
+# gen_leaf_variant <name> <ext-section> — one root + one leaf whose SAN set
+# (or keyUsage shape) exercises one hostname/policy rule of the
+# certificate-verification modes. The sections live in the certmode ext-file;
+# every leaf keeps the standard CN=example.com subject so the CommonName
+# leniency has a matching name to fall back to.
+#   no-digitalsignature/       keyUsage = critical, keyEncipherment only —
+#                              BoringSSL's leaf keyUsage check (tls13_both.cc
+#                              "TLS 1.3 always uses certificate keys for
+#                              signing") must reject the leaf
+#   cn-only/                   NO subjectAltName at all — Chromium rejects
+#                              (an empty SAN set fails outright); the
+#                              CommonName leniency accepts
+#   wildcard/                  DNS:*.wild.example.com — the legitimate
+#                              whole-leftmost-label wildcard
+#   wildcard-public-suffix/    DNS:*.com — the wildcard Chrome refuses (the
+#                              reference domain is registry-controlled)
+#   wildcard-partial/          DNS:w*.wild.example.com — a partial-label
+#                              wildcard, never matched by Chrome
+#   ip-san/                    IP:192.0.2.5 — iPAddress SAN matched for the
+#                              IP-literal host
+#   san-email-only/            email:admin@example.com — a SAN extension
+#                              with no dNSName/iPAddress: fails with no
+#                              CommonName fallback (Chromium's rule)
+gen_leaf_variant() {
+    local name="$1" section="$2"
+    local out="$DIR/$name"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=$name-root.example" -days "$DAYS" -set_serial 1110 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1111 \
+        -days "$DAYS" -extfile "$DIR/.certmode-ext.cnf" -extensions "$section" \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr"
+    "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1
+    echo "generated $name"
+}
+
+# gen_sha1_intermediate — the SHA-1 sweep fixture WITH an anchored path: a
+# SHA-1 self-signed root (the sweep exempts it — an old root's own signature
+# covers nothing the client relies on), an intermediate signed WITH SHA-1 by
+# that root (the sweep trips here, at index 1, when the chain is sent) and a
+# SHA-256 leaf below it (index 0 stays clean so the reported failure is the
+# intermediate's). allowSha1Signatures flips exactly the intermediate's
+# verdict; the leaf stays SHA-256 so no other rule fires.
+gen_sha1_intermediate() {
+    local out="$DIR/sha1-intermediate"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=sha1-int-root.example" -days "$DAYS" -set_serial 1120 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha1 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/intermediate-key.pem" -out "$out/intermediate.csr" \
+        -subj "/CN=sha1-int.example" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/intermediate.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1121 \
+        -days "$DAYS" -extfile "$DIR/.chain-int-ext.cnf" -extensions v3_chain_int \
+        -out "$out/intermediate.pem" -sha1 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/chain-leaf-key.pem" -out "$out/chain-leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/chain-leaf.csr" \
+        -CA "$out/intermediate.pem" -CAkey "$out/intermediate-key.pem" -set_serial 1122 \
+        -days "$DAYS" -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/chain-leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/intermediate.csr" "$out/chain-leaf.csr"
+    "$OPENSSL" verify -CAfile "$out/ca.pem" \
+        -untrusted "$out/intermediate.pem" "$out/chain-leaf.pem" >/dev/null 2>&1
+    echo "generated sha1-intermediate"
+}
+
+# gen_short_validity — the validity-tolerance fixtures: one root (100-year
+# window) and two leaves under it with fixed windows around the TEST EPOCH
+# (2050-01-01, the `now` the certificate tests pin) — expired.pem ended
+# 2049-01-01 and not-yet-valid.pem begins 2051-01-01. The default policy
+# rejects both (expired / not-yet-valid); validityToleranceSeconds wide
+# enough to cover the ~1-year skew accepts both.
+gen_short_validity() {
+    local out="$DIR/short-validity"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=short-validity-root.example" -days "$DAYS" -set_serial 1130 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    for spec in "expired 20480101000000Z 20490101000000Z 1131" \
+        "not-yet-valid 20510101000000Z 20610101000000Z 1132"; do
+        set -- $spec
+        local name="$1" nb="$2" na="$3" serial="$4"
+        "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+            -keyout "$out/$name-key.pem" -out "$out/$name.csr" \
+            -subj "$LEAF_SUBJ" >/dev/null 2>&1
+        "$OPENSSL" x509 -req -in "$out/$name.csr" \
+            -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial "$serial" \
+            -not_before "$nb" -not_after "$na" \
+            -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+            -out "$out/$name.pem" -sha256 >/dev/null 2>&1
+        rm -f "$out/$name.csr"
+        # openssl must accept each leaf INSIDE its own window (mid-2048 for
+        # expired.pem, mid-2052 for not-yet-valid.pem) — the rejection the
+        # tests pin happens at the TEST epoch (2050), outside both windows,
+        # exactly like the expired-intermediate family above.
+        if [ "$name" = "expired" ]; then
+            "$OPENSSL" verify -attime 2466000000 -CAfile "$out/ca.pem" "$out/$name.pem" >/dev/null 2>&1
+        else
+            "$OPENSSL" verify -attime 2600000000 -CAfile "$out/ca.pem" "$out/$name.pem" >/dev/null 2>&1
+        fi
+    done
+    echo "generated short-validity"
+}
+
+# gen_live_expired — the LIVE-check expired fixture: a standard leaf whose
+# validity ended 2021-01-01, permanently expired for any real clock past
+# that date (unlike short-validity, whose windows sit around the fixed 2050
+# TEST epoch the hermetic suite pins). A node:tls server serves it in
+# RUN_LIVE_TESTS=1 checks and the client must report reason "expired".
+gen_live_expired() {
+    local out="$DIR/live-expired"
+    mkdir -p "$out"
+    "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+        -subj "/CN=live-expired-root.example" -days "$DAYS" -set_serial 1140 \
+        -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+    "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+        -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+        -subj "$LEAF_SUBJ" >/dev/null 2>&1
+    "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+        -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial 1141 \
+        -not_before 20200101000000Z -not_after 20210101000000Z \
+        -extfile "$DIR/.leaf-ext.cnf" -extensions v3_leaf \
+        -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+    rm -f "$out/leaf.csr"
+    "$OPENSSL" verify -attime 1600000000 -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1
+    echo "generated live-expired"
+}
+
+# The certificate-mode leaf-variant ext-file (see gen_leaf_variant). Every
+# section is COMPLETE (extfile sections cannot inherit; a duplicate OID would
+# trip the duplicate-extension rejection).
+write_certmode_ext_files() {
+    cat > "$DIR/.certmode-ext.cnf" <<'CERTMODE_EOF'
+[ v3_leaf_no_ds ]
+basicConstraints = CA:FALSE
+keyUsage = critical, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+
+[ v3_leaf_cn_only ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+
+[ v3_leaf_wild ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:*.wild.example.com
+
+[ v3_leaf_wild_ps ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:*.com
+
+[ v3_leaf_wild_partial ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:w*.wild.example.com
+
+[ v3_leaf_ip_san ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:192.0.2.5
+
+[ v3_leaf_email_san ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = email:admin@example.com
+CERTMODE_EOF
+}
+
 main() {
     write_ext_files
     write_policy_ext_files
-    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.no-keyusage-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf" "$DIR/.nc-int.cnf" "$DIR/.nc-leaf.cnf"' EXIT
+    write_certmode_ext_files
+    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.no-keyusage-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf" "$DIR/.nc-int.cnf" "$DIR/.nc-leaf.cnf" "$DIR/.certmode-ext.cnf"' EXIT
 
     gen_pair rsa-pkcs1-sha256 "rsa:2048" "-sha256" "rsa:2048" "-sha256"
     gen_pair rsa-pkcs1-sha384 "rsa:2048" "-sha384" "rsa:2048" "-sha384"
@@ -1580,6 +1795,24 @@ main() {
     gen_eku
     gen_anchor_critical
     gen_name_constraints
+
+    # Certificate-verification-mode fixtures (tests/certificate-policy.test.ts,
+    # tests/hostname-verification.test.ts — the mode/policy table of #97/#98).
+    # Every family openssl-verifies: the fixtures are STRUCTURALLY sound
+    # chains whose rejection comes from the mode's policy, never from a
+    # broken certificate.
+    gen_weak_rsa weak-rsa-512 512
+    gen_weak_rsa weak-rsa-1024 1024
+    gen_leaf_variant no-digitalsignature v3_leaf_no_ds
+    gen_leaf_variant cn-only v3_leaf_cn_only
+    gen_leaf_variant wildcard v3_leaf_wild
+    gen_leaf_variant wildcard-public-suffix v3_leaf_wild_ps
+    gen_leaf_variant wildcard-partial v3_leaf_wild_partial
+    gen_leaf_variant ip-san v3_leaf_ip_san
+    gen_leaf_variant san-email-only v3_leaf_email_san
+    gen_sha1_intermediate
+    gen_short_validity
+    gen_live_expired
 
     # OpenSSL itself must accept every generated chain.
     for pair in rsa-pkcs1-sha256 rsa-pkcs1-sha384 rsa-pkcs1-sha512 \
