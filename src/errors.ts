@@ -290,6 +290,24 @@ export class TlsKeyScheduleError extends Error {
     }
 }
 
+/**
+ * A resumption-PSK input or wire artifact failed its validation (RFC 8446
+ * §4.2.11): a ticket outside the u16 identity range, a binder longer than the
+ * ClientHello it patches, or a ClientHello shorter than the binder tail that
+ * binder computation removes. Thrown instead of emitting or hashing corrupt
+ * bytes.
+ */
+export class TlsPskError extends Error {
+    public readonly kind = "TlsPskError" as const;
+    public override readonly cause: Error | undefined;
+
+    constructor(message: string, options?: { cause?: Error }) {
+        super(message);
+        this.name = "TlsPskError";
+        this.cause = options?.cause;
+    }
+}
+
 /** Narrow a caught error to a typed TLS error, or wrap it in {@link TlsError}. */
 export function ensureTlsError(e: unknown): TlsError {
     if (e instanceof TlsError) {

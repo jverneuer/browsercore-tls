@@ -100,6 +100,7 @@ await tls.close();
 | `ProtocolVersion` | discriminated union | `TLS 1.2` / `TLS 1.3` with wire codes |
 | `CipherSuite` | string-literal union | Offered + negotiated cipher suites (AEAD + hash); TLS 1.3 negotiates one of the four AEAD suites |
 | `ClientHelloConfig` | interface | ClientHello configuration — browser profiles (e.g. from `@browsercore/profiles`) translate into this shape |
+| `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
 | `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
@@ -479,6 +480,39 @@ Conformance is type-level, checked in
 compiled under the repo's strict compiler options. `@browsercore/quic` consumes
 this interface: the engine is injected via its options (`handshakeEngine`),
 with a deprecated dynamic-import default loader for back-compat.
+
+## Session resumption offer (wire level)
+
+`buildClientHello` takes an optional `psk` argument (`PskIdentity`) that turns
+the ClientHello into a TLS 1.3 resumption offer (RFC 8446 §4.2.11). The caller
+supplies the identity: the ticket bytes verbatim, the ticket's resumption PSK
+(the binder input — it never crosses the wire), the hash of the TICKET's
+cipher suite (it sizes the binder), and the `obfuscatedTicketAge` u32. The
+`src/session/` helpers (package-internal) cover the rest of the caller's job:
+`mayOfferTicket` gates the offer on the ticket's suite being among the offered
+suites, `obfuscatedTicketAge` computes the u32 age
+(`(nowMs − receivedAt + ticketAgeAdd) mod 2^32`), and `buildPskIdentity`
+converts a stored ticket into the wire-ready identity.
+
+On the wire, a PSK-offering ClientHello carries:
+
+- `psk_key_exchange_modes` with the single `psk_dhe_ke` value;
+- `pre_shared_key` as the last extension — after the trailing GREASE and the
+  padding extension — with ONE identity (`ticket<16>` +
+  `obfuscated_ticket_age` u32) and ONE zero-placeholder binder sized by the
+  ticket hash. The padding probe counts the PSK bytes, and servers reject a
+  `pre_shared_key` that is not last with `illegal_parameter`.
+- the placeholder binder is then computed (`computePskBinder`,
+  RFC 8446 §4.2.11.2) as `HMAC(finished_key, Hash(transcript ‖ truncated
+  ClientHello))`, keyed through `HKDF-Extract(0, psk)` → `"res binder"` →
+  `"finished"`, and patched over the last `Hash.length` bytes of the message
+  (`truncateClientHelloForBinder` + `patchPskBinder`).
+
+Invalid inputs fail with the typed `TlsPskError`: a ticket outside the u16
+identity range, a binder longer than the ClientHello, or a ClientHello
+shorter than the binder tail. Without the `psk` argument no `pre_shared_key`
+extension is emitted and the ClientHello is byte-identical to the
+non-resuming build.
 
 ## Not implemented
 
