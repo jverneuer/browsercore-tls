@@ -61,6 +61,8 @@ const PROFILE: ClientHelloConfig = {
 /** A transport that answers each ClientHello with the sim's (fragmented) flight. */
 class HandshakeTransport extends FakeTransport {
     private sim: TlsServerSim;
+    /** Optional hook for client-flight records (ALPS strict-sim mode). */
+    public onWrite: ((data: Uint8Array) => void) | undefined;
 
     constructor(sim: TlsServerSim) {
         super();
@@ -75,6 +77,7 @@ class HandshakeTransport extends FakeTransport {
                 this.readQueue.push(resp);
             }
         }
+        this.onWrite?.(data);
     }
 }
 
@@ -634,6 +637,53 @@ describe("fragmented server flights (RFC 8446 §5.1)", () => {
             events: createMockEventProvider(),
         });
         expect(conn2.state.state).toBe("open");
+    });
+
+    it("answers a FRAGMENTED ALPS-acked flight with application_settings then Finished", async () => {
+        // Combined contract (0.4.22 + 0.4.23): a server that acks ALPS in its
+        // EncryptedExtensions AND fragments the flight across records — EE
+        // coalesced with the START of the Certificate message, the rest of
+        // Certificate in the next record (the Meta/GFE wire pattern). The
+        // reassembled EncryptedExtensions drives the ALPS ack validation and
+        // the client still sends application_settings (record 1) before its
+        // Finished (record 2) — the order the strict sim enforces like
+        // BoringSSL's tls13_server.cc (fatal unexpected_message on violation).
+        const sim = new TlsServerSim({
+            alpn: "h2",
+            alpsCodepoint: 17613,
+            flightSplitter: ([ee, cert, cv, fin]) => [
+                concatBytes(ee, cert.subarray(0, 5)),
+                cert.subarray(5),
+                cv,
+                fin,
+            ],
+        });
+        const transport = new HandshakeTransport(sim);
+        transport.onWrite = (data) => {
+            if (data.length > 0 && data[0] === ContentType.APPLICATION_DATA && sim.expectsClientFlight) {
+                sim.onClientFlightRecord(data);
+            }
+        };
+        const conn = await connectTls({
+            transport,
+            crypto,
+            serverName: "example.com",
+            profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            events: createMockEventProvider(),
+        });
+        expect(conn.state.state).toBe("open");
+        expect(conn.alpnProtocol).toBe("h2");
+        // The sim's strict client-flight checks passed over the fragmented
+        // server flight: client EE carried the codepoint and the Finished
+        // verified over the transcript including it.
+        expect(sim.clientFlightVerified).toBe(true);
+        expect(sim.clientApplicationSettings?.length).toBe(0);
+        // Client flight = exactly two encrypted records after the plaintext
+        // ClientHello: application_settings first, Finished second.
+        expect(transport.written).toHaveLength(3);
+        expect(transport.written[0]![0]).toBe(ContentType.HANDSHAKE); // ClientHello
+        expect(transport.written[1]![0]).toBe(ContentType.APPLICATION_DATA); // application_settings
+        expect(transport.written[2]![0]).toBe(ContentType.APPLICATION_DATA); // Finished
     });
 });
 

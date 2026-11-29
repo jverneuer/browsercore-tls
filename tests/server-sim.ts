@@ -155,6 +155,7 @@ export interface ServerOptions {
         /** Scheme used to sign the CertificateVerify signature. */
         readonly certificateVerifyScheme: SignatureScheme;
     };
+    /**
      * Custom record packing for the encrypted flight (RFC 8446 §5.1). Receives
      * the four flight messages [EncryptedExtensions, Certificate,
      * CertificateVerify, Finished] and returns the record CONTENTS to send:
@@ -217,7 +218,7 @@ export interface SimFlight {
     readonly serverTrafficSecret: Uint8Array;
     /** The master secret the sim derived (input to the application secrets). */
     readonly masterSecret: Uint8Array;
-
+}
 
 /**
  * Signing recipe per CertificateVerify scheme the sim can SIGN. The
