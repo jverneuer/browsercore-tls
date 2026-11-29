@@ -89,7 +89,7 @@ export type { Certificate };
 export type { CertificateChain, CertificateExtension, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
 export { buildCertificatePath, MAX_PATH_INTERMEDIATES, type CertificatePathPolicy, findPinnedAnchor } from "./certificate-path.js";
 export { resolveCertificatePolicy, legacyCertificatePolicy, type ResolvedCertificatePolicy, type ResolvedCertificateMode } from "./certificate-policy.js";
-export { validateHostnameChrome, parseIpLiteral, type HostnameMatchOptions } from "./hostname.js";
+export { validateHostnameChrome, parseIpLiteral, classifyIpHost, type IpHostClassification, type HostnameMatchOptions } from "./hostname.js";
 export { analyzeSpkiKeyStrength, spkiKeyAcceptable, type SpkiKeyStrength } from "./spki.js";
 
 /**

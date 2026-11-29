@@ -28,7 +28,7 @@ import { buildPskExtensionBody } from "../session/psk-extension.js";
 import { HandshakeType } from "./handshake-types.js";
 import { CIPHER_SUITE_CODES } from "../iana/index.js";
 import { computePaddingExtensionBody } from "../record/record-padding.js";
-import { parseIpLiteral } from "../certificates/hostname.js";
+import { classifyIpHost } from "../certificates/hostname.js";
 
 /** TLS 1.2 wire version used as legacy_version in TLS 1.3 records/handshakes. */
 const TLS_1_2_WIRE_VERSION = 0x0303;
@@ -414,15 +414,24 @@ function encodeExtensionBody(
         case ExtensionType.SERVER_NAME:
             // RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted
             // in 'HostName'"; Chrome sends NO server_name extension for an
-            // IP-literal host (SSLClientSocketImpl::Init,
-            // net/socket/ssl_client_socket_impl.cc:667-676 at tag
-            // 140.0.7339.207 — `HostIsIPAddressNoBrackets` gates
-            // SSL_set_tlsext_host_name off). Returning undefined omits the
-            // extension (the builder skips bodies that are undefined), for
-            // the bracketed IPv6 form too. The name still drives the
+            // IP-literal host. The gate Chrome uses is HostIsIPAddressNoBrackets
+            // (net/socket/ssl_client_socket_impl.cc:144-150), which calls
+            // IPAddress::AssignFromIPLiteral → internal::ParseIPLiteralToBytes
+            // (net/base/ip_address.h:124-153) — the SAME url::IPv4/IPv6
+            // parsers the certificate matcher's canonicalizer runs; Chrome
+            // never sees non-canonical spellings there because GURL rewrites
+            // them at URL level. classifyIpHost is that one shared
+            // classification (see certificates/hostname.ts): an IPv4/IPv6
+            // literal — bare or bracketed — suppresses the extension, and a
+            // BROKEN (IP-like but invalid) name is suppressed too, FAIL
+            // CLOSED: in Chrome such a URL never reaches TLS at all
+            // (CanonicalizeHost clears a BROKEN host, net/base/url_util.cc —
+            // navigation fails before any socket), so there is no Chrome SNI
+            // datum to copy for it. Returning undefined omits the extension
+            // (the builder skips undefined bodies). The name still drives the
             // certificate identity check — only the WIRE extension is
             // suppressed.
-            return parseIpLiteral(config.serverName) === undefined
+            return classifyIpHost(config.serverName) === undefined
                 ? encodeServerNameList(config.serverName)
                 : undefined;
         case ExtensionType.STATUS_REQUEST:

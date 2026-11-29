@@ -74,6 +74,29 @@ describe("ClientHello server_name suppression for IP-literal hosts", () => {
         }
     });
 
+    it("omits server_name for the non-canonical IPv4 spellings (Chrome rewrites them before TLS)", async () => {
+        // GURL rewrites hex/octal/short/trailing-dot IPv4 to dotted decimal at
+        // URL level (url/url_canon_ip.h IPv4ComponentToNumber), so Chrome's
+        // SNI gate sees an IP address and sends no server_name.
+        const kps = await keyPairsFor(["x25519"]);
+        for (const serverName of ["0x7f.1", "127.0.0.1.", "127.1", "2130706433"]) {
+            const hello = buildClientHello({ ...BASE_CONFIG, serverName }, kps, () => 0.5, crypto);
+            expect(clientHelloHasServerName(hello), serverName).toBe(false);
+        }
+    });
+
+    it("omits server_name for a BROKEN IP-like name, too — fail closed", async () => {
+        // In Chrome such a URL never reaches TLS at all (CanonicalizeHost
+        // clears a BROKEN host, net/base/url_util.cc), so there is no Chrome
+        // SNI datum to copy for the class — no server_name is the safe
+        // behavior, shared with the matchers' empty-reference outcome.
+        const kps = await keyPairsFor(["x25519"]);
+        for (const serverName of ["0190.1.1.1", "1:2:3:4:5:6::1.2.3.4", "[::1", "[1.2.3.4]"]) {
+            const hello = buildClientHello({ ...BASE_CONFIG, serverName }, kps, () => 0.5, crypto);
+            expect(clientHelloHasServerName(hello), serverName).toBe(false);
+        }
+    });
+
     it("omits server_name for an IPv6 literal, bare and bracketed", async () => {
         const kps = await keyPairsFor(["x25519"]);
         for (const serverName of ["::1", "[::1]", "[2001:db8::1]", "::ffff:192.0.2.9"]) {
