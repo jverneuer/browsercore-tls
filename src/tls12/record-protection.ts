@@ -3,7 +3,7 @@
  * CryptoProvider (RFC 5246 §6.2.3.3, RFC 5288, RFC 7905).
  *
  * WHY this file exists: it is the record-protection building block of the TLS
- * 1.2 handshake programme (subset L2). Nothing here touches the handshake
+ * 1.2 handshake. Nothing here touches the handshake
  * driver or the TLS 1.3 record path — the TLS 1.2 wire format differs from
  * TLS 1.3 (RFC 8446 §5.2) in ALL of nonce construction, AAD layout, and
  * fragment carriage:

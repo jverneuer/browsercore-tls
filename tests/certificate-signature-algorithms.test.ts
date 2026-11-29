@@ -703,7 +703,7 @@ describe("connectTls — handshake with non-default certificate signature algori
         // NOTE: no rsa_pkcs1_sha384 case here — PKCS#1 schemes are
         // CERTIFICATE-ONLY in TLS 1.3 (RFC 8446 §4.2.3; BoringSSL
         // kSignatureAlgorithms marks every rsa_pkcs1_* tls13_ok=false), so a
-        // CertificateVerify signed with one is rejected by the T3 scheme gate:
+        // CertificateVerify signed with one is rejected by the scheme gate:
         // see the rejection test below.
         { name: "RSA-PSS SHA-384 leaf (salt = digest length)", pair: "rsa-pss-sha384", verifyScheme: "rsa_pss_rsae_sha384" },
         { name: "Ed25519 leaf", pair: "ed25519", verifyScheme: "ed25519" },

@@ -800,7 +800,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // key-incompatible alike — in the TLS 1.2 ServerKeyExchange
                 // path and identically in the TLS 1.3 CertificateVerify path,
                 // where tls13_process_certificate_verify sends the returned
-                // alert verbatim, ssl/tls13_both.cc:347-352)
+                // alert verbatim, ssl/tls13_both.cc:353-356)
                 // → SSL_AD_ILLEGAL_PARAMETER.
                 return AlertDescription.ILLEGAL_PARAMETER;
             }

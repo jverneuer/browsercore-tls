@@ -437,7 +437,7 @@ export class Tls12WrongSignatureSchemeError extends TlsHandshakeError {
 }
 
 // ---------------------------------------------------------------------------
-// TLS 1.2 ServerHello policy errors (programme subset L3c).
+// TLS 1.2 ServerHello policy errors.
 //
 // Four classes, one per BoringSSL alert outcome, so the error-to-alert mapping
 // (src/tls.ts) routes by CLASS identity — the same fail-closed pattern as the
@@ -545,9 +545,11 @@ export class Tls12IllegalParameterError extends TlsHandshakeError {
  * ```
  * (parse_server_hello_tls13, ssl/tls13_client.cc:106-131) — decode_error (50),
  * NOT the TLS 1.2 path's protocol_version/illegal_parameter outcomes. The case
- * is reachable through {@link parseServerHello} (and hence connectTls): a
- * ServerHello with legacy_version 0x0304 and supported_versions 0x0304 routes
- * through the TLS 1.2 module's tls13-candidate seam into the TLS 1.3 parser.
+ * is reachable through {@link parseServerHello} (and hence connectTls): the
+ * handshake driver reads the ServerHello through the version-seam policy
+ * (parseTls12ServerHello), whose tls13-candidate outcome hands the same bytes
+ * to this parser — a ServerHello with legacy_version 0x0304 and
+ * supported_versions 0x0304 selects that seam and reaches this check.
  *
  * WHY a dedicated class (not Tls12ServerHelloDecodeError): this is the TLS 1.3
  * re-parse's rule and its own reader answers it — the class name documents
@@ -574,7 +576,7 @@ export class Tls13ServerHelloLegacyVersionError extends TlsHandshakeError {
  * The TLS 1.3 CertificateVerify's signature scheme failed the
  * offered-list / certificate-key compatibility gate. BoringSSL's TLS 1.3
  * client runs `tls12_check_peer_sigalg` on the CertificateVerify scheme
- * (tls13_process_certificate_verify, ssl/tls13_both.cc:347-352: `if
+ * (tls13_process_certificate_verify, ssl/tls13_both.cc:353-356: `if
  * (!tls12_check_peer_sigalg(hs, &alert, signature_algorithm,
  * hs->peer_pubkey.get())) ssl_send_alert(ssl, SSL3_AL_FATAL, alert)`), which
  * makes ONE conjunct of the two checks this package separates for the message
@@ -589,7 +591,7 @@ export class Tls13ServerHelloLegacyVersionError extends TlsHandshakeError {
  *   OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);
  *   *out_alert = SSL_AD_ILLEGAL_PARAMETER;
  * ```
- * (ssl/extensions.cc tls12_check_peer_sigalg:340-361.) The second operand —
+ * (ssl/extensions.cc tls12_check_peer_sigalg:336-350.) The second operand —
  * ssl_pkey_supports_algorithm (ssl/ssl_privkey.cc:107-166) — is where the
  * key rules live, applied to the END-ENTITY certificate's public key: the
  * scheme's key TYPE must equal the key's (EVP_PKEY_id vs alg->pkey_type), the

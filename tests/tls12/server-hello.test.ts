@@ -1,6 +1,6 @@
 /**
  * Tests for parseTls12ServerHello (src/tls12/server-hello.ts) — the TLS 1.2
- * ServerHello policy (programme subset L3c).
+ * ServerHello policy ().
  *
  * Every fixture is a hand-built ServerHello byte string (deterministic; no
  * wall clock, no network). Each BoringSSL rule is pinned by a named test, and

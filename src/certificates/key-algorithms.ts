@@ -11,7 +11,7 @@
  * to check), so without this gate a mismatched scheme would be accepted where
  * Chrome/BoringSSL rejects it (ssl/ssl_privkey.cc
  * `ssl_pkey_supports_algorithm`; the `SSL_R_WRONG_SIGNATURE_TYPE` error is
- * raised by its CALLERS — ssl/extensions.cc:359 in `tls12_check_peer_sigalg`).
+ * raised by its CALLERS — ssl/extensions.cc:343 in `tls12_check_peer_sigalg`).
  *
  * Two pure functions, no I/O:
  * - {@link parseSubjectPublicKeyInfo} classifies a DER SubjectPublicKeyInfo
@@ -665,7 +665,7 @@ export interface PeerHandshakeSignatureSchemeCheck {
  *     Span<const uint16_t> sigalgs = tls12_get_verify_sigalgs(hs);
  *     if (std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end() ||
  *         !ssl_pkey_supports_algorithm(hs->ssl, pkey, sigalg, is_verify=true)) {
- *       OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);   // extensions.cc:359
+ *       OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);   // extensions.cc:343
  *       *out_alert = SSL_AD_ILLEGAL_PARAMETER;
  *
  * The first conjunct is the offered list (`std::find` over what we

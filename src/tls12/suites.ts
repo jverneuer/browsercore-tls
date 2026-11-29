@@ -1,5 +1,5 @@
 /**
- * Supported TLS 1.2 cipher-suite table (programme subset L1) — THE single
+ * Supported TLS 1.2 cipher-suite table () — THE single
  * source of truth for the six TLS 1.2 ECDHE AEAD suites.
  *
  * WHY: the TLS 1.2 handshake needs per-suite key-derivation parameters (PRF

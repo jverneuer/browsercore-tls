@@ -1,5 +1,5 @@
 /**
- * TLS 1.2 ServerHello parsing and policy (programme subset L3c).
+ * TLS 1.2 ServerHello parsing and policy ().
  *
  * Applies BoringSSL's client-side TLS 1.2 ServerHello rules, in its order:
  * the shared grammar (ssl_parse_server_hello), the version selection

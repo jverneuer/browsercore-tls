@@ -1,5 +1,5 @@
 /**
- * TLS 1.2 handshake message parsers and serializers (programme subset L3b).
+ * TLS 1.2 handshake message parsers and serializers ().
  *
  * Decodes the server's TLS 1.2 flight — Certificate (RFC 5246 §7.4.2),
  * ServerKeyExchange (RFC 4492 §5.4), CertificateRequest (RFC 5246 §7.4.4),

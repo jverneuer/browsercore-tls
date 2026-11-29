@@ -169,11 +169,11 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
     // "RFC 8446 fixes some legacy values" gate (parse_server_hello_tls13,
     // ssl/tls13_client.cc:121-131), answering a violation — together with the
     // grammar's other fixed values — with SSL_R_DECODE_ERROR +
-    // SSL_AD_DECODE_ERROR. Reachable in practice: a ServerHello with
-    // legacy_version 0x0304 and supported_versions 0x0304 routes through the
-    // TLS 1.2 module's tls13-candidate seam into this parser (a
-    // hand-rolled/malicious server shape, not a negotiation the TLS 1.2 policy
-    // would accept).
+    // SSL_AD_DECODE_ERROR. Reachable in practice: the handshake driver reads
+    // every ServerHello through the version-seam policy (parseTls12ServerHello),
+    // and one with legacy_version 0x0304 plus supported_versions 0x0304 selects
+    // the tls13-candidate seam into this parser (a hand-rolled/malicious server
+    // shape, not a negotiation the TLS 1.2 policy would accept).
     if (protocolVersion !== TLS12_LEGACY_VERSION) {
         throw new Tls13ServerHelloLegacyVersionError(protocolVersion);
     }

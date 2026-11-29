@@ -399,7 +399,7 @@ export function certificateVerifySignedContent(transcriptHashValue: Uint8Array):
  *     signature_algorithms extension AND consistent with the END-ENTITY
  *     certificate's key (key type; the RSA-PSS modulus-size floor; TLS 1.3's
  *     ECDSA curve match). BoringSSL is tls12_check_peer_sigalg
- *     (ssl/extensions.cc:340-361) → ssl_pkey_supports_algorithm
+ *     (ssl/extensions.cc:336-350) → ssl_pkey_supports_algorithm
  *     (ssl/ssl_privkey.cc:107-166), re-checked by setup_ctx inside
  *     ssl_public_key_verify (:265-283) before any signature runs; failure is
  *     SSL_R_WRONG_SIGNATURE_TYPE + SSL_AD_ILLEGAL_PARAMETER, thrown here as
@@ -477,13 +477,13 @@ export function verifyCertificateVerify(
 
     // (b) Offered-list + key/scheme compatibility (tls12_check_peer_sigalg,
     // called from tls13_process_certificate_verify BEFORE any signature runs —
-    // ssl/tls13_both.cc:347-352). The scheme must be one this client offered
+    // ssl/tls13_both.cc:353-356). The scheme must be one this client offered
     // AND consistent with the leaf certificate's key for the
     // "certificate-verify" context: RSA keys take only the rsa_pss_rsae_*
     // schemes (rsa_pkcs1_* are certificate-only in TLS 1.3, kSignatureAlgorithms
     // tls13_ok=false), EC keys the curve-matched ecdsa_* scheme (the TLS 1.3
     // branch of ssl_pkey_supports_algorithm), and every rsa_pss_* scheme the
-    // modulus-size floor. Plan item T3: without this gate a server could sign
+    // modulus-size floor. Without this gate a server could sign
     // CertificateVerify with a scheme its certificate key cannot lawfully use.
     if (!certificateVerifySchemeAcceptable(leafSpki, scheme, offeredSchemes)) {
         throw new Tls13WrongSignatureSchemeError(

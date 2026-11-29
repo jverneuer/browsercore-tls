@@ -14,7 +14,7 @@
  * - errorToAlertDescription: TLS 1.2 classes route by class BEFORE the legacy
  *   substrings (Tls12BadSignatureError → DECRYPT_ERROR; Tls12UnsupportedGroupError /
  *   Tls12BadEcdhePointError / Tls12WrongSignatureSchemeError → ILLEGAL_PARAMETER;
- *   the L3c ServerHello classes Tls12ProtocolVersionError → PROTOCOL_VERSION,
+ *   the TLS 1.2 ServerHello classes Tls12ProtocolVersionError → PROTOCOL_VERSION,
  *   Tls12UnsupportedExtensionError → UNSUPPORTED_EXTENSION,
  *   Tls12ServerHelloDecodeError → DECODE_ERROR, Tls12IllegalParameterError →
  *   ILLEGAL_PARAMETER; the TLS 1.3 classes Tls13ServerHelloLegacyVersionError →
@@ -219,7 +219,7 @@ describe("errorToAlertDescription — TLS 1.2 classes route before legacy substr
         expect(AlertDescription.HANDSHAKE_FAILURE).toBe(40);
     });
 
-    // TLS 1.2 ServerHello policy classes (L3c) — same pattern: messages carry
+    // TLS 1.2 ServerHello policy classes — same pattern: messages carry
     // NEITHER "illegal" nor "downgrade" so only the class branch can produce
     // the pinned alert.
     it("maps Tls12ProtocolVersionError to PROTOCOL_VERSION (70) — SSL_R_UNSUPPORTED_PROTOCOL", () => {

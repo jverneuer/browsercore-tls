@@ -1,6 +1,6 @@
 /**
  * Domain types for the TLS 1.2 pseudorandom function and key derivation
- * (programme subset L1).
+ * ().
  *
  * WHY: the TLS 1.2 derivations (RFC 5246 §5, §6.3, §7.4.9, §8.1; RFC 7627 §4)
  * exchange structured inputs — master-secret flavour, key-block fields, suite

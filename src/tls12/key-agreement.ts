@@ -1,5 +1,5 @@
 /**
- * TLS 1.2 ECDHE key agreement (programme subset L3b) — key-share generation
+ * TLS 1.2 ECDHE key agreement () — key-share generation
  * and pre-master-secret recovery for the three curves Chrome's TLS 1.2 ECDHE
  * supports: x25519, secp256r1, secp384r1.
  *

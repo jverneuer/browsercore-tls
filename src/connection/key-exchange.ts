@@ -128,14 +128,14 @@ export function computeSharedSecret(serverHello: ServerHello, keyPairs: readonly
 }
 
 /**
- * The TLS 1.3 CertificateVerify scheme gate (plan item T3): does the leaf
+ * The TLS 1.3 CertificateVerify scheme gate: does the leaf
  * certificate's key support `scheme` for a handshake signature, and did this
  * client offer it? Thin delegation to the shared rule
  * ({@link peerHandshakeSignatureSchemeAcceptable}, context
  * "certificate-verify") hosted here so handshake-messages.ts stays inside the
  * import-dependency budget — the leaf SPKI is parsed into a PeerKey first
  * ({@link parseSubjectPublicKeyInfo}). BoringSSL applies the same rule in
- * tls13_process_certificate_verify (ssl/tls13_both.cc:347-352) via
+ * tls13_process_certificate_verify (ssl/tls13_both.cc:353-356) via
  * tls12_check_peer_sigalg → ssl_pkey_supports_algorithm
  * (ssl/ssl_privkey.cc:107-166), BEFORE any signature verification runs.
  */

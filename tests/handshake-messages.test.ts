@@ -575,7 +575,7 @@ describe("verifyCertificateVerify", () => {
     // Exhaustive coverage of every wireToSignatureSchemeName case arm. Each
     // scheme code is a separate branch in v8 coverage; testing them all prevents
     // a coverage drop when the switch is extended. The wire code is mapped by
-    // the switch; with a garbage SPKI the SPKI parse (or the T3 scheme/key gate
+    // the switch; with a garbage SPKI the SPKI parse (or the scheme/key gate
     // when the SPKI parses) rejects before the provider is ever reached.
     it.each([
         ["ecdsa_secp256r1_sha256", 0x0403],

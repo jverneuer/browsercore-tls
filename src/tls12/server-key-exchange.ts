@@ -1,5 +1,5 @@
 /**
- * TLS 1.2 ServerKeyExchange signature verification (programme subset L3b).
+ * TLS 1.2 ServerKeyExchange signature verification ().
  *
  * Binds the server's ephemeral ECDHE parameters to its certificate: after this
  * check the client knows the ServerKeyExchange signature is (1) made with a
