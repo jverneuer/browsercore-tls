@@ -22,7 +22,7 @@
  */
 
 import type { Clock, CompressionProvider, CryptoProvider, EventProvider, HashId, TlsResumptionTicket } from "@browsercore/contracts";
-import type { Transport } from "@browsercore/transport";
+import { createScopedEventProvider, type Transport } from "@browsercore/transport";
 import {
     systemClock,
     TLS_1_2,
@@ -198,6 +198,20 @@ export function generateKeyShares(groups: readonly string[], provider: CryptoPro
 }
 
 /**
+ * Prefix for the per-instance event channels this connection registers on the
+ * injected EventProvider (see {@link TlsConnectionImpl} event scoping).
+ */
+const EVENT_CHANNEL_PREFIX = "tls";
+
+/**
+ * Process-wide serial that makes event channels unique per connection — the
+ * same pattern TcpTransport applies. `id` is a caller-visible correlation
+ * handle, not a uniqueness guarantee, so channel keys derived from it alone
+ * could cross-deliver events between connections.
+ */
+let eventChannelSerial = 0;
+
+/**
  * Concrete TLS 1.3 connection implementation.
  *
  * Implements {@link HandshakeContext} so the handshake driver in
@@ -313,9 +327,15 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * Injected event provider backend (decouples from node:events).
      *
      * Lifecycle events ("close", "error") are delegated to this provider, which
-     * is supplied by the composition root (browsersmith). No fallback is created
-     * here — the field is definitely assigned from `options.events` when options
-     * is provided; a no-arg construction leaves it unset (tests only).
+     * is supplied by the composition root (browsersmith). The provider is
+     * frequently shared process-wide (the composition root's singleton), so the
+     * constructor wraps it in a per-instance scoped view: registrations and
+     * emissions land on `<namespace>:<event>` channels, so sibling connections
+     * never cross-deliver lifecycle events and the shared provider's listener
+     * counts return to their baseline once connections close (see
+     * {@link transition}). No fallback is created here — the field is
+     * definitely assigned from `options.events` when options is provided; a
+     * no-arg construction leaves it unset (tests only).
      */
     private readonly events!: EventProvider;
 
@@ -337,7 +357,10 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                     "TlsConnectionImpl requires an injected EventProvider (options.events)",
                 );
             }
-            this.events = options.events;
+            this.events = createScopedEventProvider(
+                options.events,
+                `${EVENT_CHANNEL_PREFIX}:${++eventChannelSerial}:${this.id}`,
+            );
             this.transport = options.transport;
             this.serverName = options.serverName;
             this.trustAnchors = options.trustAnchors ?? [];
@@ -745,10 +768,13 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             }
         }
         await this.transport.close();
-        this.transition({ state: "closed", reason: { kind: "close_notify" } });
-        // Surface the close to observers via the injected provider (decouples
-        // from node:events — no listener-array bookkeeping lives here anymore).
+        // Surface the close to observers via the injected provider BEFORE the
+        // terminal transition: transition() detaches this connection's channels
+        // (no listener may outlive a closed connection), and emit() delivers
+        // synchronously — ordering the emission first keeps every observer
+        // notified while the terminal state still lands before close() resolves.
         this.events.emit("close", { kind: "close_notify" });
+        this.transition({ state: "closed", reason: { kind: "close_notify" } });
     }
 
     // -------------------------------------------------------------------------
@@ -1201,6 +1227,16 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
 
     private transition(next: TlsState): void {
         this.state = next;
+        // A closed connection leaves no listeners behind: detach this
+        // connection's channels from the injected (frequently process-shared)
+        // provider. Every error path that transitions to "closed" surfaces the
+        // failure through its rejected promise, never through a later emission,
+        // so detaching here loses no event; the one transition that IS followed
+        // by an emission — close()'s `"close"` — emits BEFORE transitioning
+        // (emit() delivers synchronously, so every observer is notified first).
+        if (next.state === "closed") {
+            this.events.removeAllListeners();
+        }
     }
 
     /**

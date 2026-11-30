@@ -544,7 +544,13 @@ inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced
 composes (dependency injection, no `node:events` import), the canonical
 `Clock` (see [Time](#time-the-canonical-clock)), and the `TlsHandshakeEngine`
 contract tls satisfies (see
-[TlsHandshakeEngine conformance](#tlshandshakeengine-conformance)).
+[TlsHandshakeEngine conformance](#tlshandshakeengine-conformance)). Event
+delivery is scoped per connection: registrations and emissions are namespaced
+onto the injected provider under a connection-unique channel, so a
+process-wide provider (e.g. browsersmith's `nodeEventProvider` singleton)
+never cross-delivers `close`/`error` events between connections, and a closed
+connection leaves the shared provider's listener counts exactly where they
+were before it connected.
 
 ## Architecture
 
