@@ -75,6 +75,7 @@ function openConnection(): TlsConnectionImpl {
         transport,
         serverName: "example.com",
         profile: BASE_PROFILE,
+        certificateVerification: "none",
         crypto,
         events: createMockEventProvider(),
     }, crypto);
@@ -153,6 +154,7 @@ describe("TlsConnectionImpl constructor — missing EventProvider", () => {
             transport: new FakeTransport(),
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
         } as Omit<TlsOptions, "events"> as TlsOptions;
 
@@ -179,6 +181,7 @@ describe("EventProvider delegation methods", () => {
             transport: new FakeTransport(),
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
             events: createMockEventProvider(),
         }, crypto);

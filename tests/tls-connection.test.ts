@@ -55,6 +55,7 @@ function openConnection(): TlsConnectionImpl {
         transport,
         serverName: "example.com",
         profile: BASE_PROFILE,
+        certificateVerification: "none",
         crypto,
         events: createMockEventProvider(),
     }, crypto);
@@ -99,6 +100,7 @@ describe("TlsConnectionImpl constructor", () => {
             transport,
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             alpnProtocols: ["h2"],
             crypto,
             events: createMockEventProvider(),
@@ -115,6 +117,7 @@ describe("TlsConnectionImpl constructor", () => {
             transport,
             serverName: "example.com",
             profile: { ...BASE_PROFILE, alpnProtocols: ["http/1.1"] },
+            certificateVerification: "none",
             alpnProtocols: [],
             crypto,
             events: createMockEventProvider(),
@@ -128,6 +131,7 @@ describe("TlsConnectionImpl constructor", () => {
             transport,
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
             events: createMockEventProvider(),
         }, crypto);
@@ -142,6 +146,7 @@ describe("write", () => {
             transport: new FakeTransport(),
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
             events: createMockEventProvider(),
         }, crypto);
@@ -199,6 +204,7 @@ describe("read", () => {
             transport: new FakeTransport(),
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
             events: createMockEventProvider(),
         }, crypto);
@@ -314,6 +320,7 @@ describe("close", () => {
             transport: new FakeTransport(),
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
             events: createMockEventProvider(),
         }, crypto);
@@ -341,6 +348,7 @@ describe("on", () => {
             transport: new FakeTransport(),
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
             events: createMockEventProvider(),
         }, crypto);
@@ -353,6 +361,7 @@ describe("on", () => {
             transport: new FakeTransport(),
             serverName: "example.com",
             profile: BASE_PROFILE,
+            certificateVerification: "none",
             crypto,
             events: createMockEventProvider(),
         }, crypto);

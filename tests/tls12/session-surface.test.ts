@@ -36,6 +36,7 @@ function frame(contentType: number, fragment: Uint8Array): Uint8Array {
     return out;
 }
 import { createTls12RecordProtection } from "../../src/tls12/record-protection.js";
+import { resolveCertificatePolicy } from "../../src/certificates/certificate-policy.js";
 import type { Tls12SessionState } from "../../src/tls12/driver.js";
 
 const crypto = createTestCryptoProvider();
@@ -61,6 +62,7 @@ function makeOpenConnection(): { connection: TlsConnectionImpl; transport: FakeT
             serverName: "example.com",
             grease: false,
         },
+        certificateVerification: "none",
         crypto,
         events: createMockEventProvider(),
     } as unknown as ConstructorParameters<typeof TlsConnectionImpl>[0];
@@ -503,6 +505,7 @@ describe("runHandshake (the TLS 1.3-only entry point) rejects a TLS 1.2 negotiat
             hsTrafficReady: false,
             currentPhase: "init" as never,
             tls12Session: undefined,
+            certificatePolicy: resolveCertificatePolicy({ certificateVerification: "none" }),
             onDebug: undefined,
             sendAlert: async () => {},
         } as unknown as HandshakeContext;

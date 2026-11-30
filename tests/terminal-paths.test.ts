@@ -159,6 +159,7 @@ async function connectClient(port: number, events: EventProvider, overrides: { h
         crypto: createTestCryptoProvider(),
         serverName: "localhost",
         profile: PROFILE,
+        certificateVerification: "none",
         events,
         ...(overrides.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: overrides.handshakeTimeoutMs }),
     });
@@ -272,6 +273,7 @@ describe("terminal paths", () => {
                 crypto: createTestCryptoProvider(),
                 serverName: "localhost",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: provider,
             },
             createTestCryptoProvider(),
@@ -296,6 +298,7 @@ describe("terminal paths", () => {
             crypto: createTestCryptoProvider(),
             serverName: "localhost",
             profile: PROFILE,
+            certificateVerification: "none",
             events: provider,
             handshakeTimeoutMs: 120,
         }).then(

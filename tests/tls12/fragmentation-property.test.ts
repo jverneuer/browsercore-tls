@@ -35,6 +35,14 @@ import { handshakeToRecord, Tls12ServerSim, type Tls12SimOptions } from "./tls12
 import { createTestCryptoProvider } from "../test-helpers.js";
 import { runClientHandshake, type HandshakeContext, type HandshakeOutcome } from "../../src/connection/handshake-driver.js";
 import { generateKeyShares } from "../../src/tls.js";
+import { readFileSync } from "node:fs";
+import { pemToDer } from "../../src/certificates/pem.js";
+import { fileURLToPath } from "node:url";
+
+/** The sim's certificate authority (rsa-pss-sha384) — the anchor the default verification mode validates its leaf against. */
+const SIM_ANCHORS: readonly Uint8Array[] = [
+    pemToDer(readFileSync(fileURLToPath(new URL("../fixtures/certs/rsa-pss-sha384/ca.pem", import.meta.url)), "utf8")),
+];
 import { TLS_1_3 } from "../../src/types.js";
 
 const crypto = createTestCryptoProvider();
@@ -246,7 +254,7 @@ async function driveFragmented(options: DriveOptions = {}): Promise<DriveResult>
         context,
         PROFILE,
         "example.com",
-        [],
+        SIM_ANCHORS,
         (groups) => generateKeyShares(groups, crypto),
         1_800_000_000,
     );
