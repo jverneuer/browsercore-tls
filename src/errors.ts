@@ -237,9 +237,10 @@ export class TlsCertificateError extends TlsHandshakeError {
 
 /**
  * The {@link TlsOptions} passed to {@link connectTls} are contradictory or
- * unsatisfiable — e.g. an explicit certificate-verification mode without any
- * trust anchors, `"chrome"` together with a sub-policy override, or both the
- * legacy `trustAnchors` field and `certificatePolicy.trustAnchors`. Thrown at
+ * unsatisfiable — e.g. a verifying certificate-verification mode (explicit or
+ * the default) without any trust anchors, `"chrome"` together with a
+ * sub-policy override, or both the `trustAnchors` field and
+ * `certificatePolicy.trustAnchors`. Thrown at
  * option validation, BEFORE any transport I/O: a caller who requests a mode it
  * cannot satisfy has a programming error, and failing fast must never degrade
  * into a silent downgrade (e.g. hostname-only verification).

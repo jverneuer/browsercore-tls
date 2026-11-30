@@ -52,7 +52,7 @@
 import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
 import { AlertDescription, Tls12BadRecordMacError, Tls12IllegalParameterError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
 import { validateParsedCertificateChainForPolicy, type Certificate } from "../connection/handshake-messages.js";
-import { legacyCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
+import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
 import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage } from "./messages.js";
 import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection, type Tls12RecordProtection } from "./record-protection.js";
@@ -129,9 +129,10 @@ export interface Tls12HandshakeInput {
     /** Certificate validation hostname. */
     readonly serverName: string;
     /**
-     * Raw DER trust anchors — the ANCHOR FALLBACK for the resolved
-     * certificate-verification policy (used when `certificatePolicy` is not
-     * supplied: legacy policy, path validation only when these are non-empty).
+     * Raw DER trust anchors — the ANCHOR FALLBACK for the certificate-verification
+     * policy (used when `certificatePolicy` is not supplied: the DEFAULT
+     * policy is resolved over these, so empty anchors reject with a typed
+     * `TlsOptionsError`).
      */
     readonly trustAnchors: readonly Uint8Array[];
     /**
@@ -139,7 +140,7 @@ export interface Tls12HandshakeInput {
      * every default applied), threaded from the connection so the modes apply
      * to the TLS 1.2 handshake exactly as to TLS 1.3 — version-scoped rules
      * excluded (the leaf digitalSignature requirement is TLS 1.3-only).
-     * Absent → the legacy policy over `trustAnchors`.
+     * Absent → the DEFAULT policy resolved over `trustAnchors`.
      */
     readonly certificatePolicy?: ResolvedCertificatePolicy | undefined;
     /** Current time (epoch seconds) for certificate validity. */
@@ -725,7 +726,7 @@ async function readServerFinished(
  */
 export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls12HandshakeOutcome> {
     const { transport, crypto, onDebug, accepted, clientHelloMessage, serverHelloMessage, serverName, trustAnchors, now, offeredSchemes } = input;
-    const certificatePolicy = input.certificatePolicy ?? legacyCertificatePolicy(trustAnchors);
+    const certificatePolicy = input.certificatePolicy ?? resolveCertificatePolicy({ trustAnchors });
 
     // The policy module already negotiated this suite through the table
     // (resolveCipherSuite); the lookup here fetches the same row's derivation

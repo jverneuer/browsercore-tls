@@ -16,11 +16,11 @@ import { AlertDescription, Tls13CertificateVerifyDecodeError, Tls13WrongSignatur
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord } from "../record/record.js";
-import { parseCertificateDetails, rejectedAlgorithmMessage, validateHostname, verifyChain, type Certificate, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
+import { parseCertificateDetails, rejectedAlgorithmMessage, verifyChain, type Certificate, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
 
 export type { Certificate };
 import { validateHostnameChrome } from "../certificates/hostname.js";
-import { legacyCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
+import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { certificateVerifySchemeAcceptable, transcriptHash } from "./key-exchange.js";
 import { concat, readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, stripInnerContentType, xorNonce } from "./record-layer.js";
 
@@ -458,15 +458,15 @@ export function parseCertificateMessage(body: Uint8Array): CertificateChain {
 }
 
 /**
- * Validate the Certificate message: hostname check against the leaf, then the
- * signature-algorithm policy sweep, then full chain verification when trust
- * anchors are available. Returns the parsed chain.
+ * Validate the Certificate message under the DEFAULT verification policy —
+ * the policy an absent `certificateVerification` resolves to (Chrome-style:
+ * Chromium-parity hostname matching, the signature-algorithm sweep, anchored
+ * path validation with every sub-policy at its Chrome value). Empty anchors
+ * throw the typed `TlsOptionsError`, exactly as `connectTls` does at option
+ * resolution. Returns the parsed chain.
  *
- * This is the LEGACY-shape entry point — the behaviour of the package before
- * the certificate-verification mode surface existed, unchanged (the whole
- * certificate test suite pins it). The handshake driver calls
- * {@link validateCertificateChainForPolicy}, the mode dispatcher this
- * function delegates to with the legacy policy.
+ * The handshake driver calls {@link validateCertificateChainForPolicy}, the
+ * mode dispatcher this function delegates to with the resolved default.
  *
  * `now` (epoch seconds) is injected rather than read from the clock, so this
  * helper is pure and testable — the connection supplies the current time, never
@@ -482,7 +482,7 @@ export function validateCertificateChain(
     return validateCertificateChainForPolicy(
         body,
         serverName,
-        legacyCertificatePolicy(trustAnchors),
+        resolveCertificatePolicy({ trustAnchors }),
         now,
         provider,
     );
@@ -499,13 +499,12 @@ export function validateCertificateChain(
  *   no checks", not "accept garbage bytes"), and the driver still verifies
  *   the CertificateVerify signature over the transcript (proof of possession
  *   of the leaf's private key is protocol, not policy).
- * - `"legacy"` — hostname (RFC 6125 matcher) + the signature-algorithm sweep
- *   always, anchored path validation only when anchors are supplied. The
- *   pre-mode behaviour, unchanged.
- * - `"chrome"`/`"custom"` — hostname (Chromium-parity matcher unless
- *   `verifyHostname` is off), the signature-algorithm sweep (with the SHA-1
- *   leniency), the leaf digitalSignature requirement, the self-signed
- *   leaf guard, and anchored path validation with every sub-policy.
+ * - `"chrome"`/`"custom"` (and the DEFAULT — an absent
+ *   `certificateVerification` resolves to the chrome policy) — hostname
+ *   (Chromium-parity matcher unless `verifyHostname` is off), the
+ *   signature-algorithm sweep (with the SHA-1 leniency), the leaf
+ *   digitalSignature requirement, the self-signed leaf guard, and anchored
+ *   path validation with every sub-policy.
  *
  * `now` (epoch seconds) is injected rather than read from the clock, so this
  * helper is pure and testable — the connection supplies the current time,
@@ -542,23 +541,10 @@ export async function validateParsedCertificateChainForPolicy(
         return;
     }
 
-    // Hostname check: legacy uses the RFC 6125 matcher with CommonName
-    // fallback; chrome/custom the Chromium-parity matcher (skipped when
-    // `verifyHostname` is explicitly off in custom mode). The check always
-    // names the failure the caller cares about most.
-    if (policy.mode === "legacy") {
-        // The resolved legacy policy's flag drives the RFC 6125 matcher's
-        // CommonName fallback (always true there — the pre-mode behaviour).
-        // The leaf's iPAddress SAN octets ride along: an IP-literal serverName
-        // is matched against them per Chromium's rule (#114), in the default
-        // mode exactly as the chrome/custom matcher already does.
-        if (!validateHostname(chain.leaf, serverName, policy.allowCommonNameFallback, chain.leaf.sanNames?.ipAddresses)) {
-            throw new TlsCertificateError(
-                "hostname-mismatch",
-                `hostname "${serverName}" does not match the leaf certificate`,
-            );
-        }
-    } else if (policy.verifyHostname) {
+    // Hostname check: the Chromium-parity matcher in every verifying mode
+    // (skipped when `verifyHostname` is explicitly off in custom mode). The
+    // check always names the failure the caller cares about most.
+    if (policy.verifyHostname) {
         const matched = verifyChainHostname(chain.leaf, serverName, policy);
         if (!matched) {
             throw new TlsCertificateError(
@@ -593,10 +579,8 @@ export async function validateParsedCertificateChainForPolicy(
         }
     }
 
-    // Full chain verification requires trust anchors. Without them the legacy
-    // mode still performed hostname + signature-algorithm validation above;
-    // chain verification is best-effort there. chrome/custom validated their
-    // anchor requirement at option resolution, so they never reach this
+    // Full chain verification requires trust anchors. chrome/custom validated
+    // their anchor requirement at option resolution, so they never reach this
     // branch empty-handed.
     if (policy.trustAnchors.length > 0) {
         // Trust anchors arrive as raw DER root certificates and are parsed
@@ -610,9 +594,7 @@ export async function validateParsedCertificateChainForPolicy(
         const anchors = policy.trustAnchors.map((der): TrustAnchor => parseCertificateDetails(der));
         // verifyChain re-checks the hostname — required because it is also a
         // public entry point; here it was already checked above, so this is a
-        // cheap repeated predicate, not a behavioral difference. The legacy
-        // policy maps to the builder as the old behaviour (key check off via
-        // minimumRsaKeyBits 0, tolerance 0, cap 8, toggles on).
+        // cheap repeated predicate, not a behavioral difference.
         await verifyChain(chain, anchors, serverName, now, provider, policy, handshakeVersion);
     }
 }

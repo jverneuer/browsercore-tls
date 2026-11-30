@@ -3,21 +3,23 @@
  *
  * TWO matchers live here:
  *
- * - {@link validateHostname} — the legacy matcher (RFC 6125): SAN dNSNames
+ * - {@link validateHostname} — the RFC 6125 matcher: SAN dNSNames
  *   first, then the legacy CommonName when the certificate carries no SAN
  *   dNSNames; a single left-most-label wildcard without further restrictions.
- *   It is the matcher of the ABSENT verification mode. For an IP-LITERAL
- *   reference it follows Chromium's IP rule — the rule BOTH matchers share
- *   (x509_certificate.cc:462-467 at tag 140.0.7339.207): only the leaf's
- *   `iPAddress` SAN octets are compared, byte-exact per family; the
- *   CommonName and every dNSName (wildcards included) are never consulted
- *   for an IP host. The caller threads the leaf's IP SANs via the optional
- *   `ipAddresses` parameter (the contract `Certificate` type carries only
- *   dNSNames; `ParsedCertificate.sanNames.ipAddresses` has the octets).
+ *   An exported utility for RFC 6125 semantics — no verification mode runs
+ *   it (every verifying mode uses the Chromium-parity matcher below). For an
+ *   IP-LITERAL reference it follows Chromium's IP rule — the rule BOTH
+ *   matchers share (x509_certificate.cc:462-467 at tag 140.0.7339.207): only
+ *   the leaf's `iPAddress` SAN octets are compared, byte-exact per family;
+ *   the CommonName and every dNSName (wildcards included) are never
+ *   consulted for an IP host. The caller threads the leaf's IP SANs via the
+ *   optional `ipAddresses` parameter (the contract `Certificate` type
+ *   carries only dNSNames; `ParsedCertificate.sanNames.ipAddresses` has the
+ *   octets).
  * - {@link validateHostnameChrome} — the Chromium 140 matcher (the matcher of
- *   the `"chrome"`/`"custom"` verification modes), mirroring
- *   `X509Certificate::VerifyHostname` (net/cert/x509_certificate.cc:435-568 at
- *   tag 140.0.7339.185) rule by rule:
+ *   EVERY verifying mode: the default and explicit `"chrome"`/`"custom"`),
+ *   mirroring `X509Certificate::VerifyHostname` (net/cert/x509_certificate.cc:435-568 at
+ *   tag 140.0.7339.207) rule by rule:
  *
  *     1. An EMPTY SAN set fails outright — "Either a dNSName or iPAddress
  *        subjectAltName MUST be present in order to match" (:437-441). There

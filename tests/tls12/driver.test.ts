@@ -23,6 +23,14 @@ import { Tls12BadRecordMacError, Tls12BadSignatureError, Tls12IllegalParameterEr
 import type { AeadAlgorithm, CipherSuite, ClientHelloConfig, TrafficSecrets } from "../../src/types.js";
 import type { ServerHello } from "../../src/handshake/handshake-types.js";
 import { TLS_1_3 } from "../../src/types.js";
+import { pemToDer } from "../../src/certificates/pem.js";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+/** The sim's certificate authority (rsa-pss-sha384) — the anchor the default verification mode validates its leaf against. */
+const SIM_ANCHORS: readonly Uint8Array[] = [
+    pemToDer(readFileSync(fileURLToPath(new URL("../fixtures/certs/rsa-pss-sha384/ca.pem", import.meta.url)), "utf8")),
+];
 import type { HashId } from "@browsercore/contracts";
 
 const crypto = createTestCryptoProvider();
@@ -161,7 +169,7 @@ async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(
         context,
         PROFILE,
         "example.com",
-        [],
+        SIM_ANCHORS,
         (groups) => generateKeyShares(groups, crypto),
         1_800_000_000,
     );

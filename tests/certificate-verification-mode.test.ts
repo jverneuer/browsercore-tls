@@ -230,16 +230,15 @@ describe("option-conflict validation (TlsOptionsError, before any I/O)", () => {
     });
 });
 
-describe("absent mode = legacy behaviour (the transition default)", () => {
-    it("no anchors: hostname + sweep only — an unanchored but well-named chain passes", async () => {
-        const policy = resolve({});
-        expect(policy.mode).toBe("legacy");
-        const chain = await validateCertificateChainForPolicy(GOOD_BODY, "example.com", policy, NOW, crypto);
-        expect(chain.leaf.subjectAltNames).toContain("example.com");
+describe("absent mode = the chrome policy (the default)", () => {
+    it("resolves to the chrome policy over the caller's anchors; no anchors is the typed option error", () => {
+        expect(() => resolve({})).toThrow(TlsOptionsError);
+        const policy = resolve({ trustAnchors: [GOOD_CHAIN_ANCHOR] });
+        expect(policy.mode).toBe("chrome");
     });
 
-    it("no anchors: a wrong-hostname leaf still fails, with the typed hostname reason", async () => {
-        const policy = resolve({});
+    it("a wrong-hostname leaf fails with the typed hostname reason", async () => {
+        const policy = resolve({ trustAnchors: [GOOD_CHAIN_ANCHOR] });
         await expect(
             validateCertificateChainForPolicy(WRONG_HOST_BODY, WRONG_HOST_NAME, policy, NOW, crypto),
         ).rejects.toMatchObject({ kind: "TlsHandshakeError", phase: "certificate" });
@@ -255,24 +254,26 @@ describe("absent mode = legacy behaviour (the transition default)", () => {
         ).rejects.toThrow(TlsCertificateError);
     });
 
-    it("anchors: no key-strength or leaf-keyUsage check exists — weak-RSA and keyEncipherment-only leaves are ACCEPTED (and rejected in the modes)", async () => {
-        // The two checks the verification modes add (weak-key,
-        // missing-digital-signature) do NOT exist in absent mode: with legacy
-        // trustAnchors and no mode, a 512-bit-RSA leaf and a leaf whose
-        // keyUsage lacks digitalSignature both verify (today's behaviour,
-        // bit-for-bit).
+    it("anchors: the key-strength and leaf-keyUsage checks run — weak-RSA and keyEncipherment-only leaves are REJECTED exactly as in the modes", async () => {
+        // The default (chrome) policy runs the same checks the explicit modes
+        // run: a 512-bit-RSA leaf and a leaf whose keyUsage lacks
+        // digitalSignature both reject, in the default AND in chrome/custom.
         const weakBody = certMessageBody([fixtureDer("weak-rsa-512", "leaf.pem")]);
         const weakAnchors = [fixtureDer("weak-rsa-512", "ca.pem")];
         const noDsBody = certMessageBody([fixtureDer("no-digitalsignature", "leaf.pem")]);
         const noDsAnchors = [fixtureDer("no-digitalsignature", "ca.pem")];
-        const legacyWeak = resolve({ trustAnchors: weakAnchors });
-        const legacyNoDs = resolve({ trustAnchors: noDsAnchors });
-        expect(legacyWeak.mode).toBe("legacy");
-        await validateCertificateChainForPolicy(weakBody, "example.com", legacyWeak, NOW, crypto);
-        await validateCertificateChainForPolicy(noDsBody, "example.com", legacyNoDs, NOW, crypto);
+        const defaultWeak = resolve({ trustAnchors: weakAnchors });
+        const defaultNoDs = resolve({ trustAnchors: noDsAnchors });
+        expect(defaultWeak.mode).toBe("chrome");
+        await expect(
+            validateCertificateChainForPolicy(weakBody, "example.com", defaultWeak, NOW, crypto),
+        ).rejects.toMatchObject({ reason: "weak-key" });
+        await expect(
+            validateCertificateChainForPolicy(noDsBody, "example.com", defaultNoDs, NOW, crypto),
+        ).rejects.toMatchObject({ reason: "missing-digital-signature" });
 
-        // The same two chains in the modes: rejected with the dedicated
-        // reasons — the gate is pinned in BOTH directions.
+        // The same two chains in the explicit modes: identical rejections —
+        // the gate is pinned in BOTH directions.
         for (const mode of ["chrome", "custom"] as const) {
             const weakPolicy = resolve(
                 mode === "chrome" ? { certificateVerification: mode, trustAnchors: weakAnchors } : { certificateVerification: mode, trustAnchors: weakAnchors, certificatePolicy: {} },
@@ -564,7 +565,7 @@ function makeDeterministicServerKeys(): { publicKey: Uint8Array; secretKey: Uint
 describe("byte fidelity — no flag changes a client-sent byte", () => {
     it("the WHOLE client-sent record stream is byte-identical across absent / none / chrome / custom and policy variants", async () => {
         const variants: Partial<TlsOptions>[] = [
-            {}, // absent mode, no anchors
+            { trustAnchors: [fixtureDer("ed25519", "ca.pem")] }, // absent mode (the default) over anchors
             { certificateVerification: "none" as const },
             { certificateVerification: "chrome" as const, trustAnchors: [fixtureDer("ed25519", "ca.pem")] },
             { certificateVerification: "custom" as const, trustAnchors: [fixtureDer("ed25519", "ca.pem")] },

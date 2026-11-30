@@ -96,7 +96,7 @@ await tls.close();
 | `TlsConnection` | interface | Public contract higher layers depend on |
 | `connectTls()` | function | Perform the TLS handshake over a transport |
 | `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug`, `resumptionTicket` (caller-supplied ticket to offer) |
-| `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch: `"none"` (no checks — parse + CertificateVerify only), `"chrome"` (Chrome's policy over the caller's anchors), `"custom"` (the same engine, each sub-policy overridable). Absent = the legacy behaviour: hostname + signature-algorithm sweep always, path validation only with `trustAnchors` |
+| `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch. ABSENT (the default) = Chrome-style verification over `trustAnchors` — exactly the `"chrome"` policy (required anchors: with no anchors anywhere the connection fails with a typed `TlsOptionsError` before any I/O); `"none"` (no checks — parse + CertificateVerify only) and `"custom"` (the same engine, each sub-policy overridable) disable or loosen it |
 | `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"` — every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted) |
 | `TlsLeafKeyUsageError` | class | The leaf's keyUsage lacks the digitalSignature bit — carries the RFC 8446 §6 `alert` BoringSSL sends (fatal `illegal_parameter` 47, ssl/tls13_both.cc:206-213; extends `TlsCertificateError`, reason `missing-digital-signature`) |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
@@ -158,8 +158,8 @@ Ed25519 (parameters absent).
 ### Rejection policy
 
 `validateCertificateChain` enforces signature-algorithm policy in every
-VERIFYING mode (absent, `"chrome"`, `"custom"` — not `"none"`) — with or
-without trust anchors — the way Chrome does: a chain certificate whose
+VERIFYING mode (the default and `"chrome"`/`"custom"` — not `"none"`), the
+way Chrome does: a chain certificate whose
 signature algorithm is `rejected` fails the handshake with a typed
 `TlsHandshakeError` (phase `"certificate"`) naming the certificate (index +
 issuer), the reason, and the OID. Self-signed certificates are EXEMPT: their
@@ -186,19 +186,42 @@ transport I/O.
 
 | Mode | Verifies against | Checks |
 | --- | --- | --- |
-| absent (default) | nothing (or `trustAnchors` for path validation) | hostname (RFC 6125 matcher with CommonName fallback for DNS hosts; IP-literal hosts match iPAddress SANs byte-exactly) + signature-algorithm sweep; anchored path validation only when `trustAnchors` are supplied — the pre-mode behaviour |
+| absent (default) | `trustAnchors` (required, else `TlsOptionsError`) | exactly the `"chrome"` policy: the Chromium-parity hostname matcher (IP-literal hosts match iPAddress SANs byte-exactly), the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value |
 | `"none"` | — | NOTHING: no hostname check, no signature-algorithm sweep, no path validation, no policy. The Certificate message must still parse (a structurally invalid list aborts) and the CertificateVerify signature over the transcript is still verified (proof of possession of the leaf key is protocol, not policy) |
 | `"chrome"` | `trustAnchors` (required, else `TlsOptionsError`) | the Chromium-parity hostname matcher, the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value; `certificatePolicy` must be absent or empty — chrome pins every field |
 | `"custom"` | `certificatePolicy.trustAnchors ?? trustAnchors` (required; both set = `TlsOptionsError`) | the same engine with the same defaults, each sub-policy overridable below |
 
 `"chrome"` mode means **Chrome's verification policy against the platform's
 root store** — it does not ship Google's root-store bytes (the anchors are
-data the caller passes in).
+data the caller passes in). The DEFAULT mode is the same policy: verification
+needs anchors, and this package never resolves a root store itself — the
+caller supplies whatever store its runtime offers:
+
+```ts
+import { rootCertificates } from "node:tls";
+import { connectTls } from "@browsercore/tls";
+
+const anchors = rootCertificates.map((pem) => pemToDer(pem)); // the runtime's store
+const conn = await connectTls({
+    transport, // a connected Transport
+    crypto,    // the composition root's CryptoProvider
+    events,    // the composition root's EventProvider
+    serverName: "example.com",
+    profile,
+    trustAnchors: anchors, // the default verifies against these
+});
+```
+
+A caller who previously relied on the unverified default now chooses the
+strictness explicitly: pass `trustAnchors` (the default then verifies the
+chain), set `certificateVerification: "custom"` with a `certificatePolicy`
+(for example `allowSelfSigned` / `allowUntrustedRoot` for a private PKI), or
+set `certificateVerification: "none"` to verify nothing.
 
 ### Sub-policy flags
 
 Defaults = Chrome 140 (BoringSSL `0a0009998fa180695f3e2071805dc03c9a5f3124` /
-Chromium `140.0.7339.185`).
+Chromium `140.0.7339.207`).
 
 | Flag | Kind | Default | Effect |
 | --- | --- | --- | --- |
@@ -216,8 +239,8 @@ Chromium `140.0.7339.185`).
 | `requireSct` | strictness | `false` | setting it to `true` is a `TlsOptionsError`: enforcing a valid SCT list needs Certificate-Transparency infrastructure this package does not have |
 | `maxIntermediates` | strictness | `8` | maximum intermediates in a built path (stricter than Chrome, which bounds the search by iteration count instead) |
 
-In addition to the toggles above, `"chrome"`/`"custom"` modes enforce two
-checks the legacy path does not have: the leaf must carry a keyUsage
+In addition to the toggles above, every verifying mode (the default and
+`"chrome"`/`"custom"`) enforces two more checks: the leaf must carry a keyUsage
 extension WITH the digitalSignature bit when it carries keyUsage at all
 (`missing-digital-signature`, thrown as `TlsLeafKeyUsageError` — BoringSSL
 enforces the same on every TLS 1.3 leaf, ssl/tls13_both.cc "TLS 1.3 always
@@ -230,8 +253,8 @@ P-256/P-384/P-521 — the anchor is checked like any other certificate).
 ### Hostname matching (IP-literal hosts — every verifying mode)
 
 An IP-LITERAL reference identity follows Chromium's IP rule in EVERY mode that
-checks the hostname — the absent/default mode's legacy RFC 6125 matcher and the
-`"chrome"`/`"custom"` Chromium-parity matcher share it
+checks the hostname — every verifying mode runs the Chromium-parity matcher,
+which applies it
 (`X509Certificate::VerifyHostname`, net/cert/x509_certificate.cc:462-467): the
 host is compared ONLY against the leaf's `iPAddress` SAN entries, byte-exact
 within the address family (IPv4 = 4 octets, IPv6 = 16 octets, network order;
@@ -248,7 +271,8 @@ IPv6 reference is accepted bare (`::1`) and in the bracketed WHATWG URL form
 
 ### Hostname matching (DNS hosts)
 
-The `"chrome"`/`"custom"` modes run Chromium 140's matcher
+Every verifying mode — the default and explicit `"chrome"`/`"custom"` — runs
+Chromium 140's matcher
 (`X509Certificate::VerifyHostname`, net/cert/x509_certificate.cc), which
 BoringSSL matches with `X509_CHECK_FLAG_NEVER_CHECK_SUBJECT`
 (crypto/x509/v3_utl.cc:975): the subject CommonName is NEVER consulted — an
@@ -262,9 +286,9 @@ or the host is purely numeric. The public-suffix DATASET is not shipped: the
 registry-controlled rule is enforced through its structural consequence — the
 reference host must carry at least three labels for any wildcard to match
 (`*.com` never matches; a multi-label public suffix like `co.uk` is not
-recognized, tracked in #98). The ABSENT mode keeps the legacy RFC 6125
-matcher (SAN DNS names, then CommonName, one-label wildcard without these
-restrictions) for DNS hosts, unchanged.
+recognized, tracked in #98). The RFC 6125 matcher (SAN dNSNames, then
+CommonName, one-label wildcard without these restrictions) remains available
+as the exported `validateHostname` utility; no verification mode runs it.
 
 ### ClientHello: no SNI for IP-literal hosts
 
@@ -333,9 +357,8 @@ Exactly what is checked, and when:
 1. **Hostname** — always, first. An IP-literal host is matched against the
    leaf's iPAddress SAN entries byte-exactly, in every verifying mode (see
    [Hostname matching (IP-literal hosts)](#hostname-matching-ip-literal-hosts--every-verifying-mode)).
-   DNS hosts: the ABSENT mode matches SAN DNS names, then the legacy
-   CommonName (RFC 6125); the `"chrome"`/`"custom"`
-   modes run the Chromium-parity matcher. A mismatch fails before anything
+   DNS hosts: every verifying mode (the default and `"chrome"`/`"custom"`)
+   runs the Chromium-parity matcher. A mismatch fails before anything
    else (before even the no-anchors guard in `verifyChain`) with the typed
    reason `hostname-mismatch`; `certificatePolicy.verifyHostname: false`
    (custom only) skips the check entirely.
@@ -519,11 +542,10 @@ critical-acceptance of those OIDs mirrors BoringSSL's parseability bar and the
 values are parsed per rule 10 — but the policy GRAPH is not evaluated, exactly
 like BoringSSL's own policy processing which this verifier does not implement;
 under Chrome's SERVER_AUTH verification the initial policy set is {anyPolicy},
-so these cannot make Chrome reject a path this verifier would accept); the
-ABSENT mode keeps the legacy CommonName fallback for DNS hosts (the
-`"chrome"`/`"custom"` modes never consult it; IP-literal hosts match
-iPAddress SANs byte-exactly in EVERY mode; name-constraint iPAddress
-checking is implemented — rule 9). Additionally, DN comparison for path
+so these cannot make Chrome reject a path this verifier would accept); no
+verifying mode consults the CommonName unless `allowCommonNameFallback` is
+set (IP-literal hosts match iPAddress SANs byte-exactly in EVERY mode;
+name-constraint iPAddress checking is implemented — rule 9). Additionally, DN comparison for path
 BUILDING is byte-exact: a path whose issuer/subject encodings differ for the
 same DN (rare; real CAs copy the DER bytes) fails with `no-issuer` rather than
 being leniently matched (the name-constraint DN matcher, by contrast, is
@@ -577,7 +599,7 @@ connection.
 | `src/handshake/server-hello.ts` | ServerHello parser, validates cipher suite + version |
 | `src/handshake/state-machine.ts` | Handshake phase state machine with phase-tagged errors |
 | `src/crypto/keySchedule.ts` | TLS 1.3 key schedule (RFC 8446 §7.1): HKDF-Expand-Label, traffic secrets |
-| `src/certificates/` | X.509 DER parse, hostname validation (RFC 6125), chain verification |
+| `src/certificates/` | X.509 DER parse, hostname validation (Chromium-parity matcher; the RFC 6125 matcher is exported as `validateHostname`), chain verification |
 | `src/extensions/` | Extension types, parsers, and wire encoders |
 | `src/connection/handshake-driver.ts` | Handshake choreography (what to send, what to read, when to derive) |
 | `src/connection/record-layer.ts` | TLS 1.3 inner-content-type stripping/wrapping, nonce XOR, record framing, record size limits |

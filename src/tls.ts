@@ -377,9 +377,10 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             this.trustAnchors = options.trustAnchors ?? [];
             this.resumptionTicket = options.resumptionTicket;
             // Option resolution runs FIRST — every mode/policy conflict
-            // (chrome/custom without anchors, chrome with an override, "none"
-            // with anchors, double anchors, an out-of-range value) throws
-            // TlsOptionsError here, before any transport I/O.
+            // (the chrome-style default or an explicit chrome/custom without
+            // anchors, chrome with an override, "none" with anchors, double
+            // anchors, an out-of-range value) throws TlsOptionsError here,
+            // before any transport I/O.
             this.certificatePolicy = resolveCertificatePolicy(options);
             this.onDebug = options.onDebug;
 

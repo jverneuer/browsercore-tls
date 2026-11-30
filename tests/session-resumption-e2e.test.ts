@@ -18,6 +18,7 @@ import tls from "node:tls";
 import { readFileSync } from "node:fs";
 import { connect } from "@browsercore/transport";
 import { connectTls } from "../src/tls.js";
+import { pemToDer } from "../src/certificates/pem.js";
 import { TLS_1_3 } from "../src/types.js";
 import type { ClientHelloConfig, TlsConnection } from "../src/types.js";
 import type { Net, DnsResolver, ConnectOptions, Socket, IPAddress } from "@browsercore/contracts";
@@ -53,6 +54,11 @@ const nodeDns: DnsResolver = {
         });
     },
 };
+
+/** The self-signed loopback certificate, as a raw-DER trust anchor for the default verification mode. */
+const LOOPBACK_ANCHOR: readonly Uint8Array[] = [
+    pemToDer(readFileSync(new URL("./fixtures/loopback/server-cert.pem", import.meta.url), "utf8")),
+];
 
 const TLS_SERVER_OPTIONS = {
     key: readFileSync(new URL("./fixtures/loopback/server-key.pem", import.meta.url)),
@@ -133,6 +139,7 @@ async function connectClient(port: number, resumptionTicket?: TlsResumptionTicke
         crypto: createTestCryptoProvider(),
         serverName: "localhost",
         profile: PROFILE,
+        trustAnchors: LOOPBACK_ANCHOR,
         events: createMockEventProvider(),
         ...(resumptionTicket === undefined ? {} : { resumptionTicket }),
     });
@@ -258,6 +265,7 @@ describe("session resumption against a real node:tls server", () => {
                     crypto: createTestCryptoProvider(),
                     serverName: "localhost",
                     profile,
+                    trustAnchors: LOOPBACK_ANCHOR,
                     events: createMockEventProvider(),
                     ...(resumptionTicket === undefined ? {} : { resumptionTicket }),
                 });

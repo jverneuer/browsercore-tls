@@ -198,6 +198,7 @@ describe("connectTls with HelloRetryRequest", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -221,6 +222,7 @@ describe("connectTls with HelloRetryRequest", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -237,6 +239,7 @@ describe("connectTls with HelloRetryRequest", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");

@@ -113,6 +113,7 @@ describe("runHandshake — non-handshake record for real ServerHello after HRR",
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(TlsHandshakeError);
@@ -154,6 +155,7 @@ describe("runHandshake — decrypted record with no handshake messages", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -214,6 +216,7 @@ describe("runHandshake — CertificateVerify before Certificate consumed", () =>
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(/CertificateVerify received before a Certificate/);
@@ -237,6 +240,7 @@ describe("runHandshake — server sends CompressedCertificate (RFC 8879, type 25
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(/CompressedCertificate.*RFC 8879/);
@@ -261,6 +265,7 @@ describe("runHandshake — profile keyShareGroups yields no supported key shares
                 crypto,
                 serverName: "example.com",
                 profile: { ...PROFILE, keyShareGroups: [] },
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(/no supported key share groups/);
@@ -285,6 +290,7 @@ describe("runHandshake — unexpected handshake type in Certificate phase", () =
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(/expected Certificate/);

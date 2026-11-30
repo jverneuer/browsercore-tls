@@ -1,26 +1,35 @@
 /**
  * Certificate-verification mode + sub-policy resolution (see TlsOptions).
  *
- * `resolveCertificatePolicy` collapses the option surface — the legacy
- * `trustAnchors` field, the optional `certificateVerification` mode and the
- * optional `certificatePolicy` overrides — into ONE immutable
+ * `resolveCertificatePolicy` collapses the option surface — the `trustAnchors`
+ * field, the optional `certificateVerification` mode and the optional
+ * `certificatePolicy` overrides — into ONE immutable
  * {@link ResolvedCertificatePolicy} with every default applied. This is the
  * single object threaded through the handshake driver into the certificate
  * checks, so the driver's parameter list stays untouched and the checks read
  * one consistent snapshot.
  *
+ * The DEFAULT (absent `certificateVerification`) is Chrome-style verification:
+ * exactly the `"chrome"` policy — hostname matching per Chromium 140, the
+ * signature-algorithm sweep, anchored path validation to the caller's trust
+ * anchors, validity period, untrusted-root and self-signed rejection, and
+ * every sub-policy pinned at its Chrome value. Verification needs anchors:
+ * with NO anchors anywhere the default rejects with a typed `TlsOptionsError`
+ * BEFORE any I/O — this package never resolves a platform root store itself
+ * (the caller supplies whatever store its runtime offers).
+ *
  * Conflict validation happens HERE, at option resolution — before any
  * transport I/O (the connection resolves at construction):
  *
- * - `"chrome"`/`"custom"` with no anchor bytes → error (a caller requesting a
- *   mode it cannot satisfy is a programming error, never a silent downgrade
- *   to hostname-only verification);
- * - `"chrome"` with any `certificatePolicy` field → error (chrome pins every
- *   sub-policy at its Chrome value);
+ * - `"chrome"` (explicit or the default) with no anchor bytes → error (a
+ *   caller requesting a mode it cannot satisfy is a programming error, never
+ *   a silent downgrade to hostname-only verification);
+ * - `"chrome"` (explicit or the default) with any `certificatePolicy` field →
+ *   error (chrome pins every sub-policy at its Chrome value);
  * - `"none"` with any `certificatePolicy` field or any anchors → error
  *   ("none means none");
- * - `certificatePolicy.trustAnchors` together with the legacy `trustAnchors`
- *   → error;
+ * - `certificatePolicy.trustAnchors` together with the top-level
+ *   `trustAnchors` → error;
  * - `certificatePolicy` present while `certificateVerification` is absent →
  *   error (a sub-policy without a mode would be silently ignored);
  * - `minimumRsaKeyBits < 1024` → error (Chrome's floor is the minimum);
@@ -30,20 +39,13 @@
  * - an unknown mode string (possible from JS callers — the union is compile-
  *   time only) → error.
  *
- * ABSENT mode resolves to `"legacy"`: hostname + signature-algorithm sweep
- * always, anchored path validation only when anchors are supplied — the
- * package's behaviour before the mode surface existed, unchanged.
+ * Anchors resolve `certificatePolicy.trustAnchors` > `trustAnchors` in
+ * `"custom"` mode; `"chrome"` (and the default) verify against the
+ * top-level `trustAnchors`.
  */
 
 import { TlsOptionsError } from "../errors.js";
 import type { CertificatePolicy, CertificateVerificationMode, TlsOptions } from "../types.js";
-
-/**
- * The effective mode after resolution: the three explicit modes plus
- * `"legacy"` — the absent-mode default that reproduces the package's
- * original behaviour bit-for-bit.
- */
-export type ResolvedCertificateMode = CertificateVerificationMode | "legacy";
 
 /**
  * One immutable certificate-policy snapshot with every default applied. The
@@ -51,9 +53,9 @@ export type ResolvedCertificateMode = CertificateVerificationMode | "legacy";
  * TlsOptions are never read past resolution).
  */
 export interface ResolvedCertificatePolicy {
-    /** The effective mode (`"legacy"` = the absent-mode default). */
-    readonly mode: ResolvedCertificateMode;
-    /** The trust anchors (raw DER) verification runs against (possibly empty for legacy/none). */
+    /** The effective mode. */
+    readonly mode: CertificateVerificationMode;
+    /** The trust anchors (raw DER) verification runs against (empty for none). */
     readonly trustAnchors: readonly Uint8Array[];
     /** Verify the leaf against the server name. Default true (custom-only override). */
     readonly verifyHostname: boolean;
@@ -87,18 +89,22 @@ export const MINIMUM_RSA_KEY_BITS_FLOOR = 1024 as const;
 /** Default intermediate cap of the path builder. */
 export const DEFAULT_MAX_INTERMEDIATES = 8 as const;
 
-/** The legacy default (absent mode): every sub-policy at its pre-mode value. */
-export function legacyCertificatePolicy(trustAnchors: readonly Uint8Array[]): ResolvedCertificatePolicy {
+/**
+ * The `"chrome"` policy: every sub-policy pinned at its Chrome 140 value over
+ * `anchors`. This is also the DEFAULT policy — an absent
+ * `certificateVerification` resolves to exactly this object.
+ */
+export function chromeCertificatePolicy(anchors: readonly Uint8Array[]): ResolvedCertificatePolicy {
     return {
-        mode: "legacy",
-        trustAnchors,
+        mode: "chrome",
+        trustAnchors: anchors,
         verifyHostname: true,
-        allowCommonNameFallback: true,
+        allowCommonNameFallback: false,
         validityToleranceSeconds: 0,
         allowUntrustedRoot: false,
         allowSelfSigned: false,
         allowSha1Signatures: false,
-        minimumRsaKeyBits: 0,
+        minimumRsaKeyBits: MINIMUM_RSA_KEY_BITS_FLOOR,
         enforceNameConstraints: true,
         enforceServerAuthEku: true,
         enforceCriticalExtensions: true,
@@ -109,9 +115,9 @@ export function legacyCertificatePolicy(trustAnchors: readonly Uint8Array[]): Re
 
 /** True when `policy` is absent or carries no field (the "absent/empty" test). */
 function isEmptyPolicy(policy: CertificatePolicy | undefined): boolean {
-    // `null` (a JS caller) is treated exactly like the legacy `trustAnchors`
-    // field treats null — as absent; any other non-object value is a
-    // malformed option, not an empty one.
+    // `null` (a JS caller) is treated exactly like the `trustAnchors` field
+    // treats null — as absent; any other non-object value is a malformed
+    // option, not an empty one.
     if (policy === undefined || policy === null) {
         return true;
     }
@@ -141,8 +147,8 @@ export function resolveCertificatePolicy(
     options: Pick<TlsOptions, "trustAnchors" | "certificateVerification" | "certificatePolicy">,
 ): ResolvedCertificatePolicy {
     const { trustAnchors, certificateVerification: mode, certificatePolicy: policy } = options;
-    const legacyAnchors = trustAnchors ?? [];
-    const legacyAnchorsPresent = legacyAnchors.length > 0;
+    const anchors = trustAnchors ?? [];
+    const anchorsPresent = anchors.length > 0;
     const policyPresent = !isEmptyPolicy(policy);
 
     // A sub-policy with no mode would be silently ignored — a caller who
@@ -153,8 +159,17 @@ export function resolveCertificatePolicy(
         );
     }
 
+    // The DEFAULT (absent mode) verifies exactly like explicit "chrome" —
+    // including the anchors requirement, rejected here before any I/O.
     if (mode === undefined) {
-        return legacyCertificatePolicy(legacyAnchors);
+        if (!anchorsPresent) {
+            throw new TlsOptionsError(
+                "certificate verification (the default, Chrome-style) verifies against the caller's trust anchors: " +
+                    "supply non-empty trustAnchors, set certificateVerification: \"none\" to verify nothing, " +
+                    "or certificateVerification: \"custom\" for a custom policy",
+            );
+        }
+        return chromeCertificatePolicy(anchors);
     }
 
     // Exhaustive mode-string re-check: the union is compile-time only; a JS
@@ -171,19 +186,31 @@ export function resolveCertificatePolicy(
                 'certificateVerification "none" performs no checks: certificatePolicy must be absent or empty',
             );
         }
-        if (legacyAnchorsPresent) {
+        if (anchorsPresent) {
             throw new TlsOptionsError(
                 'certificateVerification "none" performs no checks: trustAnchors must be absent',
             );
         }
         return {
-            ...legacyCertificatePolicy([]),
             mode: "none",
+            trustAnchors: [],
+            verifyHostname: true,
+            allowCommonNameFallback: false,
+            validityToleranceSeconds: 0,
+            allowUntrustedRoot: false,
+            allowSelfSigned: false,
+            allowSha1Signatures: false,
+            minimumRsaKeyBits: MINIMUM_RSA_KEY_BITS_FLOOR,
+            enforceNameConstraints: true,
+            enforceServerAuthEku: true,
+            enforceCriticalExtensions: true,
+            requireSct: false,
+            maxIntermediates: DEFAULT_MAX_INTERMEDIATES,
         };
     }
 
-    // policy.trustAnchors and the legacy field are two spellings of one thing.
-    if (policy?.trustAnchors !== undefined && legacyAnchorsPresent) {
+    // policy.trustAnchors and the top-level field are two spellings of one thing.
+    if (policy?.trustAnchors !== undefined && anchorsPresent) {
         throw new TlsOptionsError(
             "trustAnchors and certificatePolicy.trustAnchors are the same option: set exactly one",
         );
@@ -200,18 +227,18 @@ export function resolveCertificatePolicy(
                     "certificatePolicy must be absent or empty; use \"custom\" to override",
             );
         }
-        if (!legacyAnchorsPresent) {
+        if (!anchorsPresent) {
             throw new TlsOptionsError(
                 'certificateVerification "chrome" verifies against the caller\'s trust anchors: ' +
                     "supply non-empty trustAnchors, or set certificateVerification: \"none\" to verify nothing",
             );
         }
-        return chromePolicy(legacyAnchors);
+        return chromeCertificatePolicy(anchors);
     }
 
     // mode === "custom".
-    const anchors = policy?.trustAnchors ?? legacyAnchors;
-    if (anchors.length === 0) {
+    const customAnchors = policy?.trustAnchors ?? anchors;
+    if (customAnchors.length === 0) {
         throw new TlsOptionsError(
             'certificateVerification "custom" verifies against the caller\'s trust anchors: ' +
                 "supply non-empty certificatePolicy.trustAnchors (or trustAnchors), " +
@@ -244,7 +271,7 @@ export function resolveCertificatePolicy(
     }
     return {
         mode: "custom",
-        trustAnchors: anchors,
+        trustAnchors: customAnchors,
         verifyHostname: policy?.verifyHostname ?? true,
         allowCommonNameFallback: policy?.allowCommonNameFallback ?? false,
         validityToleranceSeconds: policy?.validityToleranceSeconds ?? 0,
@@ -257,25 +284,5 @@ export function resolveCertificatePolicy(
         enforceCriticalExtensions: policy?.enforceCriticalExtensions ?? true,
         requireSct: false,
         maxIntermediates: policy?.maxIntermediates ?? DEFAULT_MAX_INTERMEDIATES,
-    };
-}
-
-/** The `"chrome"` mode: every sub-policy pinned at its Chrome 140 value. */
-function chromePolicy(anchors: readonly Uint8Array[]): ResolvedCertificatePolicy {
-    return {
-        mode: "chrome",
-        trustAnchors: anchors,
-        verifyHostname: true,
-        allowCommonNameFallback: false,
-        validityToleranceSeconds: 0,
-        allowUntrustedRoot: false,
-        allowSelfSigned: false,
-        allowSha1Signatures: false,
-        minimumRsaKeyBits: MINIMUM_RSA_KEY_BITS_FLOOR,
-        enforceNameConstraints: true,
-        enforceServerAuthEku: true,
-        enforceCriticalExtensions: true,
-        requireSct: false,
-        maxIntermediates: DEFAULT_MAX_INTERMEDIATES,
     };
 }

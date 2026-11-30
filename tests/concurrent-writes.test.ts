@@ -92,6 +92,7 @@ describe("concurrent application writes", () => {
                     serverName: "localhost",
                     alpnProtocols: ["http/1.1"],
                 },
+                certificateVerification: "none",
                 events: createMockEventProvider(),
                 crypto: createTestCryptoProvider(),
             });

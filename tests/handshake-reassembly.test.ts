@@ -19,6 +19,7 @@
 
 import { describe, it, expect } from "vitest";
 import { connectTls, generateKeyShares, runHandshake, TlsConnectionImpl } from "../src/index.js";
+import { resolveCertificatePolicy } from "../src/certificates/certificate-policy.js";
 import {
     AlertDescription,
     TlsDecryptError,
@@ -126,6 +127,7 @@ function makeContext(transport: FakeTransport, provider: ReturnType<typeof creat
         serverHsSeq: 0,
         hsTrafficReady: false,
         currentPhase: "init",
+        certificatePolicy: resolveCertificatePolicy({ certificateVerification: "none" }),
         onDebug: undefined,
         sendAlert: async () => {},
     };
@@ -222,7 +224,7 @@ async function expectFramingErrorAndWireAlert(
     const transport = new HandshakeTransport(sim);
     const provider = createTestCryptoProvider();
     const conn = new TlsConnectionImpl(
-        { transport, crypto: provider, serverName: "example.com", profile: PROFILE, events: createMockEventProvider() },
+        { transport, crypto: provider, serverName: "example.com", profile: PROFILE, certificateVerification: "none", events: createMockEventProvider() },
         provider,
     );
     let error: unknown;
@@ -504,6 +506,7 @@ describe("fragmented server flights (RFC 8446 §5.1)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -607,6 +610,7 @@ describe("fragmented server flights (RFC 8446 §5.1)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -635,6 +639,7 @@ describe("fragmented server flights (RFC 8446 §5.1)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn2.state.state).toBe("open");
@@ -670,6 +675,7 @@ describe("fragmented server flights (RFC 8446 §5.1)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -719,7 +725,7 @@ describe("reassembly bounds and alerts (BoringSSL parity)", () => {
         const transport = new HandshakeTransport(sim);
         const provider = createTestCryptoProvider();
         const conn = new TlsConnectionImpl(
-            { transport, crypto: provider, serverName: "example.com", profile: PROFILE, events: createMockEventProvider() },
+            { transport, crypto: provider, serverName: "example.com", profile: PROFILE, certificateVerification: "none", events: createMockEventProvider() },
             provider,
         );
         const origWrite = transport.write.bind(transport);
@@ -771,7 +777,7 @@ describe("reassembly bounds and alerts (BoringSSL parity)", () => {
         const transport = new HandshakeTransport(sim);
         const provider = createTestCryptoProvider();
         const conn = new TlsConnectionImpl(
-            { transport, crypto: provider, serverName: "example.com", profile: PROFILE, events: createMockEventProvider() },
+            { transport, crypto: provider, serverName: "example.com", profile: PROFILE, certificateVerification: "none", events: createMockEventProvider() },
             provider,
         );
         const origWrite = transport.write.bind(transport);
@@ -988,6 +994,7 @@ describe("post-handshake reassembly (RFC 8446 §4.6 + §5.1)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         const internals = conn as unknown as PostHandshakeInternals;
@@ -1024,6 +1031,7 @@ describe("post-handshake reassembly (RFC 8446 §4.6 + §5.1)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         const internals = conn as unknown as PostHandshakeInternals;
@@ -1069,6 +1077,7 @@ describe("post-handshake reassembly (RFC 8446 §4.6 + §5.1)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         const internals = conn as unknown as PostHandshakeInternals;

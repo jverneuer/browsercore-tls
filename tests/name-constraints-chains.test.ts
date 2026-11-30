@@ -19,7 +19,11 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { validateCertificateChain } from "../src/connection/handshake-messages.js";
+import { validateCertificateChain, validateCertificateChainForPolicy } from "../src/connection/handshake-messages.js";
+import { resolveCertificatePolicy } from "../src/certificates/certificate-policy.js";
+import { buildCertificatePath } from "../src/certificates/certificate-path.js";
+import { parseCertificateDetails } from "../src/certificates/certificates.js";
+import type { CertificateChain } from "../src/certificates/certificates.js";
 import { pemToDer } from "../src/certificates/pem.js";
 import { TlsCertificateError } from "../src/errors.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
@@ -161,8 +165,11 @@ describe("dNSName permitted subtrees (int-permitted-dot: permitted;DNS:.example.
     it("accepts a SAN with ONLY an iPAddress entry under the dNSName constraint", async () => {
         // DIVERGENCE (generate.sh pins openssl=fail): every BoringSSL check
         // iterates the names actually PRESENT — no DNS SAN means no DNS
-        // check. Chrome accepts.
-        await verify("leaf-ip-only-dot.pem", ["int-permitted-dot.pem"], "ca.pem", "example.com");
+        // check. Chrome accepts. The reference is the IP literal the leaf's
+        // iPAddress SAN carries (the hostname check matches iPAddress SANs
+        // against IP references in the default mode, so the name-constraint
+        // verdict stays the reported one).
+        await verify("leaf-ip-only-dot.pem", ["int-permitted-dot.pem"], "ca.pem", "192.0.2.5");
     });
 
     it("accepts a leaf with NO subjectAltName under the dNSName constraint (no CN fallback)", async () => {
@@ -170,8 +177,20 @@ describe("dNSName permitted subtrees (int-permitted-dot: permitted;DNS:.example.
         // does not check hostname or IP address in commonName, which is
         // deprecated (crbug.com/308330)" (name_constraints.h:59-60) —
         // BoringSSL has NO CN fallback under name constraints. Chrome
-        // accepts.
-        await verify("leaf-no-san-dot.pem", ["int-permitted-dot.pem"], "ca.pem", "example.com");
+        // accepts. The pin drives the PATH BUILDER directly: the default
+        // mode's hostname matcher (SANs only) cannot match a SAN-less leaf,
+        // and the constraint verdict is path-level, not hostname-level.
+        const chain: CertificateChain = {
+            leaf: parseCertificateDetails(fixtureDer("leaf-no-san-dot.pem")),
+            intermediates: [parseCertificateDetails(fixtureDer("int-permitted-dot.pem"))],
+        };
+        const built = buildCertificatePath(
+            chain,
+            [parseCertificateDetails(fixtureDer("ca.pem"))],
+            crypto,
+            NOW,
+        );
+        expect(built.kind).toBe("anchored");
     });
 
     it("exempts the constrained intermediate's OWN SAN (forbidden.example) from its own constraints", async () => {
@@ -319,16 +338,10 @@ describe("rfc822 excluded subtrees", () => {
     it("parses the structurally invalid constraint itself (RFC 822 ASCII parses fine at parse time)", async () => {
         // The "a@b@c" base is ASCII, so it PARSES like any rfc822Name base
         // (name_constraints.cc:124-132) — the fault lives entirely in the
-        // MATCH. Hostname-only mode (no anchors → no constraint enforcement)
-        // proves the chain is otherwise acceptable.
-        const chain = await validateCertificateChain(
-            buildCertMessageBody([fixtureDer("leaf-rfc822-san.pem"), fixtureDer("int-excluded-rfc822-bad.pem")]),
-            "a.example.com",
-            [],
-            NOW,
-            crypto,
-        );
-        expect(chain.intermediates).toHaveLength(1);
+        // MATCH, which the rejection test above pins through full chain
+        // validation.
+        const carrier = parseCertificateDetails(fixtureDer("int-excluded-rfc822-bad.pem"));
+        expect(carrier.nameConstraints).toBeDefined();
     });
 });
 
@@ -489,21 +502,22 @@ describe("self-issued intermediate (verify_certificate_chain.cc:1176-1178)", () 
     });
 });
 
-describe("hostname-only mode is byte-for-byte unchanged (no anchors, no path validation)", () => {
+describe("with verification off the constraints are parsed but never enforced", () => {
     it("accepts the constrained chains whose path validation would reject", async () => {
-        // Empty anchors: hostname + signature-algorithm policy only. The
-        // nameConstraints extension is parsed (a malformed VALUE would still
-        // be a parse error) but never ENFORCED.
+        // "none" performs no validation: the nameConstraints extension is
+        // parsed (a malformed VALUE would still be a parse error) but never
+        // ENFORCED. The enforcing side is pinned by the rejecting tests above.
+        const nonePolicy = resolveCertificatePolicy({ certificateVerification: "none" });
         const cases: readonly { readonly leaf: string; readonly serverName: string }[] = [
             { leaf: "leaf-example-dot.pem", serverName: "example.com" }, // violates int-permitted-dot when anchors exist
             { leaf: "leaf-example-excluded-bare.pem", serverName: "example.com" }, // excluded violation when anchors exist
             { leaf: "leaf-ip198-permitted-ip.pem", serverName: "a.example.com" }, // iPAddress violation when anchors exist
         ];
         for (const { leaf, serverName } of cases) {
-            const chain = await validateCertificateChain(
+            const chain = await validateCertificateChainForPolicy(
                 buildCertMessageBody([fixtureDer(leaf), fixtureDer("int-permitted-dot.pem")]),
                 serverName,
-                [],
+                nonePolicy,
                 NOW,
                 crypto,
             );

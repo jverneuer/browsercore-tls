@@ -51,8 +51,9 @@ import {
 // The resolved certificate-verification policy rides the context (NOT the
 // runHandshake parameter list — that list is pinned by contracts'
 // TlsHandshakeEngine.runHandshake); consumers that do not set it get the
-// legacy policy built from runHandshake's trustAnchors argument.
-import { legacyCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
+// DEFAULT policy resolved from runHandshake's trustAnchors argument
+// (Chrome-style verification; empty anchors throw TlsOptionsError).
+import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import {
     acceptServerHelloPsk,
     buildOfferedClientHello,
@@ -163,9 +164,10 @@ export interface HandshakeContext {
      * The resolved certificate-verification policy (mode + sub-policy with
      * every default applied), set by the connection at option resolution so
      * option conflicts fail BEFORE any I/O. Absent (a consumer that does not
-     * set it) → the legacy policy is built from runHandshake's trustAnchors
-     * argument: hostname + signature-algorithm sweep always, anchored path
-     * validation only when anchors are supplied.
+     * set it) → the DEFAULT policy is resolved from runHandshake's
+     * trustAnchors argument at the start of the handshake, before any byte is
+     * written: Chrome-style verification, and empty anchors reject with
+     * `TlsOptionsError` there.
      */
     readonly certificatePolicy?: ResolvedCertificatePolicy | undefined;
     /**
@@ -301,6 +303,13 @@ export async function runClientHandshake(
 
     ctx.currentPhase = "init";
 
+    // The certificate policy resolves FIRST — before the ClientHello is
+    // built or any byte is written. Consumers that do not set it on the
+    // context get the DEFAULT policy over the trustAnchors argument
+    // (Chrome-style verification; empty anchors reject with the typed
+    // TlsOptionsError here, before any I/O).
+    const certificatePolicy = ctx.certificatePolicy ?? resolveCertificatePolicy({ trustAnchors });
+
     // TLS 1.3 only: reject a profile that cannot negotiate TLS 1.3.
     if (!profile.supportedVersions.some((v) => v.name === "TLS 1.3")) {
         throw new TlsHandshakeError("client_hello", {
@@ -416,9 +425,9 @@ export async function runClientHandshake(
             trustAnchors,
             // The resolved policy applies to the TLS 1.2 handshake too
             // (version-scoped rules excluded — see validateParsedCertificate
-            // ChainForPolicy); consumers that do not set it get the legacy
+            // ChainForPolicy); consumers that do not set it get the DEFAULT
             // policy over runHandshake's trustAnchors argument.
-            certificatePolicy: ctx.certificatePolicy ?? legacyCertificatePolicy(trustAnchors),
+            certificatePolicy,
             now,
             offeredSchemes: profile.signatureAlgorithms,
             onSessionReady: (session) => {
@@ -561,10 +570,10 @@ export async function runClientHandshake(
 
     // 6. Consume the server's encrypted flight — the resumed shape
     // (EncryptedExtensions → Finished) or the full shape (…→ Certificate →
-    // CertificateVerify → Finished). The certificate policy rides the context
-    // (resolved at option time); consumers that do not set it get the legacy
-    // policy over runHandshake's trustAnchors argument. `profile` carries the
-    // offered application_settings codepoint the ALPS-ack validation needs;
+    // CertificateVerify → Finished). The certificate policy was resolved at
+    // the top of the handshake (context value, else the DEFAULT policy over
+    // the trustAnchors argument). `profile` carries the offered
+    // application_settings codepoint the ALPS-ack validation needs;
     // `resumed` selects the flight shape (resumption — no Certificate message
     // exists there); `offeredSchemes` feeds the TLS 1.2 CertificateVerify
     // scheme gate.
@@ -572,7 +581,7 @@ export async function runClientHandshake(
         ctx,
         profile,
         serverName,
-        ctx.certificatePolicy ?? legacyCertificatePolicy(trustAnchors),
+        certificatePolicy,
         now,
         profile.signatureAlgorithms,
         resumed,

@@ -126,6 +126,7 @@ async function openConnection(): Promise<{
         crypto,
         serverName: "example.com",
         profile: PROFILE,
+        certificateVerification: "none",
         events: createMockEventProvider(),
     });
     return { conn, transport, internals: conn as unknown as Internals };

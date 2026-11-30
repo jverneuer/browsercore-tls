@@ -72,6 +72,7 @@ function resumingConnectOptions(sim: TlsServerSim, ticket: TlsResumptionTicket):
         crypto,
         serverName: "example.com",
         profile: PROFILE,
+        certificateVerification: "none",
         events: createMockEventProvider(),
         resumptionTicket: ticket,
     };
@@ -554,6 +555,7 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
             resumptionTicket: ticket,
         });
@@ -648,6 +650,7 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, cipherSuites: ["TLS_AES_128_GCM_SHA256"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
             resumptionTicket: ticketUnoffered,
         };
@@ -836,6 +839,7 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, alpnProtocols: ["h2"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
             resumptionTicket: ticket,
         });
@@ -913,6 +917,7 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable();

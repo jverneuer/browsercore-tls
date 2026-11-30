@@ -20,6 +20,8 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { validateCertificateChain } from "../src/connection/handshake-messages.js";
+import { resolveCertificatePolicy } from "../src/certificates/certificate-policy.js";
+import { TlsOptionsError } from "../src/errors.js";
 import { pemToDer } from "../src/certificates/pem.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
 
@@ -163,9 +165,11 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
         expect(chain.intermediates).toHaveLength(3);
     });
 
-    it("fails with no-issuer when the cross-signed variant is missing", async () => {
+    it("fails with untrusted-root when the cross-signed variant is missing", async () => {
         // Without subroot-cross, the top certificate's issuer DN matches no
-        // anchor and no remaining candidate — the error NAMES that certificate.
+        // anchor and no remaining candidate — the error NAMES that certificate,
+        // classified as untrusted-root: the chain ends in a self-signed
+        // certificate the caller never anchored.
         await expect(
             validateCertificateChain(
                 buildCertMessageBody([
@@ -180,10 +184,10 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
             ),
         ).rejects.toMatchObject({
             phase: "certificate",
-            reason: "no-issuer",
+            reason: "untrusted-root",
             cause: {
                 message: expect.stringMatching(
-                    /no issuer found for certificate at index 2 \(issuer DN "2\.5\.4\.3=cross-sub\.example"\)/,
+                    /certificate at index 2 \(issuer DN "2\.5\.4\.3=cross-sub\.example"\) is self-signed/,
                 ),
             },
         });
@@ -315,7 +319,7 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
         expect(chain.leaf.selfSigned).toBe(true);
     });
 
-    it("fails with no-issuer for a self-signed leaf that is NOT an anchor", async () => {
+    it("fails with the typed self-signed reason for a self-signed leaf that is NOT an anchor", async () => {
         await expect(
             validateCertificateChain(
                 buildCertMessageBody([fixtureDer("pinned", "cert.pem")]),
@@ -325,8 +329,8 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
                 crypto,
             ),
         ).rejects.toMatchObject({
-            reason: "no-issuer",
-            cause: { message: expect.stringMatching(/index 0/) },
+            reason: "self-signed",
+            cause: { message: expect.stringMatching(/self-signed and not a trust anchor/) },
         });
     });
 
@@ -448,8 +452,9 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
 
     it("does NOT anchor a self-signed leaf that only shares the anchor's subject DN", async () => {
         // pinned/decoy.pem: same subject DN, different key — a name collision,
-        // not a pin. The only legitimate issuer of a self-signed certificate is
-        // itself, and it is not the anchor, so this fails with no-issuer.
+        // not a pin. The leaf is self-signed and NOT pinned, so the default
+        // mode's self-signed guard rejects (the builder-level no-issuer for a
+        // collision stays pinned in certificate-path.test.ts's decoy test).
         await expect(
             validateCertificateChain(
                 buildCertMessageBody([fixtureDer("pinned", "cert.pem")]),
@@ -459,8 +464,8 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
                 crypto,
             ),
         ).rejects.toMatchObject({
-            reason: "no-issuer",
-            cause: { message: expect.stringMatching(/index 0/) },
+            reason: "self-signed",
+            cause: { message: expect.stringMatching(/self-signed and not a trust anchor/) },
         });
     });
 
@@ -539,20 +544,15 @@ describe("validateCertificateChain — path building (trust anchors supplied)", 
         expect(chain.intermediates).toHaveLength(4);
     });
 
-    it("keeps the hostname-only mode untouched (empty anchors skip chain checks)", async () => {
-        // No anchors: hostname + signature-algorithm policy only — chain
-        // verification is deliberately skipped (no typed no-anchors error
-        // here; verifyChain's own contract covers that case).
-        const chain = await validateCertificateChain(
-            buildCertMessageBody([
-                fixtureDer("rsa-pkcs1-sha256", "chain-leaf.pem"),
-                fixtureDer("rsa-pkcs1-sha256", "intermediate.pem"),
-            ]),
-            "example.com",
-            [],
-            NOW,
-            crypto,
-        );
-        expect(chain.leaf.subjectAltNames).toEqual(["example.com"]);
+    it("rejects empty anchors at option resolution with the typed TlsOptionsError", async () => {
+        // The default mode verifies: verification without anchors is a
+        // programming error rejected BEFORE any I/O — the contract the explicit
+        // "chrome" mode already had (no silent hostname-only downgrade).
+        expect(() =>
+            resolveCertificatePolicy({ trustAnchors: [] }),
+        ).toThrow(TlsOptionsError);
+        expect(() =>
+            resolveCertificatePolicy({}),
+        ).toThrow(TlsOptionsError);
     });
 });
