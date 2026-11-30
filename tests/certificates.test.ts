@@ -70,11 +70,11 @@ function encodeTbsCertificate(publicKeyDer: Uint8Array, commonName: string, sans
     // the Chromium-parity matcher (the default verification mode's matcher)
     // reads SAN dNSNames only, so verifying-mode tests need the SAN.
     const extensions = sans.length > 0
-        ? wrapTag(0xa3, wrapSequenceOf(
+        ? wrapTag(0xa3, wrapSequence(wrapSequenceOf(
             wrapOid("2.5.29.17"),
             // GeneralNames: SEQUENCE OF dNSName ([2] IMPLICIT IA5String).
             wrapTag(0x04, wrapSequence(concatBytes(...sans.map((san) => wrapTag(0x82, encoder.encode(san)))))),
-        ))
+        )))
         : new Uint8Array(0);
 
     // Assemble the TBSCertificate fields in order (version omitted = v1 default).
