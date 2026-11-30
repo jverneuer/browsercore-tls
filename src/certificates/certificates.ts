@@ -509,7 +509,7 @@ export function verifyChain(
                 // SHA-1); MD5 and non-conforming parameters stay rejected —
                 // Chromium's DigestPolicy::kStrong rejects SHA-1 and MD5 is
                 // never acceptable (simple_path_builder_delegate.cc:82-83).
-                if (resolved.allowSha1Signatures === true && algorithm.reason === "sha1") {
+                if (resolved.allowSha1Signatures && algorithm.reason === "sha1") {
                     continue;
                 }
                 throw new TlsCertificateError(

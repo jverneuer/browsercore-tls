@@ -80,7 +80,6 @@ async function openConnection(): Promise<{
         serverName: "example.com",
         profile: PROFILE,
         certificateVerification: "none",
-        certificateVerification: "none",
         events: createMockEventProvider(),
     });
     return { conn, transport, internals: conn as unknown as Internals };

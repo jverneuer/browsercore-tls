@@ -73,7 +73,6 @@ function resumingConnectOptions(sim: TlsServerSim, ticket: TlsResumptionTicket):
         serverName: "example.com",
         profile: PROFILE,
         certificateVerification: "none",
-        certificateVerification: "none",
         events: createMockEventProvider(),
         resumptionTicket: ticket,
     };
