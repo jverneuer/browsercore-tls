@@ -110,7 +110,7 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 export async function connectTls(options: TlsOptions): Promise<TlsConnection> {
     const provider = options.crypto;
     const conn = new TlsConnectionImpl(options, provider);
-    await conn.handshake();
+    await conn.handshake(options.handshakeTimeoutMs);
     return conn;
 }
 
@@ -362,6 +362,17 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 `${EVENT_CHANNEL_PREFIX}:${++eventChannelSerial}:${this.id}`,
             );
             this.transport = options.transport;
+            // The transport is the connection's lifeline: when it dies under an
+            // OPEN connection (server FIN/RST, network failure) nothing else
+            // notices — read() only rejects while a read is PENDING, and an
+            // idle connection would stay "open" forever with its event
+            // channels still attached. Subscribe here so transport death
+            // terminals the connection ({@link handleTransportClosed}). A
+            // close() initiated locally lands "closed" BEFORE tearing the
+            // transport down, so this handler is a no-op on that path.
+            this.transport.on("close", () => {
+                this.handleTransportClosed();
+            });
             this.serverName = options.serverName;
             this.trustAnchors = options.trustAnchors ?? [];
             this.resumptionTicket = options.resumptionTicket;
@@ -404,6 +415,13 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     // -------------------------------------------------------------------------
 
     public on(event: "close" | "error", listener: (arg: CloseReason | TlsError) => void): this {
+        // A closed connection has no channels left (finishTerminal detached
+        // them) and will never emit again: late registration is a no-op — no
+        // channel is re-created, nothing is retained, the listener never
+        // fires.
+        if (this.state.state === "closed") {
+            return this;
+        }
         // The injected provider type-erases listener args to `unknown`; cast at
         // the boundary (safe — callers pass "close"/"error" args per the
         // typed signature, and the provider forwards them verbatim).
@@ -412,6 +430,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     }
 
     public once(event: string, listener: (...args: unknown[]) => void): void {
+        if (this.state.state === "closed") {
+            return;
+        }
         this.events.once(event, listener);
     }
 
@@ -447,7 +468,23 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
         if (this.state.state === "open") {
             return;
         }
-        await withTimeout(timeoutMs, () => this.performHandshake(), this.clock, () => this.currentPhase);
+        try {
+            await withTimeout(timeoutMs, () => this.performHandshake(), this.clock, () => this.currentPhase);
+        } catch (cause) {
+            // A handshake FAILURE terminal-izes in performHandshake's own catch
+            // (state reads "closed" there). The TIMEOUT arrival does not: the
+            // budget elapsed while the driver may still be pending forever on
+            // a dead transport, so nothing else would ever terminal-ize the
+            // connection. Land it in the terminal state here ({@link
+            // finishTerminal} is a no-op if the driver's catch won the race)
+            // and tear the transport down best-effort, so neither a socket nor
+            // this connection's event channels outlive the handshake budget.
+            if (this.state.state !== "closed") {
+                this.finishTerminal({ kind: "timeout", afterMs: timeoutMs });
+                void this.transport.close().catch(() => false);
+            }
+            throw cause;
+        }
     }
 
     /**
@@ -562,7 +599,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 const mapped = ensureTlsError(cause);
                 // eslint-disable-next-line no-await-in-loop
                 await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
-                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                this.finishTerminal({ kind: "error", error: mapped }, mapped);
                 throw cause;
             }
             // The BoringSSL open-side guards run BEFORE decryption: the
@@ -583,7 +620,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 const mapped = ensureTlsError(cause);
                 // eslint-disable-next-line no-await-in-loop
                 await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
-                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                this.finishTerminal({ kind: "error", error: mapped }, mapped);
                 throw cause;
             }
             // eslint-disable-next-line no-await-in-loop
@@ -601,7 +638,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 );
                 // eslint-disable-next-line no-await-in-loop
                 await this.sendAlert("fatal", AlertDescription.INTERNAL_ERROR);
-                this.transition({ state: "closed", reason: { kind: "error", error: overflow } });
+                this.finishTerminal({ kind: "error", error: overflow }, overflow);
                 throw overflow;
             }
             let plaintext: Uint8Array;
@@ -621,7 +658,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 const mapped = ensureTlsError(typed);
                 // eslint-disable-next-line no-await-in-loop
                 await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
-                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                this.finishTerminal({ kind: "error", error: mapped }, mapped);
                 throw typed;
             }
             session.serverReadSeq += 1n;
@@ -633,7 +670,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 const mapped = ensureTlsError(cause);
                 // eslint-disable-next-line no-await-in-loop
                 await this.sendAlert("fatal", this.errorToAlertDescription(mapped));
-                this.transition({ state: "closed", reason: { kind: "error", error: mapped } });
+                this.finishTerminal({ kind: "error", error: mapped }, mapped);
                 throw cause;
             }
             if (record.type === ContentType.APPLICATION_DATA) {
@@ -670,7 +707,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                     const mappedRenegotiation = ensureTlsError(renegotiationError);
                     // eslint-disable-next-line no-await-in-loop
                     await this.sendAlert("fatal", AlertDescription.NO_RENEGOTIATION);
-                    this.transition({ state: "closed", reason: { kind: "error", error: mappedRenegotiation } });
+                    this.finishTerminal({ kind: "error", error: mappedRenegotiation }, mappedRenegotiation);
                     throw renegotiationError;
                 }
                 if (typeByte !== 4) {
@@ -767,14 +804,14 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // ignore — we are closing anyway
             }
         }
+        // Terminal BEFORE tearing the transport down: finishTerminal lands
+        // "closed" first (observers reading state in the callback see
+        // "closed"), emits the one "close" to this connection's still-attached
+        // channels, and only then detaches them. Doing this ahead of
+        // transport.close() also makes the transport-death subscription a
+        // no-op for this path — the reason stays close_notify.
+        this.finishTerminal({ kind: "close_notify" });
         await this.transport.close();
-        // Surface the close to observers via the injected provider BEFORE the
-        // terminal transition: transition() detaches this connection's channels
-        // (no listener may outlive a closed connection), and emit() delivers
-        // synchronously — ordering the emission first keeps every observer
-        // notified while the terminal state still lands before close() resolves.
-        this.events.emit("close", { kind: "close_notify" });
-        this.transition({ state: "closed", reason: { kind: "close_notify" } });
     }
 
     // -------------------------------------------------------------------------
@@ -835,7 +872,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             } catch {
                 // Best-effort — the transport may already be broken.
             }
-            this.transition({ state: "closed", reason: { kind: "error", error } });
+            this.finishTerminal({ kind: "error", error }, error);
             throw cause;
         }
         // Transition to the open state. Under exactOptionalPropertyTypes,
@@ -1105,7 +1142,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // emission) that the shared dispatcher does not own.
             const { close, error } = handleAlertRecord(content);
             if (close) {
-                this.transition({ state: "closed", reason: { kind: "close_notify" } });
+                this.finishTerminal({ kind: "close_notify" });
                 return;
             }
             if (error !== undefined) {
@@ -1227,16 +1264,59 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
 
     private transition(next: TlsState): void {
         this.state = next;
-        // A closed connection leaves no listeners behind: detach this
-        // connection's channels from the injected (frequently process-shared)
-        // provider. Every error path that transitions to "closed" surfaces the
-        // failure through its rejected promise, never through a later emission,
-        // so detaching here loses no event; the one transition that IS followed
-        // by an emission — close()'s `"close"` — emits BEFORE transitioning
-        // (emit() delivers synchronously, so every observer is notified first).
-        if (next.state === "closed") {
-            this.events.removeAllListeners();
+    }
+
+    /**
+     * Detach this connection's channels from the injected (frequently
+     * process-shared) provider. Called ONLY after the terminal emissions have
+     * been delivered — see {@link finishTerminal} for the ordering contract.
+     * Idempotent.
+     */
+    private detachEventChannels(): void {
+        this.events.removeAllListeners();
+    }
+
+    /**
+     * Land the connection in the terminal `"closed"` state and retire its
+     * event channels. Every terminal path funnels through here (local close,
+     * transport death, fatal alert, record-layer abort, handshake failure,
+     * handshake timeout), which makes the guarantees uniform:
+     *
+     * 1. state first — observers reading `state` inside a callback see
+     *    `"closed"` (0.4.28 delivered `"close"` while the state still read
+     *    `"open"`);
+     * 2. then the terminal emissions, in the shape the transport contract
+     *    fixes: `"error"` first where one is delivered, always exactly one
+     *    `"close"` last;
+     * 3. then the detach — no listener may outlive a closed connection, and
+     *    detaching only AFTER the synchronous emissions means every observer
+     *    was notified while its registration was still live.
+     *
+     * Idempotent: the first arrival wins. Later terminal arrivals (the
+     * transport-close subscription racing a local `close()`) are no-ops, so
+     * no double emission and no state regression.
+     */
+    private finishTerminal(reason: CloseReason, error?: TlsError): void {
+        if (this.state.state === "closed") {
+            return;
         }
+        this.transition({ state: "closed", reason });
+        if (error !== undefined) {
+            this.events.emit("error", error);
+        }
+        this.events.emit("close", reason);
+        this.detachEventChannels();
+    }
+
+    /**
+     * The transport under an open connection died (server FIN/RST, network
+     * failure): terminal-ize with the `transport_closed` reason so an idle
+     * connection cannot stay `"open"` forever with its channels attached.
+     * Locally initiated close() reaches `"closed"` before tearing the
+     * transport down, so this handler is a no-op on that path.
+     */
+    private handleTransportClosed(): void {
+        this.finishTerminal({ kind: "transport_closed" });
     }
 
     /**
