@@ -11,21 +11,20 @@ downgrade sentinel in ServerHello.random still aborts with a typed
 cannot negotiate TLS 1.3) is rejected up front. Full TLS 1.2 feature parity
 is tracked in #59.
 
-## Responsibility
+## Why use it
 
-Owns the full TLS handshake, record layer, key schedule, and X.509 certificate
-validation. Provides an encrypted byte stream over an existing
-`@browsercore/transport` connection so higher layers never touch plaintext on the wire.
+It owns the full TLS handshake, record layer, key schedule, and X.509
+certificate validation. Higher layers get an encrypted byte stream over an
+existing `@browsercore/transport` connection and never touch plaintext on the
+wire. Crypto and events are injected, so the backend stays replaceable.
 
-## What it does NOT know about
+## Install
 
-- HTTP (any version)
-- Browser fingerprints
-- Cookies
+```sh
+npm install @browsercore/tls
+```
 
-It knows about byte streams (`@browsercore/transport`) and cryptographic primitives
-(`@browsercore/crypto`). It **never** imports `node:crypto` directly, and that boundary
-is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
+Requires Node >= 26.
 
 ## Public API
 
@@ -36,7 +35,7 @@ import type { DnsResolver, EventProvider, Net } from "@browsercore/contracts";
 
 // Injected by the composition root (browsersmith assembles the Platform):
 // the TCP + DNS adapters and the EventProvider backend. `crypto` and
-// `events` are REQUIRED injections with no fallback — the composition root
+// `events` are REQUIRED injections with no fallback: the composition root
 // also supplies the Node-backed CryptoProvider.
 declare const platform: {
     network: { tcp: Net; dns: DnsResolver };
@@ -52,7 +51,7 @@ const transport = await connect({
     events: platform.events,
 });
 
-// A browser profile translated into a ClientHelloConfig — cipher suites,
+// A browser profile translated into a ClientHelloConfig: cipher suites,
 // extension order, key shares, signature algorithms.
 const profile: ClientHelloConfig = {
     cipherSuites: [
@@ -89,6 +88,16 @@ const response = await tls.read();
 await tls.close();
 ```
 
+## What it does NOT know about
+
+- HTTP (any version)
+- Browser fingerprints
+- Cookies
+
+It knows about byte streams (`@browsercore/transport`) and cryptographic primitives
+(`@browsercore/crypto`). It never imports `node:crypto` directly, and that boundary
+is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
+
 ## Types
 
 | Export | Kind | Purpose |
@@ -96,23 +105,23 @@ await tls.close();
 | `TlsConnection` | interface | Public contract higher layers depend on |
 | `connectTls()` | function | Perform the TLS handshake over a transport |
 | `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug`, `resumptionTicket` (caller-supplied ticket to offer) |
-| `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch. ABSENT (the default) = Chrome-style verification over `trustAnchors` — exactly the `"chrome"` policy (required anchors: with no anchors anywhere the connection fails with a typed `TlsOptionsError` before any I/O); `"none"` (no checks — parse + CertificateVerify only) and `"custom"` (the same engine, each sub-policy overridable) disable or loosen it |
-| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"` — every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted) |
-| `TlsLeafKeyUsageError` | class | The leaf's keyUsage lacks the digitalSignature bit — carries the RFC 8446 §6 `alert` BoringSSL sends (fatal `illegal_parameter` 47, ssl/tls13_both.cc:206-213; extends `TlsCertificateError`, reason `missing-digital-signature`) |
+| `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch. ABSENT (the default) = Chrome-style verification over `trustAnchors`, exactly the `"chrome"` policy (required anchors: with no anchors anywhere the connection fails with a typed `TlsOptionsError` before any I/O); `"none"` (no checks: parse + CertificateVerify only) and `"custom"` (the same engine, each sub-policy overridable) disable or loosen it |
+| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"`: every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted) |
+| `TlsLeafKeyUsageError` | class | The leaf's keyUsage lacks the digitalSignature bit. It carries the RFC 8446 §6 `alert` BoringSSL sends (fatal `illegal_parameter` 47, ssl/tls13_both.cc:206-213; extends `TlsCertificateError`, reason `missing-digital-signature`) |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
 | `TlsState` | discriminated union | `connecting \| handshaking \| open \| closed` |
 | `CloseReason` | discriminated union | Why a TLS connection closed |
 | `ProtocolVersion` | discriminated union | `TLS 1.2` / `TLS 1.3` with wire codes |
 | `CipherSuite` | string-literal union | Offered + negotiated cipher suites (AEAD + hash); TLS 1.3 negotiates one of the four AEAD suites |
-| `ClientHelloConfig` | interface | ClientHello configuration — browser profiles (e.g. from `@browsercore/profiles`) translate into this shape |
-| `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension — always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
-| `TlsResumptionTicket` | interface (re-export) | THE canonical contracts record for one NewSessionTicket (ticket bytes, resumption PSK, `ticketAgeAdd`, issuing `cipherSuite`, `receivedAt`, server `lifetimeSeconds`, `maxEarlyDataSize`) — the shape `TlsOptions.resumptionTicket` consumes and `getResumptionTicket` returns; `ResumptionTicket` is the same record under its historical local name |
+| `ClientHelloConfig` | interface | ClientHello configuration. Browser profiles (e.g. from `@browsercore/profiles`) translate into this shape |
+| `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension, always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
+| `TlsResumptionTicket` | interface (re-export) | The canonical contracts record for one NewSessionTicket (ticket bytes, resumption PSK, `ticketAgeAdd`, issuing `cipherSuite`, `receivedAt`, server `lifetimeSeconds`, `maxEarlyDataSize`): the shape `TlsOptions.resumptionTicket` consumes and `getResumptionTicket` returns; `ResumptionTicket` is the same record under its historical local name |
 | `TlsPskSelectionError` | class | The ServerHello's `pre_shared_key` selection violated an acceptance rule; carries the typed `reason` and the RFC 8446 §6 `alert` BoringSSL sends for that rule (extends `TlsHandshakeError`, phase `"server_hello"`) |
 | `PskSelectionFailureReason` | string-literal union | `unsolicited`, `duplicate`, `malformed`, `unknown-identity`, `missing-key-share`, `prf-hash-mismatch` |
 | `TlsUnexpectedMessageError` | class | A handshake message the negotiated flight shape forbids (e.g. a Certificate in a resumed handshake); `expected`/`received` names and the `unexpected_message` alert (extends `TlsHandshakeError`) |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase |
-| `TlsOptionsError` | class | Contradictory or unsatisfiable `TlsOptions` (e.g. an explicit mode without anchors, `"chrome"` with a policy override, double anchors) — thrown at option resolution, before any transport I/O |
+| `TlsOptionsError` | class | Contradictory or unsatisfiable `TlsOptions` (e.g. an explicit mode without anchors, `"chrome"` with a policy override, double anchors), thrown at option resolution, before any transport I/O |
 | `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
 | `TlsMalformedExtensionError` | class | A known extension whose VALUE is structurally malformed; carries `extensionOid` (extends `TlsHandshakeError`, phase `"certificate"`) |
 | `ensureTlsError()` | function | Narrow a caught error to a typed `TlsError`, wrapping foreign errors |
@@ -121,13 +130,13 @@ await tls.close();
 | `TlsAlertError` | class | TLS alert with level + description |
 | `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields; the canonical contract type) |
 | `ParsedCertificate` | interface | tls-internal superset of `Certificate` carrying the subject/issuer DN byte spans (plus the RDNSequence value spans for DN matching), keyUsage presence + keyCertSign bit, `pathLenConstraint`, the ordered extension inventory (`extensions`: `{ oid, critical, value }` per RFC 5280 §4.1.2.9), the parsed extendedKeyUsage OID list (`extendedKeyUsagePresent` + `extendedKeyUsage`), the parsed SAN (`sanNames`) and nameConstraints (`nameConstraints`) |
-| `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order — there is no `root` field |
+| `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order; there is no `root` field |
 | `TrustAnchor` | type alias | A parsed certificate trusted a priori (= `ParsedCertificate`) |
-| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored` — `reason` is every `CertificateFailureReason` except `no-anchors` (which `verifyChain` raises before building), plus the fully rendered `message` and the certificate the failure names |
+| `CertificatePath` | discriminated union | `buildCertificatePath` result: `anchored` (path + anchor) or `unanchored`; `reason` is every `CertificateFailureReason` except `no-anchors` (which `verifyChain` raises before building), plus the fully rendered `message` and the certificate the failure names |
 | `buildCertificatePath()` / `parseCertificateDetails()` | functions | The pure RFC 5280 §6.1 path builder; the full internal parse behind `parseCertificate` |
 | `CertificateSignatureAlgorithm` | discriminated union | The certificate's signature algorithm: `supported` (with TLS scheme) or `rejected` (with reason + OID) |
 | `SessionCache` | class | In-memory store of parsed NewSessionTickets keyed by server name |
-| `ResumptionTicket` | interface (alias) | THE contracts `TlsResumptionTicket` under its historical local name — what `TlsConnection.getResumptionTicket` returns, with the server's `lifetimeSeconds` from the NewSessionTicket |
+| `ResumptionTicket` | interface (alias) | The contracts `TlsResumptionTicket` under its historical local name: what `TlsConnection.getResumptionTicket` returns, with the server's `lifetimeSeconds` from the NewSessionTicket |
 | `runHandshake()` / `HandshakeContext` | function + interface | The engine SPI `TlsHandshakeEngine` consumers drive directly: the driver mutates the context's state and returns the application secrets |
 | `generateKeyShares()` | function | Key shares for the requested groups (delegates to `CryptoProvider`; unsupported groups are skipped) |
 | `hkdfExpandLabel()` / `deriveHandshakeSecrets()` / `deriveHandshakeTrafficSecrets()` / `deriveApplicationSecrets()` | functions | TLS 1.3 key schedule primitives (RFC 8446 §7.1) |
@@ -138,33 +147,33 @@ await tls.close();
 
 `parseCertificate` never rejects a structurally valid certificate because of
 its signature algorithm. Instead it reports the parsed SignatureAlgorithm
-Identifier (OID **and** parameters, RFC 5280 §4.1.1.2 / RFC 4055 §3.1) as a
+Identifier (OID and parameters, RFC 5280 §4.1.1.2 / RFC 4055 §3.1) as a
 `Certificate.signatureAlgorithm` discriminated union:
 
-- `{ kind: "supported", scheme }` — maps to a TLS `SignatureScheme` usable for
+- `{ kind: "supported", scheme }`: maps to a TLS `SignatureScheme` usable for
   chain-signature verification.
-- `{ kind: "rejected", reason, oid }` — `reason` is one of `"sha1"`, `"md5"`,
+- `{ kind: "rejected", reason, oid }`: `reason` is one of `"sha1"`, `"md5"`,
   `"pss-parameters"` (missing/non-conforming RSA-PSS parameters) or `"unknown"`.
 
 Supported mappings: RSA PKCS#1 v1.5 SHA-256/384/512 (`rsa_pkcs1_*`), RSA-PSS
 SHA-256/384/512 with MGF1 using the same hash and salt = digest length
-(`rsa_pss_rsae_*` — the rsae/pss split only exists for TLS CertificateVerify;
+(`rsa_pss_rsae_*`; the rsae/pss split only exists for TLS CertificateVerify;
 certificate signatures are verified with the issuer's key, so only the hash
 matters), ECDSA with SHA-256/384/512 (`ecdsa_secp256r1_sha256`,
-`ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512` — the curve in the name is
+`ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512`; the curve in the name is
 the conventional pairing; verification uses the issuer's actual key), and
 Ed25519 (parameters absent).
 
 ### Rejection policy
 
 `validateCertificateChain` enforces signature-algorithm policy in every
-VERIFYING mode (the default and `"chrome"`/`"custom"` — not `"none"`), the
+VERIFYING mode (the default and `"chrome"`/`"custom"`, not `"none"`), the
 way Chrome does: a chain certificate whose
 signature algorithm is `rejected` fails the handshake with a typed
 `TlsHandshakeError` (phase `"certificate"`) naming the certificate (index +
 issuer), the reason, and the OID. Self-signed certificates are EXEMPT: their
 signature covers nothing the client relies on, and old trust anchors are
-commonly self-signed with SHA-1 — so a SHA-1-self-signed root parses, can sit
+commonly self-signed with SHA-1, so a SHA-1-self-signed root parses, can sit
 in `trustAnchors`, and is never refused. When trust anchors are supplied,
 `verifyChain` verifies each signature with the certificate's real scheme and
 fails with a typed error for a rejected scheme before touching the crypto
@@ -178,7 +187,7 @@ the parser's own error unchanged.
 ## Certificate verification modes
 
 `TlsOptions.certificateVerification` is the certificate-authentication big
-switch. The DEFAULT root store is whatever the caller supplies — this package
+switch. The DEFAULT root store is whatever the caller supplies; this package
 never resolves a platform store itself (the composition root hands it over,
 tracked in #96/#97). Conflict rules are enforced where the options are
 resolved (`resolveCertificatePolicy`) and throw `TlsOptionsError` BEFORE any
@@ -187,14 +196,14 @@ transport I/O.
 | Mode | Verifies against | Checks |
 | --- | --- | --- |
 | absent (default) | `trustAnchors` (required, else `TlsOptionsError`) | exactly the `"chrome"` policy: the Chromium-parity hostname matcher (IP-literal hosts match iPAddress SANs byte-exactly), the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value |
-| `"none"` | — | NOTHING: no hostname check, no signature-algorithm sweep, no path validation, no policy. The Certificate message must still parse (a structurally invalid list aborts) and the CertificateVerify signature over the transcript is still verified (proof of possession of the leaf key is protocol, not policy) |
-| `"chrome"` | `trustAnchors` (required, else `TlsOptionsError`) | the Chromium-parity hostname matcher, the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value; `certificatePolicy` must be absent or empty — chrome pins every field |
+| `"none"` | n/a | NOTHING: no hostname check, no signature-algorithm sweep, no path validation, no policy. The Certificate message must still parse (a structurally invalid list aborts) and the CertificateVerify signature over the transcript is still verified (proof of possession of the leaf key is protocol, not policy) |
+| `"chrome"` | `trustAnchors` (required, else `TlsOptionsError`) | the Chromium-parity hostname matcher, the signature-algorithm sweep, anchored path validation with every sub-policy pinned at its Chrome 140 value; `certificatePolicy` must be absent or empty: chrome pins every field |
 | `"custom"` | `certificatePolicy.trustAnchors ?? trustAnchors` (required; both set = `TlsOptionsError`) | the same engine with the same defaults, each sub-policy overridable below |
 
-`"chrome"` mode means **Chrome's verification policy against the platform's
-root store** — it does not ship Google's root-store bytes (the anchors are
-data the caller passes in). The DEFAULT mode is the same policy: verification
-needs anchors, and this package never resolves a root store itself — the
+`"chrome"` mode means Chrome's verification policy against the platform's root
+store. It does not ship Google's root-store bytes (the anchors are data the
+caller passes in). The DEFAULT mode is the same policy: verification
+needs anchors, and this package never resolves a root store itself; the
 caller supplies whatever store its runtime offers:
 
 ```ts
@@ -225,10 +234,10 @@ Chromium `140.0.7339.207`).
 
 | Flag | Kind | Default | Effect |
 | --- | --- | --- | --- |
-| `trustAnchors` | anchors | — | raw DER root certificates for `"custom"` mode; required there |
+| `trustAnchors` | anchors | none (falls back to `trustAnchors`) | raw DER root certificates for `"custom"` mode; required there |
 | `verifyHostname` | custom-only | `true` | verifies the leaf against `serverName` with the Chromium-parity matcher; `false` skips the check entirely (unsafe) |
-| `allowCommonNameFallback` | leniency | `false` | falls back to the subject CommonName when no SAN dNSName matched — the pre-parity matcher's behaviour, for old internal appliances |
-| `validityToleranceSeconds` | leniency | `0` | tolerates notBefore/notAfter skew by this many seconds, whole path; a non-negative integer — a fractional or non-finite value (NaN, Infinity) would disable the window entirely and is rejected |
+| `allowCommonNameFallback` | leniency | `false` | falls back to the subject CommonName when no SAN dNSName matched, the pre-parity matcher's behaviour, for old internal appliances |
+| `validityToleranceSeconds` | leniency | `0` | tolerates notBefore/notAfter skew by this many seconds, whole path; a non-negative integer. A fractional or non-finite value (NaN, Infinity) would disable the window entirely and is rejected |
 | `allowUntrustedRoot` | leniency | `false` | accepts a chain that terminates in a server-sent self-signed root (a private PKI) |
 | `allowSelfSigned` | leniency | `false` | accepts a self-signed leaf (it is then pinned as its own anchor; the path checks still run on it) |
 | `allowSha1Signatures` | leniency | `false` | accepts SHA-1 certificate signatures (the sweep skips them and the path builder verifies them with the provider's sha1 scheme); MD5 and non-conforming PSS parameters stay rejected |
@@ -242,25 +251,25 @@ Chromium `140.0.7339.207`).
 In addition to the toggles above, every verifying mode (the default and
 `"chrome"`/`"custom"`) enforces two more checks: the leaf must carry a keyUsage
 extension WITH the digitalSignature bit when it carries keyUsage at all
-(`missing-digital-signature`, thrown as `TlsLeafKeyUsageError` — BoringSSL
+(`missing-digital-signature`, thrown as `TlsLeafKeyUsageError`; BoringSSL
 enforces the same on every TLS 1.3 leaf, ssl/tls13_both.cc "TLS 1.3 always
 uses certificate keys for signing thus the correct keyUsage is enforced", and
 sends fatal `illegal_parameter` (47), which this client forwards instead of
 the default `bad_certificate`), and a public key below the strength floor
 fails with `weak-key` (RSA modulus ≥ `minimumRsaKeyBits`; ECDSA restricted to
-P-256/P-384/P-521 — the anchor is checked like any other certificate).
+P-256/P-384/P-521; the anchor is checked like any other certificate).
 
-### Hostname matching (IP-literal hosts — every verifying mode)
+### Hostname matching (IP-literal hosts)
 
 An IP-LITERAL reference identity follows Chromium's IP rule in EVERY mode that
-checks the hostname — every verifying mode runs the Chromium-parity matcher,
+checks the hostname: every verifying mode runs the Chromium-parity matcher,
 which applies it
 (`X509Certificate::VerifyHostname`, net/cert/x509_certificate.cc:462-467): the
 host is compared ONLY against the leaf's `iPAddress` SAN entries, byte-exact
 within the address family (IPv4 = 4 octets, IPv6 = 16 octets, network order;
 the IPv4-mapped textual form `::ffff:a.b.c.d` is a 16-octet IPv6 comparison
 and never folds to 4 octets). The subject CommonName is never consulted for an
-IP host — even a CN holding the literal itself — and dNSNames (wildcards
+IP host (even a CN holding the literal itself), and dNSNames (wildcards
 included) never match one. No matching IP SAN is the typed
 `hostname-mismatch` failure (Chrome: `ERR_CERT_COMMON_NAME_INVALID`). The
 IPv6 reference is accepted bare (`::1`) and in the bracketed WHATWG URL form
@@ -271,11 +280,11 @@ IPv6 reference is accepted bare (`::1`) and in the bracketed WHATWG URL form
 
 ### Hostname matching (DNS hosts)
 
-Every verifying mode — the default and explicit `"chrome"`/`"custom"` — runs
+Every verifying mode (the default and explicit `"chrome"`/`"custom"`) runs
 Chromium 140's matcher
 (`X509Certificate::VerifyHostname`, net/cert/x509_certificate.cc), which
 BoringSSL matches with `X509_CHECK_FLAG_NEVER_CHECK_SUBJECT`
-(crypto/x509/v3_utl.cc:975): the subject CommonName is NEVER consulted — an
+(crypto/x509/v3_utl.cc:975): the subject CommonName is NEVER consulted: an
 empty SAN set fails outright (unless `allowCommonNameFallback` restores the
 fallback). dNSNames are compared ASCII-case-insensitively with one trailing
 dot stripped from both sides. A wildcard is the WHOLE left-most label
@@ -283,7 +292,7 @@ dot stripped from both sides. A wildcard is the WHOLE left-most label
 `example.com`); partial-label patterns (`w*.example.com`) never match; a
 wildcard is refused when the reference host's domain is registry-controlled
 or the host is purely numeric. The public-suffix DATASET is not shipped: the
-registry-controlled rule is enforced through its structural consequence — the
+registry-controlled rule is enforced through its structural consequence: the
 reference host must carry at least three labels for any wildcard to match
 (`*.com` never matches; a multi-label public suffix like `co.uk` is not
 recognized, tracked in #98). The RFC 6125 matcher (SAN dNSNames, then
@@ -293,10 +302,10 @@ as the exported `validateHostname` utility; no verification mode runs it.
 ### ClientHello: no SNI for IP-literal hosts
 
 The `server_name` extension is OMITTED from the ClientHello when the
-connected host is an IP literal — IPv4 dotted-quad, IPv6 bare, or the
+connected host is an IP literal: IPv4 dotted-quad, IPv6 bare, or the
 bracketed WHATWG form. RFC 6066 §3 forbids IP literals in `HostName`, and
 Chrome sends no SNI for an IP-literal host
-(`SSLClientSocketImpl::Init`, net/socket/ssl_client_socket_impl.cc:667-676 —
+(`SSLClientSocketImpl::Init`, net/socket/ssl_client_socket_impl.cc:667-676;
 `HostIsIPAddressNoBrackets` gates `SSL_set_tlsext_host_name` off). The name
 still drives the certificate identity check; only the wire extension is
 suppressed.
@@ -312,40 +321,40 @@ DER), `verifyChain` builds the certification path per RFC 5280 §6.1 with a
 DEPTH-FIRST SEARCH WITH BACKTRACKING: at each step the candidates for the
 current certificate's issuer are tried anchors-first, then the remaining
 server-sent certificates in wire order. A candidate matches when its subject
-DN equals the current certificate's issuer DN **byte-for-byte** (the same
+DN equals the current certificate's issuer DN byte-for-byte (the same
 comparison the parser uses for `selfSigned`; the DN is only the candidate
-filter — the signature check with the candidate's public key is what actually
+filter, and the signature check with the candidate's public key is what actually
 binds issuer to subject) and its key verifies the current certificate's
 signature over its TBSCertificate using the certificate's own
 `signatureAlgorithm` scheme. Every completed candidate path is then checked
 (validity window, basicConstraints/keyCertSign, pathLenConstraint); the
 result is the FIRST FULLY VALID path, and a candidate whose completed path
-fails a check is abandoned for the next candidate — so the outcome never
+fails a check is abandoned for the next candidate, so the outcome never
 depends on the order the server happened to choose (e.g. a cross-signed
 intermediate sent in a pathlen-constrained and an unconstrained variant).
 Only when every candidate is exhausted is the path reported unanchored, with
 the failure observed at the DEEPEST search depth (the attempt that got
 closest to acceptance; a completed-but-invalid path outranks a dead end at
 the same prefix; ties resolve to the first attempt in search order). Every
-signature verification performed while building IS the chain verification —
+signature verification performed while building IS the chain verification;
 no pair is verified twice (the number of verifications is bounded by
 candidates × path length). A certificate is never used twice on one path
 (cycles terminate) and at most 8 intermediates are accepted
 (`MAX_PATH_INTERMEDIATES`).
 
-PINNED ANCHORS — matched by identity, never signature-verified: a certificate
+PINNED ANCHORS, matched by identity, never signature-verified: a certificate
 that is itself an anchor (self-signed, subject DN bytes AND
 subjectPublicKeyInfo bytes equal to the anchor's) ends the path immediately
 WITHOUT any signature verification, because there is no issuer edge left to
-verify — so a pinned leaf verifies regardless of its own signature algorithm
+verify, so a pinned leaf verifies regardless of its own signature algorithm
 (a SHA-1 or unknown-OID self-signature is accepted). A pinned leaf is still a
 WIRE certificate, and wire certificates are always validity-checked: an
 EXPIRED pinned leaf fails with reason `expired` (the outcome is identical
 whether the pinned match reuses the same parsed object or a second parse of
-the same DER — there is no object-identity exemption). Only the trust anchor
+the same DER; there is no object-identity exemption). Only the trust anchor
 ITSELF, in its position as the ISSUER of the top certificate (the parsed
 anchor object, which is never part of the built path), is exempt from the
-validity and CA checks — this matches BoringSSL, which checks the target's
+validity and CA checks: this matches BoringSSL, which checks the target's
 validity unconditionally even for a directly trusted leaf. A NON-self-signed
 certificate whose issuer is an anchor is a real edge and stays
 signature-verified. A self-signed certificate that merely SHARES the anchor's
@@ -354,80 +363,80 @@ no (real) issuer, so it fails with `no-issuer`.
 
 Exactly what is checked, and when:
 
-1. **Hostname** — always, first. An IP-literal host is matched against the
+1. **Hostname**, always, first. An IP-literal host is matched against the
    leaf's iPAddress SAN entries byte-exactly, in every verifying mode (see
-   [Hostname matching (IP-literal hosts)](#hostname-matching-ip-literal-hosts--every-verifying-mode)).
+   [Hostname matching (IP-literal hosts)](#hostname-matching-ip-literal-hosts)).
    DNS hosts: every verifying mode (the default and `"chrome"`/`"custom"`)
    runs the Chromium-parity matcher. A mismatch fails before anything
    else (before even the no-anchors guard in `verifyChain`) with the typed
    reason `hostname-mismatch`; `certificatePolicy.verifyHostname: false`
    (custom only) skips the check entirely.
-2. **Signature-algorithm policy** — always: a `rejected` algorithm on a
+2. **Signature-algorithm policy**, always: a `rejected` algorithm on a
    non-self-signed chain certificate fails the handshake (see the previous
    section). Self-signed certificates are exempt.
-3. **Chain building + signatures** — only when trust anchors are supplied:
-   the path must reach an anchor — by issuer-edge verification or by pinned
-   identity — and be fully valid.
-4. **Validity window** — on EVERY wire certificate of the built path (leaf +
+3. **Chain building + signatures**, only when trust anchors are supplied:
+   the path must reach an anchor, by issuer-edge verification or by pinned
+   identity, and be fully valid.
+4. **Validity window**, on EVERY wire certificate of the built path (leaf +
    intermediates, a pinned leaf included) at the injected `now`; only the
    trust anchor itself is exempt (RFC 5280 §6.1: an anchor is trusted a
    priori and, as the issuer of the top certificate, is not part of the
    built path), so a chain under an EXPIRED anchor still verifies while an
-   expired intermediate — or an expired pinned leaf — fails.
-5. **Issuer authorization** — on the built path: every intermediate must
+   expired intermediate or an expired pinned leaf fails.
+5. **Issuer authorization**, on the built path: every intermediate must
    carry basicConstraints cA=TRUE (RFC 5280 §6.1.3 (k)) and, when it carries
    a keyUsage extension, the keyCertSign bit (§4.2.1.3). Absence of keyUsage
    is tolerated; absence of the cA flag is not.
-6. **pathLenConstraint** — on the built path: every issuer (each
-   intermediate, and the anchor as issuer of the top intermediate — RFC 5280
+6. **pathLenConstraint**, on the built path: every issuer (each
+   intermediate, and the anchor as issuer of the top intermediate; RFC 5280
    §6.1.1 (h) seeds the limit from the anchor) may have at most its
    `pathLenConstraint` non-self-issued intermediates below it.
-7. **extendedKeyUsage (SERVER_AUTH)** — on the built path, exactly as Chrome
+7. **extendedKeyUsage (SERVER_AUTH)**, on the built path, exactly as Chrome
    140 enforces it (BoringSSL `VerifyExtendedKeyUsage` with
-   `KeyPurpose::SERVER_AUTH` — the value cert_verify_proc_builtin.cc passes for
-   every TLS-server verification — "Legacy compatible" branch): every path
+   `KeyPurpose::SERVER_AUTH`, the value cert_verify_proc_builtin.cc passes for
+   every TLS-server verification, "Legacy compatible" branch): every path
    certificate that CARRIES an EKU extension must include id-kp-serverAuth
    (1.3.6.1.5.5.7.3.1) or anyExtendedKeyUsage (2.5.29.37.0), or the path fails
    with `missing-server-auth-eku` (BoringSSL: `if (cert.has_extended_key_usage()
-   && !has_server_auth_eku && !has_any_eku) errors->AddError(kEkuLacksServerAuth)`
-   — raised for the target AND every issuer alike). An ABSENT extension is
+   && !has_server_auth_eku && !has_any_eku) errors->AddError(kEkuLacksServerAuth)`,
+   raised for the target AND every issuer alike). An ABSENT extension is
    accepted (on a leaf it is only Chrome's `kEkuNotPresent` warning; on
    intermediates "we allow the noEKU case to permit everything"); an EMPTY EKU
    sequence is present-but-permitting-nothing and fails; codeSigning /
    timeStamping / OCSP-signing EKUs alongside serverAuth are warnings-only in
    this mode (`add_error_if_strict`). The trust anchor is exempt (BoringSSL's
    verification loop: "Don't do any other checks for root certificates").
-8. **Unrecognized critical extensions** — on the built path (RFC 5280 §4.2: "A
+8. **Unrecognized critical extensions**, on the built path (RFC 5280 §4.2: "A
    certificate-using system MUST reject the certificate if it encounters a
    critical extension it does not recognize or a critical extension that
    contains information that it cannot process"), mirroring BoringSSL's
    `VerifyNoUnconsumedCriticalExtensions` + `IsHandledCriticalExtension` at the
    BoringSSL revision Chromium 140 pins (0a0009998fa180695f3e2071805dc03c9a5f3124):
    a CRITICAL extension fails the path with `unsupported-critical-extension`
-   (naming the OID and the certificate) unless it is in the recognized set —
+   (naming the OID and the certificate) unless it is in the recognized set,
    exactly BoringSSL's: basicConstraints (2.5.29.19, processed),
    keyUsage (2.5.29.15, keyCertSign processed; BoringSSL's own comment: "Key
    Usage is NOT processed for end-entity certificates … however it is
    considered 'handled' here in order to allow being marked as critical"),
-   extendedKeyUsage (2.5.29.37, processed — rule 7), subjectAltName
-   (2.5.29.17, processed — the hostname check), nameConstraints (2.5.29.30,
-   processed — rule 9; BoringSSL's branch is unconditional `return true`
+   extendedKeyUsage (2.5.29.37, processed; rule 7), subjectAltName
+   (2.5.29.17, processed, the hostname check), nameConstraints (2.5.29.30,
+   processed, rule 9; BoringSSL's branch is unconditional `return true`
    BECAUSE it processes the constraints), policyMappings (2.5.29.33),
    policyConstraints (2.5.29.36) and inhibitAnyPolicy (2.5.29.54) (accepted
    like BoringSSL's unconditional `return true`; policy ENFORCEMENT is a
    documented limitation below), certificatePolicies (2.5.29.32) when the
    value parses with only CPS (1.3.6.1.5.5.7.2.1) or userNotice
-   (1.3.6.1.5.5.7.2.2) qualifiers — BoringSSL: "if the extension is marked
+   (1.3.6.1.5.5.7.2.2) qualifiers. BoringSSL: "if the extension is marked
    critical need to ensure there weren't any qualifiers other than User Notice
-   / CPS" — and MSApplicationPolicies (1.3.6.1.4.1.311.21.10) when an EKU
-   extension is also present (crbug.com/1439638). Everything else critical —
+   / CPS", and MSApplicationPolicies (1.3.6.1.4.1.311.21.10) when an EKU
+   extension is also present (crbug.com/1439638). Everything else critical,
    including cRLDistributionPoints (2.5.29.31), authorityInfoAccess
    (1.3.6.1.5.5.7.1.1), the embedded SCT list (1.3.6.1.4.1.11129.2.4.2), the
-   CT poison extension (1.3.6.1.4.1.11129.2.4.3 — Chrome never accepts
+   CT poison extension (1.3.6.1.4.1.11129.2.4.3; Chrome never accepts
    pre-certificates here: `SimplePathBuilderDelegate::AcceptPreCertificates()`
    returns false), and the Netscape certificate-type extension
-   (2.16.840.1.113730.1.1) — is rejected. The trust anchor is exempt in every
-   position (issuer or pinned identity — Chrome's loop skips the root), and
+   (2.16.840.1.113730.1.1), is rejected. The trust anchor is exempt in every
+   position (issuer or pinned identity, since Chrome's loop skips the root), and
    the checks run ONLY when trust anchors are supplied: hostname-only mode
    performs no chain validation at all. The extension STRUCTURE is validated
    at parse time like BoringSSL's `ParseExtensions`: at least one extension
@@ -437,7 +446,7 @@ Exactly what is checked, and when:
    rejected, and a present-but-malformed EKU value rejected
    (`kFailedParsingEku`).
 
-9. **nameConstraints (RFC 5280 §4.2.1.10)** — on the built path, processed
+9. **nameConstraints (RFC 5280 §4.2.1.10)**, on the built path, processed
    EXACTLY as BoringSSL pki/name_constraints.cc processes it for TLS server
    authentication at the pinned revision. The extension VALUE is parsed for
    EVERY certificate carrying it, critical or not (`kFailedParsingName
@@ -446,11 +455,11 @@ Exactly what is checked, and when:
    one side present ("Conforming CAs MUST NOT issue certificates where name
    constraints is an empty sequence"), each side SEQUENCE SIZE (1..MAX) OF
    GeneralSubtree { base } with NO minimum/maximum (name_constraints.cc
-   179-181 rejects any element after the base — including an explicitly
+   179-181 rejects any element after the base, including an explicitly
    encoded DEFAULT minimum), an iPAddress base of exactly 8 or 32 octets with
    a contiguous-ones CIDR netmask, ASCII dNSName/rfc822Name bases, and no
    unknown GeneralName tag. CONSTRAINTS apply to every certificate BELOW the
-   carrier — the trust anchor's included (Chrome arms caller-supplied
+   carrier: the trust anchor's included (Chrome arms caller-supplied
    constrained anchors with `.WithEnforceAnchorConstraints()`) and never the
    carrier itself ("Don't do any other checks for root certificates";
    name_constraints_list_ is consumed by the NEXT certificates). A
@@ -462,23 +471,23 @@ Exactly what is checked, and when:
    matches constraint .bar.com, but bar.com doesn't"), one trailing dot
    stripped from BOTH sides, the EMPTY constraint matches everything,
    wildcards are literal strings with BoringSSL's two special cases
-   (exclusions: "*.bar.com" matches constraint "foo.bar.com" — any expansion;
+   (exclusions: "*.bar.com" matches constraint "foo.bar.com", any expansion;
    permissions: it matches only a constraint matching EVERY expansion);
    iPAddress by netmask with no cross-family matching (an IPv6 SAN under
    IPv4-only permitted subtrees is not permitted); directoryName by
    RFC 5280 §7.1 subtree match (prefix-of-RDNs-in-order, per-attribute
-   normalization — verify_name_match.cc) applied to SAN directoryNames AND
-   the subject DN (unless the subject is empty with a SAN — RFC 5280 §4.1.2.6);
+   normalization, see verify_name_match.cc) applied to SAN directoryNames AND
+   the subject DN (unless the subject is empty with a SAN, RFC 5280 §4.1.2.6);
    rfc822Name mailbox/domain forms plus the subject's emailAddress attributes
    when NO SAN exists (RFC 5280 §4.2.1.10 legacy rule). commonName is NEVER
    consulted: "this method does not check hostname or IP address in
    commonName, which is deprecated (crbug.com/308330)"
-   (name_constraints.h:59-60) — and there is NO empty-SAN rejection rule at
+   (name_constraints.h:59-60), and there is NO empty-SAN rejection rule at
    the pinned revision (every check iterates the names actually present).
    Constraints on forms BoringSSL does not process (URI, otherName,
    x400Address, ediPartyName, registeredID) are ignored when the extension is
-   NON-critical (`constrained_name_types_ & kSupportedNameTypes` mask) and —
-   when critical — reject any certificate whose SAN carries that form
+   NON-critical (`constrained_name_types_ & kSupportedNameTypes` mask); when
+   critical, it rejects any certificate whose SAN carries that form
    (name_constraints.cc:450-454, RFC 5280's MUST-process-or-reject). A DoS
    ceiling caps name × constraint combinations at 2^20
    (`kMaxChecks = 1048576`). Violations fail with
@@ -490,30 +499,30 @@ Exactly what is checked, and when:
    no permittedSubtrees entry), `unsupported-name-form`,
    `subject-email-unreadable`, or `too-many-checks` (the DoS guard).
 
-10. **Malformed NON-critical extension values are rejected** —
+10. **Malformed NON-critical extension values are rejected**.
     BoringSSL's ParsedCertificate::Create parses the VALUE of basic
     Constraints, keyUsage, extendedKeyUsage, subjectAltName, nameConstraints,
     authorityInfoAccess, certificatePolicies, policyConstraints,
     policyMappings, inhibitAnyPolicy, subjectKeyIdentifier and
-    authorityKeyIdentifier at certificate-parse time — critical or NOT — and
+    authorityKeyIdentifier at certificate-parse time, critical or NOT, and
     rejects the whole certificate on a malformed value (`kFailedParsing…`).
     This verifier does the same with a typed `TlsMalformedExtensionError`
     naming the extension OID. Faults per extension follow BoringSSL exactly
     (e.g. an empty AIA list, an empty certificatePolicies sequence, duplicate
-    policy OIDs, qualifiers under anyPolicy restricted to CPS/userNotice —
-    unknown qualifier OIDs under OTHER policies are TOLERATED at parse time —
+    policy OIDs, qualifiers under anyPolicy restricted to CPS/userNotice;
+    unknown qualifier OIDs under OTHER policies are TOLERATED at parse time;
     an empty policyConstraints sequence, an inhibitAnyPolicy that is not one
     uint8 INTEGER, an authorityKeyIdentifier with only one of [1]/[2]);
     explicitly-encoded cA=FALSE in basicConstraints is tolerated (BoringSSL's
-    own TODO — real certificates use the broken encoding), and an EMPTY
+    own TODO: real certificates use the broken encoding), and an EMPTY
     AuthorityKeyIdentifier SEQUENCE is legal. cRLDistributionPoints is
     deliberately NOT value-parsed: `ParseCrlDistributionPoints` has no caller
     in the parse path at the pinned revision, so a malformed value does not
-    reject the certificate in Chrome — and does not here.
+    reject the certificate in Chrome, and does not here.
 
 Every certificate-phase failure is a `TlsCertificateError` (a
 `TlsHandshakeError` with phase `"certificate"`) carrying a discriminated
-`reason`: `no-anchors` (verifyChain called with an empty anchor list — never a
+`reason`: `no-anchors` (verifyChain called with an empty anchor list, never a
 vacuous success), `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`,
 `not-a-ca`, `missing-key-cert-sign`, `path-too-long`,
 `unsupported-critical-extension`, `missing-server-auth-eku`,
@@ -522,34 +531,34 @@ server name), `weak-signature` (a rejected signature algorithm on a chain
 certificate), `weak-key` (a public key below the policy's strength floor),
 `missing-digital-signature` (a leaf keyUsage without the digitalSignature
 bit), `self-signed` (a self-signed leaf that is not an anchor) and
-`untrusted-root` (a chain ending at a self-signed non-anchor — the last four
+`untrusted-root` (a chain ending at a self-signed non-anchor; the last four
 plus `weak-key` arise in the `"chrome"`/`"custom"` modes). The message names the offending certificate (wire
-index + issuer DN — and, for the extension, EKU and name-constraint failures,
+index + issuer DN, and, for the extension, EKU and name-constraint failures,
 the offending OID / offending name) so an operator can identify it without
 re-running the handshake. A malformed extension VALUE at PARSE time throws a
 `TlsMalformedExtensionError` (a `TlsHandshakeError` subclass with phase
 "certificate" carrying the `extensionOid`).
 
 Explicit limitations of the current implementation: no revocation checking of any kind (no
-CRL, no OCSP — neither stapled nor fetched); no AIA fetching (a server that
+CRL, no OCSP, neither stapled nor fetched); no AIA fetching (a server that
 sends its intermediate only via AIA fails where Chrome succeeds); no CT/SCT
 verification (`certificatePolicy.requireSct` rejects with `TlsOptionsError`;
-the certificate entry's SCT list is not parsed); no public-suffix dataset —
+the certificate entry's SCT list is not parsed); no public-suffix dataset:
 the wildcard gate is structural (see [Certificate verification
 modes](#certificate-verification-modes)); no policy
 constraints / policy mappings / certificate-policies ENFORCEMENT (the
 critical-acceptance of those OIDs mirrors BoringSSL's parseability bar and the
-values are parsed per rule 10 — but the policy GRAPH is not evaluated, exactly
+values are parsed per rule 10, but the policy GRAPH is not evaluated, exactly
 like BoringSSL's own policy processing which this verifier does not implement;
 under Chrome's SERVER_AUTH verification the initial policy set is {anyPolicy},
 so these cannot make Chrome reject a path this verifier would accept); no
 verifying mode consults the CommonName unless `allowCommonNameFallback` is
 set (IP-literal hosts match iPAddress SANs byte-exactly in EVERY mode;
-name-constraint iPAddress checking is implemented — rule 9). Additionally, DN comparison for path
+name-constraint iPAddress checking is implemented, rule 9). DN comparison for path
 BUILDING is byte-exact: a path whose issuer/subject encodings differ for the
 same DN (rare; real CAs copy the DER bytes) fails with `no-issuer` rather than
 being leniently matched (the name-constraint DN matcher, by contrast, is
-BoringSSL's normalized per-attribute comparison — rule 9), and the
+BoringSSL's normalized per-attribute comparison, rule 9), and the
 inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced
 (the TBSCertificate identifier is authoritative).
 
@@ -618,7 +627,7 @@ without leaking backend specifics (`TlsHandshakeError(phase)`,
 
 RFC 8446 §5.1 lets a sender coalesce several handshake messages into one
 record or fragment one message across several records; the client handles
-both everywhere it reads handshake messages — the server's encrypted flight
+both everywhere it reads handshake messages: the server's encrypted flight
 and post-handshake messages (NewSessionTicket, KeyUpdate). A reassembly
 buffer (`HandshakeMessageReassembler` in `src/connection/handshake-messages.ts`)
 retains the trailing partial message between records, splices the next
@@ -626,12 +635,12 @@ decrypted record onto it, and only ever hands complete messages to the parser,
 so the transcript hashes the reassembled stream byte-identically to a
 non-fragmented delivery. Every decrypted record consumes one AEAD sequence
 number; change_cipher_spec records are skipped anywhere in the handshake
-without consuming one. No-progress records — skipped change_cipher_spec
-records and empty handshake records, one shared counter — are tolerated up to
+without consuming one. No-progress records (skipped change_cipher_spec
+records and empty handshake records, one shared counter) are tolerated up to
 32 consecutive (BoringSSL `kMaxEmptyRecords`; a non-empty record resets the
 count, a skipped CCS never does). The buffer is bounded: a message
-whose declared length exceeds 102 400 bytes — BoringSSL's
-`ssl_max_handshake_message_len` for a TLS 1.3 client — is rejected before its
+whose declared length exceeds 102 400 bytes, BoringSSL's
+`ssl_max_handshake_message_len` for a TLS 1.3 client, is rejected before its
 bytes are buffered, with the alerts BoringSSL sends for the same faults:
 `illegal_parameter` for the oversized message, `record_overflow` for records
 above the 16 704-byte ciphertext / 16 385-byte plaintext limits,
@@ -640,12 +649,13 @@ message, `decode_error` for a protected record whose outer type is not
 application_data. These faults throw `TlsHandshakeFramingError` (a
 `TlsHandshakeError` subclass) carrying the IANA alert description the
 connection sends before teardown.
+
 ## Handshake flow
 
 When the server acknowledges `application_settings` (ALPS) in
-EncryptedExtensions, the client sends its application_settings message — an
+EncryptedExtensions, the client sends its application_settings message (an
 EncryptedExtensions message carrying the offered codepoint with empty HTTP/2
-settings, byte-identical to Chrome — as the first message of its second flight,
+settings, byte-identical to Chrome) as the first message of its second flight,
 before Finished; servers that do not acknowledge it get the two-record flight
 unchanged. An ack without a ClientHello offer (or an ack in both codepoints)
 aborts with fatal `unsupported_extension`, and an ack without a matching h2
@@ -654,10 +664,10 @@ ALPN aborts with fatal `illegal_parameter`.
 ## Time: the canonical Clock
 
 `TlsOptions.clock` accepts the canonical `Clock` from `@browsercore/contracts`
-(`src/time.ts`) — the single time contract for the entire stack. The default
+(`src/time.ts`), the single time contract for the entire stack. The default
 `systemClock` implements the FULL
 contract (`now` / `monotonic` / `sleep` / `setTimeout` / `clearTimeout`) over
-the plain JS globals, so the same object can serve as the whole stack's
+the plain JS globals, so the same object can be the whole stack's
 `Platform.time` without a second adapter.
 
 tls itself calls `now` and `sleep`:
@@ -674,8 +684,8 @@ and never goes backwards, so never compare the two.
 
 ## TlsHandshakeEngine conformance
 
-`@browsercore/tls` is formally **an implementation of the contracts handshake
-engine**: `runHandshake`, `generateKeyShares`, and `cipherSuiteToAead`, wired
+`@browsercore/tls` is formally an implementation of the contracts handshake
+engine: `runHandshake`, `generateKeyShares`, and `cipherSuiteToAead`, wired
 from the public barrel, satisfy `TlsHandshakeEngine`
 (`@browsercore/contracts` `src/tls-engine.ts`) with zero adaptation.
 
@@ -691,7 +701,7 @@ with a deprecated dynamic-import default loader for back-compat.
 `buildClientHello` takes an optional `psk` argument (`PskIdentity`) that turns
 the ClientHello into a TLS 1.3 resumption offer (RFC 8446 §4.2.11). The caller
 supplies the identity: the ticket bytes verbatim, the ticket's resumption PSK
-(the binder input — it never crosses the wire), the hash of the TICKET's
+(the binder input, never on the wire), the hash of the TICKET's
 cipher suite (it sizes the binder), and the `obfuscatedTicketAge` u32. The
 `src/session/` helpers (package-internal) cover the rest of the caller's job:
 `mayOfferTicket` gates the offer on the ticket's suite being among the offered
@@ -702,8 +712,8 @@ converts a stored ticket into the wire-ready identity.
 On the wire, a PSK-offering ClientHello carries:
 
 - `psk_key_exchange_modes` with the single `psk_dhe_ke` value;
-- `pre_shared_key` as the last extension — after the trailing GREASE and the
-  padding extension — with ONE identity (`ticket<16>` +
+- `pre_shared_key` as the last extension, after the trailing GREASE and the
+  padding extension, with ONE identity (`ticket<16>` +
   `obfuscated_ticket_age` u32) and ONE zero-placeholder binder sized by the
   ticket hash. The padding probe counts the PSK bytes, and servers reject a
   `pre_shared_key` that is not last with `illegal_parameter`.
@@ -744,11 +754,11 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 - Record limits and record versions, enforced exactly where BoringSSL's
   `tls_open_record` enforces them (ssl/tls_record.cc): a ciphertext fragment
   over 16 704 is record_overflow before decryption (:134-136); an opened
-  plaintext over 16 384 is record_overflow after it (:203-209) — on the
+  plaintext over 16 384 is record_overflow after it (:203-209), on the
   plaintext server flight and the protected records alike. While the null
   cipher is installed only the record-version MAJOR byte is checked (so
   version-negotiation failure alerts stay decodable); once keys are active,
-  every protected record — Finished, alerts, application data — must carry
+  every protected record (Finished, alerts, application data) must carry
   exactly 0x0303 or the connection aborts protocol_version (:117-125).
 - BoringSSL's record-layer budgets (ssl/tls_record.cc:30-46, :475-481): 32
   consecutive empty handshake records are tolerated (kMaxEmptyRecords) and
@@ -759,8 +769,8 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
   Sequence numbers are uint64 and never wrap: at 2^64−1 the read side fails
   locally with internal_error 80 and the write side refuses to seal without
   an alert (:177-181, :300-304).
-- ChangeCipherSpec per RFC 5246 §7.1: exactly the single byte 0x01 — any
-  other payload is illegal_parameter (ssl/s3_pkt.cc:305-309) — and a second
+- ChangeCipherSpec per RFC 5246 §7.1: exactly the single byte 0x01; any
+  other payload is illegal_parameter (ssl/s3_pkt.cc:305-309), and a second
   CCS where the protected Finished belongs aborts unexpected_message: a CCS
   is never a protected record, so its type is checked before opening
   (SSL_R_UNEXPECTED_RECORD, ssl/s3_both.cc:490-495).
@@ -773,8 +783,8 @@ fatal no_renegotiation, ssl_lib.cc:773-797), no record splitting for CBC.
 ## Resumed handshake (PSK + DHE)
 
 `connectTls` accepts `resumptionTicket` (`TlsResumptionTicket`): when the
-caller supplies a ticket from an earlier connection — the intended source is
-`getResumptionTicket(serverName)` of a still-cached connection — the
+caller supplies a ticket from an earlier connection (the intended source is
+`getResumptionTicket(serverName)` of a still-cached connection) and the
 ClientHello offers it as the single PSK identity, and the handshake driver
 drives the outcome end to end:
 
@@ -782,7 +792,7 @@ drives the outcome end to end:
   (RFC 8446 §2.2, §4.2.11): the extension may appear only in response to an
   offer (`unsupported_extension`, 110), only once (`illegal_parameter`, 47),
   with a
-  body of exactly one uint16 (`decode_error`, 50), selecting identity 0 — the
+  body of exactly one uint16 (`decode_error`, 50), selecting identity 0, the
   only identity we advertise (`unknown_psk_identity`, 115), alongside the
   `key_share` psk_dhe_ke requires (`missing_extension`, 109), with the
   ticket's PRF hash equal to the selected cipher's (`illegal_parameter`, 47). RFC 8446
@@ -790,7 +800,7 @@ drives the outcome end to end:
   binds the ClientHello only), so position is not checked. Every violation is
   the typed `TlsPskSelectionError` carrying that alert. These failures abort
   before any handshake traffic key exists, so no alert record goes on the
-  wire — the alert description rides the typed error only (BoringSSL sends
+  wire; the alert description rides the typed error only (BoringSSL sends
   the same verdicts as plaintext alerts; sending our alert pre-keys is
   tracked in tls#96). An unsolicited `pre_shared_key` inside a
   HelloRetryRequest aborts the same way.
@@ -798,7 +808,7 @@ drives the outcome end to end:
   handshake proceeds unchanged.
 - On acceptance, the key schedule mixes the ticket PSK as the early secret's
   HKDF-Extract IKM (RFC 8446 §7.1) and still folds the (EC)DHE shared secret
-  into the handshake secret — psk_dhe_ke keeps forward secrecy. The resumed
+  into the handshake secret, and psk_dhe_ke keeps forward secrecy. The resumed
   flight is EncryptedExtensions → Finished; a Certificate-family message
   there is rejected with `unexpected_message` (`TlsUnexpectedMessageError`),
   `peerCertificate` stays undefined, and NewSessionTickets are processed as
@@ -806,7 +816,7 @@ drives the outcome end to end:
 - After a HelloRetryRequest the offer is re-sent only while the newly
   selected cipher's PRF hash still matches the ticket's; on a mismatch the
   PSK is dropped and the handshake continues full.
-- The outcome is exposed as `TlsConnection.sessionReused` — optional on the
+- The outcome is exposed as `TlsConnection.sessionReused`, optional on the
   interface (so external implementations stay source-compatible) and always
   set by `connectTls`: false after every full handshake, including a declined
   offer; the negotiated suite of the resumed session is
@@ -816,13 +826,13 @@ drives the outcome end to end:
   (coalesced or fragmented records alike), an ALPS ack in the resumed
   EncryptedExtensions obligates the client's application_settings message
   before its Finished exactly as on a full handshake (BoringSSL carries
-  `has_application_settings` across the resume — ssl/tls13_client.cc
+  `has_application_settings` across the resume: ssl/tls13_client.cc
   `do_send_client_encrypted_extensions` has no session_reused guard), and
   post-handshake NewSessionTickets are reassembled, parsed, and cached the
   same way.
 
 What the client does not do: it never obtains tickets across connections by
-itself — the per-connection `SessionCache` holds only what THIS connection
+itself: the per-connection `SessionCache` holds only what THIS connection
 received (a resumed connection's NewSessionTickets land there too), and
 there is no cross-connection store and no offer policy (when-to-offer,
 expiry, single-use pop). The caller supplies the ticket; plumbing a store
@@ -830,35 +840,35 @@ through `TlsOptions` is tracked in #91.
 
 ## Not implemented
 
-- Cross-connection resumption wiring — a caller can offer a ticket it holds
+- Cross-connection resumption wiring: a caller can offer a ticket it holds
   (`TlsOptions.resumptionTicket`), but the client never obtains tickets
   across connections by itself and has no offer policy (when-to-offer,
   expiry, single-use pop); a shared store through `TlsOptions` is tracked in
   #91
-- 0-RTT early data — never offered; `max_early_data_size` from a ticket is
+- 0-RTT early data: never offered; `max_early_data_size` from a ticket is
   stored informationally only
-- Mutual TLS (client certificate) — a TLS 1.2 server that requests a client
+- Mutual TLS (client certificate): a TLS 1.2 server that requests a client
   certificate gets the empty-Certificate reply (no CertificateVerify) and the
   handshake completes; configuring a client certificate is not supported yet
 - Certificate-Transparency: the SCT list inside a certificate entry is not
   parsed and no CT policy is enforced (`certificatePolicy.requireSct` is
-  rejected with `TlsOptionsError`) — Chrome enforces CT for publicly trusted
+  rejected with `TlsOptionsError`). Chrome enforces CT for publicly trusted
   certificates
-- AIA fetching — a chain whose intermediate is only reachable via an AIA
+- AIA fetching: a chain whose intermediate is only reachable via an AIA
   issuer URL fails with `no-issuer`
-- A bundled root store — the trust anchors are whatever the caller supplies
+- A bundled root store: the trust anchors are whatever the caller supplies
   (the composition root provides the runtime's store); no public-suffix
-  dataset — the hostname wildcard gate is structural (three-label minimum)
+  dataset: the hostname wildcard gate is structural (three-label minimum)
   and does not recognize multi-label public suffixes like `co.uk` (tracked
   in #98)
-- Key-share groups beyond X25519, secp256r1, secp384r1, X25519MLKEM768, Secp256r1MLKEM768 and Secp384r1MLKEM1024: groups without a crypto backend (secp521r1, x448, FFDHE) are skipped — supported_groups keeps the full profile list — and only a profile whose key-share groups are ALL unsupported fails the handshake with a typed error. X25519Kyber768 sends a classical-only X25519 share under the hybrid group id (strict peers may reject it)
+- Key-share groups beyond X25519, secp256r1, secp384r1, X25519MLKEM768, Secp256r1MLKEM768 and Secp384r1MLKEM1024: groups without a crypto backend (secp521r1, x448, FFDHE) are skipped, supported_groups keeps the full profile list, and only a profile whose key-share groups are ALL unsupported fails the handshake with a typed error. X25519Kyber768 sends a classical-only X25519 share under the hybrid group id (strict peers may reject it)
 
 ## Development
 
 This repo owns its tooling configs directly:
 
 - `tsconfig.json` sets the strict compiler flags (`strict`,
-  `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, and more) — no
+  `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, and more), no
   shared base config; `tsconfig.test.json` mirrors them for `tests/`
 - `vitest.config.ts` configures vitest with v8 coverage (thresholds: 94%
   statements / 92% branches / 94% functions / 94% lines)
@@ -869,7 +879,7 @@ This repo owns its tooling configs directly:
 ```sh
 npm run typecheck   # tsc --noEmit for src (tsconfig.json) and tests (tsconfig.test.json)
 npm run lint        # oxlint --type-aware src/ (tests excluded)
-npm test            # vitest run — in-process fixture server; live tests run only with RUN_LIVE_TESTS=1
+npm test            # vitest run; in-process fixture server; live tests run only with RUN_LIVE_TESTS=1
 npm run build       # tsc -p tsconfig.json → dist/
 ```
 
@@ -898,4 +908,4 @@ Requires **Node >= 26**. ESM only (`"type": "module"`).
 
 ## Contributing
 
-Contributions are welcome: bug reports, reproductions, docs and code alike. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the full guide lives in the [browsersmith repo](https://github.com/jverneuer/browsersmith/blob/main/CONTRIBUTING.md). First timer? Check the [`good first issue`](https://github.com/jverneuer/browsercore-tls/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label. Security issues: [SECURITY.md](SECURITY.md), never a public issue.
+Contributions are welcome: bug reports, reproductions, docs and code alike. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the full guide lives in the [browsersmith repo](https://github.com/jverneuer/browsersmith/blob/main/CONTRIBUTING.md). For a first task, check the [`good first issue`](https://github.com/jverneuer/browsercore-tls/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label. Security issues: [SECURITY.md](SECURITY.md), never a public issue.
