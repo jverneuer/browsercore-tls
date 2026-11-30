@@ -99,17 +99,20 @@ describe("TLS 1.2 session surface (read / write / alerts / close)", () => {
         expect(session.serverReadSeq).toBe(2n);
     });
 
-    it("read() surfaces a protected fatal alert through the error event and keeps reading", async () => {
+    it("read() surfaces a protected fatal alert through the error event and terminals the connection", async () => {
         const { connection, transport, session } = makeOpenConnection();
         const errors: unknown[] = [];
+        const closes: unknown[] = [];
         connection.on("error", (error) => errors.push(error));
-        // Fatal internal_error alert, then a real application-data record.
+        connection.on("close", (reason) => closes.push(reason));
+        // Fatal internal_error alert, then a real application-data record
+        // (which stays queued — the connection is terminal).
         transport.readQueue.push(frame(21, session.protection.sealServer(0n, 21, new Uint8Array([2, 80]))));
         transport.readQueue.push(frame(23, session.protection.sealServer(1n, 23, new TextEncoder().encode("still here"))));
-        const data = await connection.read();
-        expect(new TextDecoder().decode(data.payload)).toBe("still here");
+        await expect(connection.read()).rejects.toThrow(/closed by a TLS alert/);
         expect(errors.length).toBe(1);
-        expect(session.serverReadSeq).toBe(2n);
+        expect(closes.length).toBe(1);
+        expect(connection.state.state).toBe("closed");
     });
 
     it("read() rejects when a protected close_notify closes the session", async () => {

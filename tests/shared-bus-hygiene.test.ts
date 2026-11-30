@@ -169,10 +169,17 @@ describe("shared-bus listener hygiene", () => {
                 const conn = await connectClient(server.port, provider);
                 // The @browsercore/fetch adapter shape: close + error forwarders
                 // attached through the connection's public event surface.
-                conn.on("close", (): void => {});
+                const stateAtClose: string[] = [];
+                conn.on("close", (): void => {
+                    // Ordering contract: the terminal state lands BEFORE the
+                    // "close" emission — a callback reading `state` at
+                    // delivery sees "closed".
+                    stateAtClose.push(conn.state.state);
+                });
                 conn.on("error", (): void => {});
                 expect(await echoRoundtrip(conn, `ping-${i}`)).toBe(`echo:ping-${i};`);
                 await conn.close();
+                expect(stateAtClose, `cycle ${i}: state at close delivery`).toEqual(["closed"]);
                 // The connection is disposed: NOTHING it registered may remain
                 // on the shared bus.
                 expect(totalListeners(emitter), `cycle ${i}: listeners left on the shared bus`).toBe(baseline);

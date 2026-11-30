@@ -541,6 +541,15 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             }
             // eslint-disable-next-line no-await-in-loop
             await this.handlePostHandshakeRecord(innerType, content);
+            // A terminal handling (peer close_notify or a fatal alert) closed
+            // the connection: stop reading — the caller's pending read settles
+            // with this rejection instead of parking on a connection that can
+            // never carry data again.
+            if (this.state.state === "closed") {
+                throw new TlsHandshakeError("application", {
+                    cause: new Error("connection closed by a TLS alert"),
+                });
+            }
         }
     }
 
@@ -867,12 +876,17 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // close the transport. Never let cleanup failures mask the original.
             const error = ensureTlsError(cause);
             await this.sendAlert("fatal", this.errorToAlertDescription(error));
+            // Terminal BEFORE tearing the transport down: finishTerminal
+            // delivers "error" + "close" with the ALERT reason while the
+            // channels are still attached; tearing down first would let the
+            // transport-close subscription win the race and mislabel the
+            // reason "transport_closed".
+            this.finishTerminal({ kind: "error", error }, error);
             try {
                 await this.transport.close();
             } catch {
                 // Best-effort — the transport may already be broken.
             }
-            this.finishTerminal({ kind: "error", error }, error);
             throw cause;
         }
         // Transition to the open state. Under exactOptionalPropertyTypes,
@@ -1146,7 +1160,21 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 return;
             }
             if (error !== undefined) {
-                // Surface the error to observers via the injected provider
+                // A FATAL alert can never be recovered from: terminal-ize (state
+                // "closed", one "error" + one "close" to the still-attached
+                // channels, then detach) — the pending read settles through the
+                // caller's closed-state check and future reads are refused.
+                // WARNING alerts keep the emit-only behaviour: the connection
+                // survives them.
+                if (error.level === "fatal") {
+                    // TlsAlertError is not a TlsError — wrap it so the
+                    // CloseReason carries the canonical error shape while the
+                    // cause chain keeps the alert (level + description).
+                    const tlsError = ensureTlsError(error);
+                    this.finishTerminal({ kind: "error", error: tlsError }, tlsError);
+                    return;
+                }
+                // Surface the warning to observers via the injected provider
                 // (decouples from node:events — delegated, not re-emitted here).
                 this.events.emit("error", ensureTlsError(error));
             }

@@ -19,7 +19,9 @@ import type * as net from "node:net";
 import { connect } from "@browsercore/transport";
 import type { EventProvider, Net, DnsResolver, ConnectOptions, Socket, IPAddress } from "@browsercore/contracts";
 import { connectTls, TlsConnectionImpl } from "../src/tls.js";
-import { TLS_1_3 } from "../src/types.js";
+import { TlsAlertError } from "../src/errors.js";
+import { pemToDer } from "../src/certificates/pem.js";
+import { TLS_1_2, TLS_1_3 } from "../src/types.js";
 import type { ClientHelloConfig, TlsConnection, CloseReason } from "../src/types.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
 import { FakeTransport } from "./fake-transport.js";
@@ -177,6 +179,8 @@ async function echoRoundtrip(conn: TlsConnection, payload: string): Promise<stri
 /** Watcher bundle in the @browsercore/fetch adapter shape. */
 interface TerminalWatch {
     closeReasons: CloseReason[];
+    /** `conn.state.state` sampled INSIDE the close callback, at delivery. */
+    stateAtClose: string[];
     errorReasons: unknown[];
     closed: Promise<void>;
 }
@@ -184,11 +188,15 @@ interface TerminalWatch {
 function watchTerminal(conn: TlsConnection): TerminalWatch {
     const watch: TerminalWatch = {
         closeReasons: [],
+        stateAtClose: [],
         errorReasons: [],
         closed: undefined as unknown as Promise<void>,
     };
     watch.closed = new Promise<void>((resolve) => {
         conn.on("close", (arg) => {
+            // The ordering contract: the terminal state lands BEFORE the
+            // "close" emission, so a callback reading `state` sees "closed".
+            watch.stateAtClose.push(conn.state.state);
             watch.closeReasons.push(arg as CloseReason);
             resolve();
         });
@@ -197,6 +205,22 @@ function watchTerminal(conn: TlsConnection): TerminalWatch {
         watch.errorReasons.push(arg);
     });
     return watch;
+}
+
+/** A syntactically valid protected record whose payload fails the peer's AEAD open. */
+function corruptedRecord(): Uint8Array {
+    const payload = new Uint8Array(64);
+    for (let i = 0; i < payload.length; i++) {
+        payload[i] = (i * 7 + 3) & 0xff;
+    }
+    const record = new Uint8Array(5 + payload.length);
+    record[0] = 0x17; // application_data
+    record[1] = 0x03;
+    record[2] = 0x03;
+    record[3] = 0;
+    record[4] = payload.length;
+    record.set(payload, 5);
+    return record;
 }
 
 /** Bounded wait so a missing delivery FAILS instead of hanging the suite. */
@@ -223,6 +247,7 @@ describe("terminal paths", () => {
             const serverSock = await server.nextAccepted();
             serverSock.destroy();
             await within(watch.closed, "the terminal close event (transport death)");
+            expect(watch.stateAtClose).toEqual(["closed"]);
             expect(watch.closeReasons).toEqual([{ kind: "transport_closed" }]);
             expect(conn.state).toEqual({ state: "closed", reason: { kind: "transport_closed" } });
             expect(totalListeners(emitter)).toBe(0);
@@ -255,6 +280,7 @@ describe("terminal paths", () => {
         await expect(conn.handshake(150)).rejects.toThrow(/handshake timed out after 150ms/);
         expect(conn.state).toEqual({ state: "closed", reason: { kind: "timeout", afterMs: 150 } });
         await within(watch.closed, "the terminal close event (handshake timeout)");
+        expect(watch.stateAtClose).toEqual(["closed"]);
         expect(watch.closeReasons).toEqual([{ kind: "timeout", afterMs: 150 }]);
         // The stalled transport was torn down best-effort so neither a socket
         // nor this connection's channels outlive the budget.
@@ -296,6 +322,7 @@ describe("terminal paths", () => {
             serverSock.end();
             await settled;
             await within(watch.closed, "the terminal close event (server close_notify)");
+            expect(watch.stateAtClose).toEqual(["closed"]);
             expect(watch.closeReasons).toEqual([{ kind: "close_notify" }]);
             expect(conn.state).toEqual({ state: "closed", reason: { kind: "close_notify" } });
             // The connection is terminal but its raw transport still holds the
@@ -311,7 +338,7 @@ describe("terminal paths", () => {
         }
     });
 
-    it("a handshake rejected by a fatal server alert leaves no channels attached", async () => {
+    it("a handshake rejected by a fatal server alert delivers one error close and detaches", async () => {
         // Server demands a client certificate; the client offers none, so the
         // server answers with a fatal alert mid-handshake.
         const sockets = new Set<net.Socket>();
@@ -332,27 +359,175 @@ describe("terminal paths", () => {
         }
         try {
             const { provider, emitter } = createBusProvider();
-            const outcome = connectTls({
-                transport: await connect({
-                    host: "127.0.0.1",
-                    port: address.port,
-                    ipv6: false,
-                    net: nodeNet,
-                    dns: nodeDns,
-                    events: provider,
-                }),
-                crypto: createTestCryptoProvider(),
-                serverName: "localhost",
-                profile: PROFILE,
+            const transport = await connect({
+                host: "127.0.0.1",
+                port: address.port,
+                ipv6: false,
+                net: nodeNet,
+                dns: nodeDns,
                 events: provider,
-                certificateVerification: "none",
-            }).then(
-                () => "resolved",
-                () => "rejected",
+            });
+            // The watcher attaches BEFORE the handshake: the terminal path
+            // must deliver exactly one "close" (reason kind "error") to it.
+            const conn = new TlsConnectionImpl(
+                {
+                    transport,
+                    crypto: createTestCryptoProvider(),
+                    serverName: "localhost",
+                    profile: PROFILE,
+                    events: provider,
+                    certificateVerification: "none",
+                },
+                createTestCryptoProvider(),
             );
-            expect(await outcome).toBe("rejected");
+            const watch = watchTerminal(conn);
+            await expect(conn.handshake()).rejects.toThrow();
+            await within(watch.closed, "the terminal close event (handshake fatal alert)");
+            expect(watch.stateAtClose).toEqual(["closed"]);
+            expect(watch.closeReasons).toHaveLength(1);
+            expect(watch.closeReasons[0]?.kind).toBe("error");
+            expect(watch.errorReasons.length).toBeGreaterThanOrEqual(1);
+            expect(conn.state).toEqual({ state: "closed", reason: watch.closeReasons[0] });
             // The handshake-failure terminal path detached the connection's
             // channels: the shared bus holds nothing of this connection.
+            expect(totalListeners(emitter)).toBe(0);
+        } finally {
+            for (const sock of sockets) {
+                sock.destroy();
+            }
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    it("a received post-handshake FATAL alert terminals a TLS 1.3 connection (one error close, detached)", async () => {
+        const server = await startEchoServer();
+        try {
+            const { provider, emitter } = createBusProvider();
+            const conn = await connectClient(server.port, provider);
+            const watch = watchTerminal(conn);
+            expect(conn.protocolVersion).toBe(TLS_1_3);
+            expect(await echoRoundtrip(conn, "tls13")).toBe("echo:tls13;");
+            // A pending read is what pulls the peer's alert record off the
+            // transport; a syntactically valid protected record whose payload
+            // fails the server's AEAD open makes node:tls answer with a fatal
+            // bad_record_mac alert (encrypted, post-handshake).
+            const settled = conn.read().then(
+                () => "resolved",
+                (err: Error) => err.message,
+            );
+            // transport is public-read on the impl, not on the interface.
+            await (conn as unknown as { transport: { write(data: Uint8Array): Promise<void> } }).transport.write(corruptedRecord());
+            const outcome = await within(settled, "the pending read settling (TLS 1.3 fatal alert)");
+            expect(outcome).not.toBe("resolved");
+            await within(watch.closed, "the terminal close event (TLS 1.3 fatal alert)");
+            expect(watch.stateAtClose).toEqual(["closed"]);
+            expect(watch.closeReasons).toHaveLength(1);
+            const reason = watch.closeReasons[0];
+            expect(reason?.kind).toBe("error");
+            const alert = (reason as { error: { cause?: unknown } }).error.cause;
+            expect(alert).toBeInstanceOf(TlsAlertError);
+            expect((alert as TlsAlertError).level).toBe("fatal");
+            expect(conn.state).toEqual({ state: "closed", reason: reason });
+            // The server side of the dead connection goes with it; the
+            // baseline reads once the raw transport (and its channels, which
+            // carry this connection's transport-death subscription) closed.
+            await (conn as unknown as { transport: { close(): Promise<void> } }).transport.close();
+            expect(totalListeners(emitter)).toBe(0);
+        } finally {
+            await server.close();
+        }
+    });
+
+    it("a received post-handshake FATAL alert terminals a TLS 1.2 connection (one error close, detached)", async () => {
+        // TLS 1.2 loopback: node:tls pinned to TLSv1.2, the repo's TLS 1.2
+        // RSA profile, trust anchored at the fixture CA.
+        const sockets = new Set<net.Socket>();
+        const accepted: net.Socket[] = [];
+        const server = tls.createServer(
+            {
+                key: readFileSync(new URL("./fixtures/certs/rsa-pss-sha384/leaf-key.pem", import.meta.url)),
+                cert: readFileSync(new URL("./fixtures/certs/rsa-pss-sha384/leaf.pem", import.meta.url)),
+                minVersion: "TLSv1.2",
+                maxVersion: "TLSv1.2",
+                ciphers: "ECDHE-RSA-AES128-GCM-SHA256",
+            },
+            (sock) => {
+                sockets.add(sock);
+                sock.on("error", () => {});
+                const w = acceptWaiters.shift();
+                if (w !== undefined) {
+                    w(sock);
+                } else {
+                    accepted.push(sock);
+                }
+                sock.on("data", (chunk: Buffer) => {
+                    sock.write(chunk);
+                });
+            },
+        );
+        const acceptWaiters: Array<(sock: net.Socket) => void> = [];
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const address = server.address();
+        if (!address || typeof address === "string") {
+            throw new Error("expected ephemeral port");
+        }
+        try {
+            const { provider, emitter } = createBusProvider();
+            const transport = await connect({
+                host: "127.0.0.1",
+                port: address.port,
+                ipv6: false,
+                net: nodeNet,
+                dns: nodeDns,
+                events: provider,
+            });
+            const conn = new TlsConnectionImpl(
+                {
+                    transport,
+                    crypto: createTestCryptoProvider(),
+                    serverName: "example.com",
+                    profile: {
+                        cipherSuites: ["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+                        extensionOrder: [0, 10, 11, 13, 16, 18, 23, 35, 43, 51, 5, 65281],
+                        keyShareGroups: ["x25519"],
+                        supportedGroups: ["x25519", "secp256r1", "secp384r1"],
+                        signatureAlgorithms: ["rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384"],
+                        supportedVersions: [TLS_1_3],
+                        serverName: "example.com",
+                        grease: false,
+                    },
+                    events: provider,
+                    trustAnchors: [pemToDer(readFileSync(new URL("./fixtures/certs/rsa-pss-sha384/ca.pem", import.meta.url), "utf8"))],
+                },
+                createTestCryptoProvider(),
+            );
+            const watch = watchTerminal(conn);
+            await conn.handshake(15_000);
+            expect(conn.protocolVersion).toBe(TLS_1_2);
+
+            await conn.write(new TextEncoder().encode("tls12"));
+            const echoed = await conn.read();
+            expect(new TextDecoder().decode(echoed.payload)).toBe("tls12");
+            const settled = conn.read().then(
+                () => "resolved",
+                (err: Error) => err.message,
+            );
+            await transport.write(corruptedRecord());
+            const outcome = await within(settled, "the pending read settling (TLS 1.2 fatal alert)");
+            expect(outcome).not.toBe("resolved");
+            await within(watch.closed, "the terminal close event (TLS 1.2 fatal alert)");
+            expect(watch.stateAtClose).toEqual(["closed"]);
+            expect(watch.closeReasons).toHaveLength(1);
+            const reason12 = watch.closeReasons[0];
+            expect(reason12?.kind).toBe("error");
+            const alert12 = (reason12 as { error: { cause?: unknown } }).error.cause;
+            expect(alert12).toBeInstanceOf(TlsAlertError);
+            expect((alert12 as TlsAlertError).level).toBe("fatal");
+            expect(conn.state).toEqual({ state: "closed", reason: reason12 });
+            // Baseline once the raw transport (which carries this
+            // connection's transport-death subscription on its own channels)
+            // closed too.
+            await transport.close();
             expect(totalListeners(emitter)).toBe(0);
         } finally {
             for (const sock of sockets) {
