@@ -17,9 +17,9 @@
  *   carries only dNSNames; `ParsedCertificate.sanNames.ipAddresses` has the
  *   octets).
  * - {@link validateHostnameChrome} — the Chromium 140 matcher (the matcher of
- *   the `"chrome"`/`"custom"` verification modes), mirroring
- *   `X509Certificate::VerifyHostname` (net/cert/x509_certificate.cc:435-568 at
- *   tag 140.0.7339.185) rule by rule:
+ *   EVERY verifying mode: the default and explicit `"chrome"`/`"custom"`),
+ *   mirroring `X509Certificate::VerifyHostname` (net/cert/x509_certificate.cc:435-568 at
+ *   tag 140.0.7339.207) rule by rule:
  *
  *     1. An EMPTY SAN set fails outright — "Either a dNSName or iPAddress
  *        subjectAltName MUST be present in order to match" (:437-441). There

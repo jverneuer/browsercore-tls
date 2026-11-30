@@ -254,8 +254,9 @@ export type CertificateVerificationMode = "none" | "chrome" | "custom";
 /**
  * Sub-policy for certificate verification. Defaults = Chrome 140
  * (BoringSSL pin 0a0009998fa180695f3e2071805dc03c9a5f3124 / Chromium
- * 140.0.7339.185). In `"chrome"` mode this whole object must be absent —
- * chrome pins every field at its Chrome value; use `"custom"` to override.
+ * 140.0.7339.207). The DEFAULT mode resolves to this object with every field
+ * at its Chrome value; in explicit `"chrome"` mode the whole object must be
+ * absent — chrome pins every field; use `"custom"` to override.
  */
 export interface CertificatePolicy {
     /**
