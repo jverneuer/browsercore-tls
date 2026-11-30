@@ -308,7 +308,7 @@ async function leafMatches(
 ): Promise<boolean> {
     try {
         const policy = mode === "default"
-            ? resolveCertificatePolicy({})
+            ? resolveCertificatePolicy({ trustAnchors: [fixtureDer(pair, "ca.pem")] })
             : mode === "chrome"
                 ? resolveCertificatePolicy({ certificateVerification: "chrome", trustAnchors: [fixtureDer(pair, "ca.pem")] })
                 : resolveCertificatePolicy({ certificateVerification: "custom", trustAnchors: [fixtureDer(pair, "ca.pem")] });

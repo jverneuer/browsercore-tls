@@ -533,16 +533,18 @@ describe("fixture certificates (tests/fixtures/certs)", () => {
 describe("validateCertificateChain — signature-algorithm policy", () => {
     const now = Math.floor(Date.UTC(2030, 0, 1) / 1000);
 
-    it("accepts a leaf signed with RSA/SHA-384 in hostname-only mode (trustAnchors = [])", async () => {
+    it("accepts a leaf signed with RSA/SHA-384 (the sweep passes in the anchored default mode)", async () => {
         const leaf = readFixturePem("rsa-pkcs1-sha384", "leaf.pem");
-        const chain = await validateCertificateChain(buildCertMessageBody([leaf]), "example.com", [], now, crypto);
+        const ca = readFixturePem("rsa-pkcs1-sha384", "ca.pem");
+        const chain = await validateCertificateChain(buildCertMessageBody([leaf]), "example.com", [ca], now, crypto);
         expect(chain.leaf.signatureAlgorithm).toEqual({ kind: "supported", scheme: "rsa_pkcs1_sha384" });
     });
 
     it("rejects a leaf with a SHA-1 signature, naming reason, OID and certificate", async () => {
         const leaf = readFixturePem("sha1", "leaf.pem");
+        const sha1Ca = readFixturePem("sha1", "ca.pem");
         await expect(
-            validateCertificateChain(buildCertMessageBody([leaf]), "example.com", [], now, crypto),
+            validateCertificateChain(buildCertMessageBody([leaf]), "example.com", [sha1Ca], now, crypto),
         ).rejects.toMatchObject({
             kind: "TlsHandshakeError",
             phase: "certificate",
@@ -550,15 +552,18 @@ describe("validateCertificateChain — signature-algorithm policy", () => {
         });
     });
 
-    it("does NOT reject a self-signed SHA-1 root sent alone (hostname check via CN fallback)", async () => {
-        const root = readFixturePem("sha1", "ca.pem");
-        // The fixture CA has CN fixture-ca.example and no SAN — the legacy CN
-        // fallback makes it the hostname-match target here.
-        const chain = await validateCertificateChain(
-            buildCertMessageBody([root]), "fixture-ca.example", [], now, crypto,
-        );
-        // The chain carries the server-sent list; a lone self-signed root is the leaf.
-        expect(chain.leaf.selfSigned).toBe(true);
+    it("rejects a self-signed SHA-1 leaf sent alone with the typed self-signed reason (the sweep never fires)", async () => {
+        const root = readFixturePem("pinned-sha1", "cert.pem");
+        const unrelatedCa = readFixturePem("unrelated-ca", "ca.pem");
+        // The sweep exempts self-signed certificates, so the rejection is the
+        // default mode's self-signed guard, not a signature-policy error.
+        await expect(
+            validateCertificateChain(
+                buildCertMessageBody([root]), "example.com", [unrelatedCa], now, crypto,
+            ),
+        ).rejects.toMatchObject({
+            cause: { message: expect.stringMatching(/self-signed and not a trust anchor/) },
+        });
     });
 
     it("rejects a non-self-signed intermediate with a SHA-1 signature", async () => {
@@ -576,7 +581,7 @@ describe("validateCertificateChain — signature-algorithm policy", () => {
         });
         await expect(
             validateCertificateChain(
-                buildCertMessageBody([leaf, intermediate, root]), "example.com", [], now, crypto,
+                buildCertMessageBody([leaf, intermediate, root]), "example.com", [root], now, crypto,
             ),
         ).rejects.toMatchObject({
             cause: { message: expect.stringMatching(/index 1.*sha1.*1\.2\.840\.113549\.1\.1\.5/) },
@@ -591,8 +596,9 @@ describe("validateCertificateChain — signature-algorithm policy", () => {
             sigAlg: rsaAlg("1.2.3.4.5", wrapNull()),
             sans: ["example.com"],
         });
+        const anchor = handCert({ subjectCn: "unknown-oid-ca", sigAlg: rsaAlg(OID_ECDSA_SHA256, wrapNull()) });
         await expect(
-            validateCertificateChain(buildCertMessageBody([leaf]), "example.com", [], now, crypto),
+            validateCertificateChain(buildCertMessageBody([leaf]), "example.com", [anchor], now, crypto),
         ).rejects.toMatchObject({
             cause: { message: expect.stringMatching(/index 0.*unknown.*1\.2\.3\.4\.5/) },
         });
@@ -616,8 +622,9 @@ describe("validateCertificateChain — signature-algorithm policy", () => {
 
     it("keeps the hostname check first (mismatched hostname wins over SHA-1 policy)", async () => {
         const leaf = readFixturePem("sha1", "leaf.pem");
+        const sha1Ca = readFixturePem("sha1", "ca.pem");
         await expect(
-            validateCertificateChain(buildCertMessageBody([leaf]), "other.example", [], now, crypto),
+            validateCertificateChain(buildCertMessageBody([leaf]), "other.example", [sha1Ca], now, crypto),
         ).rejects.toMatchObject({
             cause: { message: expect.stringMatching(/hostname "other\.example" does not match/) },
         });
@@ -726,6 +733,7 @@ describe("connectTls — handshake with non-default certificate signature algori
                 transport: new SimTransport(sim),
                 serverName: "example.com",
                 profile: E2E_PROFILE,
+                trustAnchors: [readFixturePem(c.pair, "ca.pem")],
                 events: createMockEventProvider(),
                 crypto,
             });
@@ -755,6 +763,7 @@ describe("connectTls — handshake with non-default certificate signature algori
             transport: new SimTransport(sim),
             serverName: "example.com",
             profile: E2E_PROFILE,
+            trustAnchors: [readFixturePem("rsa-pkcs1-sha384", "ca.pem")],
             events: createMockEventProvider(),
             crypto,
         }).then(
@@ -780,6 +789,7 @@ describe("connectTls — handshake with non-default certificate signature algori
                 transport: new SimTransport(sim),
                 serverName: "example.com",
                 profile: E2E_PROFILE,
+                trustAnchors: [readFixturePem("sha1", "ca.pem")],
                 events: createMockEventProvider(),
                 crypto,
             }),

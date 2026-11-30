@@ -89,7 +89,14 @@ function makeSelfSignedCert(commonName: string): Uint8Array {
     const sigAlg = derSequence(derOid("1.2.840.10045.4.3.2"), derNull());
     const validity = derSequence(derGeneralizedTime("20240101000000Z"), derGeneralizedTime("20340101000000Z"));
     const serial = derInteger(new Uint8Array([0x01]));
-    const tbs = derSequence(concatBytes(serial, sigAlg, name, validity, name, spki));
+    // subjectAltName (2.5.29.17) carrying the same name as a dNSName — the
+    // Chromium-parity hostname matcher (the default mode's matcher) reads SAN
+    // dNSNames only; a CN-only synthetic leaf would fail every verifying mode.
+    const sanExtension = derTagged(0xa3, derSequence(derSequence(
+        derOid("2.5.29.17"),
+        derTagged(0x04, derSequence(derTagged(0x82, new TextEncoder().encode(commonName)))),
+    )));
+    const tbs = derSequence(concatBytes(serial, sigAlg, name, validity, name, spki, sanExtension));
 
     const signer = createSign("SHA256");
     signer.update(Buffer.from(tbs));
@@ -307,7 +314,7 @@ describe("parseCertificateMessage", () => {
         const body = buildCertMessageBody([der]);
         const chain = parseCertificateMessage(body);
         expect(chain.intermediates).toHaveLength(0);
-        expect(chain.leaf.commonName).toBe("example.com");
+        expect(chain.leaf.sanNames?.dnsNames).toEqual(["example.com"]);
     });
 
     it("keeps every non-leaf entry in wire order (no root forcing)", () => {
@@ -316,13 +323,13 @@ describe("parseCertificateMessage", () => {
         const root = makeSelfSignedCert("root.example.com");
         const body = buildCertMessageBody([leaf, inter, root]);
         const chain = parseCertificateMessage(body);
-        expect(chain.leaf.commonName).toBe("leaf.example.com");
+        expect(chain.leaf.sanNames?.dnsNames).toEqual(["leaf.example.com"]);
         // The chain carries the SERVER-SENT list verbatim: whether the last
         // entry is a root is a path-building decision, not a parse decision —
         // so both trailing entries land in intermediates, in wire order.
         expect(chain.intermediates).toHaveLength(2);
-        expect(chain.intermediates[0]!.commonName).toBe("intermediate.example.com");
-        expect(chain.intermediates[1]!.commonName).toBe("root.example.com");
+        expect(chain.intermediates[0]!.sanNames?.dnsNames).toEqual(["intermediate.example.com"]);
+        expect(chain.intermediates[1]!.sanNames?.dnsNames).toEqual(["root.example.com"]);
     });
 
     it("throws when the certificate_list is empty", () => {
@@ -399,21 +406,21 @@ describe("parseCertificateMessage", () => {
 });
 
 describe("validateCertificateChain", () => {
-    it("passes hostname validation and returns the chain when the CN matches", async () => {
+    it("passes hostname validation and returns the chain in the anchored default mode", async () => {
         const der = makeSelfSignedCert("example.com");
         const body = buildCertMessageBody([der]);
-        const chain = await validateCertificateChain(body, "example.com", [], 1_700_000_000, crypto);
-        expect(chain.leaf.commonName).toBe("example.com");
+        const chain = await validateCertificateChain(body, "example.com", [der], 1_800_000_000, crypto);
+        expect(chain.leaf.sanNames?.dnsNames).toEqual(["example.com"]);
     });
 
     it("throws when the server name does not match the leaf CN", async () => {
         const der = makeSelfSignedCert("example.com");
         const body = buildCertMessageBody([der]);
         await expect(
-            validateCertificateChain(body, "evil.com", [], 1_700_000_000, crypto),
+            validateCertificateChain(body, "evil.com", [der], 1_700_000_000, crypto),
         ).rejects.toThrow(TlsHandshakeError);
         try {
-            await validateCertificateChain(body, "evil.com", [], 1_700_000_000, crypto);
+            await validateCertificateChain(body, "evil.com", [der], 1_700_000_000, crypto);
         } catch (e) {
             expect((e as TlsHandshakeError).cause?.message).toMatch(/does not match/);
         }
@@ -426,7 +433,7 @@ describe("validateCertificateChain", () => {
         const body = buildCertMessageBody([der]);
         // now must fall inside the cert's validity window (2024..2034).
         const chain = await validateCertificateChain(body, "example.com", [der], 1_800_000_000, crypto);
-        expect(chain.leaf.commonName).toBe("example.com");
+        expect(chain.leaf.sanNames?.dnsNames).toEqual(["example.com"]);
     });
 
     it("fails chain verification when the leaf is not anchored by a trust anchor", async () => {

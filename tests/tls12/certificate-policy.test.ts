@@ -213,26 +213,29 @@ describe("certificate-verification modes over TLS 1.2 (loopback node:tls)", () =
         }
     }, 20_000);
 
-    it("absent mode over TLS 1.2 is unchanged: hostname-only without anchors, anchored path validation with them", async () => {
-        // Without anchors: hostname + sweep only — an expired leaf still opens.
+    it("absent mode over TLS 1.2 verifies: an expired leaf rejects with its CA as anchor, an unanchored chain rejects", async () => {
+        // The default (chrome) policy over TLS 1.2 enforces validity: the
+        // expired leaf fails with the typed reason even when its own CA is the
+        // anchor.
         const expiredServer = await startTls12Server("live-expired", "leaf.pem", "leaf-key.pem");
         const expiredTransport = await dial(expiredServer.port);
         try {
-            const conn = await connectTls({
-                transport: expiredTransport,
-                crypto,
-                serverName: "example.com",
-                profile: tls12Profile(true),
-                handshakeTimeoutMs: 15_000,
-                events: createMockEventProvider(),
-            });
-            expect(conn.state.state).toBe("open");
-            await conn.close();
+            await expect(
+                connectTls({
+                    transport: expiredTransport,
+                    crypto,
+                    serverName: "example.com",
+                    profile: tls12Profile(true),
+                    handshakeTimeoutMs: 15_000,
+                    trustAnchors: [pemToDer(readFixture("live-expired", "ca.pem"))],
+                    events: createMockEventProvider(),
+                }),
+            ).rejects.toMatchObject({ reason: "expired" });
         } finally {
             await expiredTransport.close();
             await expiredServer.close();
         }
-        // With anchors: path validation runs — the unanchored chain fails.
+        // An unanchored chain still fails path validation.
         const goodServer = await startTls12Server("weak-rsa-1024", "leaf.pem", "leaf-key.pem");
         const goodTransport = await dial(goodServer.port);
         try {

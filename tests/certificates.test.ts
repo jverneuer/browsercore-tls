@@ -38,7 +38,7 @@ const readFixturePem = (pair: string, file: string): Uint8Array =>
  * leaf. We hand-roll the ASN.1 here (it's test-only scaffolding) so we control
  * the exact bytes parseCertificate must decode.
  */
-function encodeTbsCertificate(publicKeyDer: Uint8Array, commonName: string): {
+function encodeTbsCertificate(publicKeyDer: Uint8Array, commonName: string, sans: readonly string[] = []): {
     tbs: Uint8Array;
     tbsBytes: Uint8Array;
 } {
@@ -66,6 +66,16 @@ function encodeTbsCertificate(publicKeyDer: Uint8Array, commonName: string): {
     // gave us — but node's SPKI is itself a SEQUENCE, so we just embed it.
     const spki = publicKeyDer;
 
+    // Optional [3] extensions carrying a subjectAltName dNSName per entry —
+    // the Chromium-parity matcher (the default verification mode's matcher)
+    // reads SAN dNSNames only, so verifying-mode tests need the SAN.
+    const extensions = sans.length > 0
+        ? wrapTag(0xa3, wrapSequence(...sans.map((san) => wrapSequenceOf(
+            wrapOid("2.5.29.17"),
+            wrapTag(0x04, wrapSequence(wrapTag(0x82, encoder.encode(san)))),
+        ))))
+        : new Uint8Array(0);
+
     // Assemble the TBSCertificate fields in order (version omitted = v1 default).
     const tbsBody = concatBytes(
         serial,
@@ -74,6 +84,7 @@ function encodeTbsCertificate(publicKeyDer: Uint8Array, commonName: string): {
         validity,
         subject,
         spki,
+        ...[extensions],
     );
     const tbs = wrapSequence(tbsBody);
     return { tbs, tbsBytes: tbs };
@@ -175,7 +186,7 @@ function concatBytes(...chunks: Uint8Array[]): Uint8Array {
 }
 
 /** Generate a self-signed ECDSA P-256 certificate DER for the given commonName. */
-function makeSelfSignedCert(commonName: string): { der: Uint8Array; pem: string } {
+function makeSelfSignedCert(commonName: string, sans: readonly string[] = []): { der: Uint8Array; pem: string } {
     const { publicKey, privateKey } = generateKeyPairSync("ec", {
         namedCurve: "P-256",
         publicKeyEncoding: { type: "spki", format: "der" },
@@ -183,7 +194,7 @@ function makeSelfSignedCert(commonName: string): { der: Uint8Array; pem: string 
     });
 
     const publicKeyDer = new Uint8Array(publicKey);
-    const { tbsBytes } = encodeTbsCertificate(publicKeyDer, commonName);
+    const { tbsBytes } = encodeTbsCertificate(publicKeyDer, commonName, sans);
 
     // Sign the TBSCertificate with ECDSA-SHA256 (DER-encoded signature).
     const signer = createSign("SHA256");
@@ -320,7 +331,7 @@ describe("validateHostname", () => {
 
 describe("verifyChain", () => {
     it("verifies a self-signed certificate against its own SPKI as trust anchor", async () => {
-        const { der } = makeSelfSignedCert("example.com");
+        const { der } = makeSelfSignedCert("example.com", ["example.com"]);
         const leaf = parseCertificateDetails(der);
         const chain: CertificateChain = { leaf, intermediates: [] };
         // A trust anchor is a parsed certificate (the full ParsedCertificate
@@ -341,7 +352,7 @@ describe("verifyChain", () => {
     });
 
     it("rejects an expired certificate with reason expired", async () => {
-        const { der } = makeSelfSignedCert("example.com");
+        const { der } = makeSelfSignedCert("example.com", ["example.com"]);
         const leaf = parseCertificateDetails(der);
         const chain: CertificateChain = { leaf, intermediates: [] };
         const anchor: TrustAnchor = parseCertificateDetails(der);
@@ -357,8 +368,10 @@ describe("verifyChain", () => {
     });
 
     it("rejects with no-issuer when the only anchor has a different subject DN", async () => {
-        const { der } = makeSelfSignedCert("example.com");
-        const leaf = parseCertificateDetails(der);
+        // A NON-self-signed leaf (the fixture leaf's issuer is its fixture CA):
+        // the default mode's self-signed guard must not shadow the path
+        // builder's verdict here.
+        const leaf = parseCertificateDetails(readFixturePem("rsa-pkcs1-sha256", "leaf.pem"));
         const chain: CertificateChain = { leaf, intermediates: [] };
         // An anchor for an unrelated DN: the leaf's issuer DN matches nothing,
         // so path building reports no-issuer naming the certificate.
@@ -389,12 +402,13 @@ describe("verifyChain", () => {
         });
     });
 
-    it("rejects a self-signed leaf that only shares the anchor's subject DN with no-issuer", async () => {
+    it("rejects a self-signed leaf that only shares the anchor's subject DN (the collision does not anchor)", async () => {
         // The pinned identity match needs DN AND SPKI bytes: a same-DN
-        // different-key anchor is a name collision. The only legitimate
-        // issuer of a self-signed certificate is itself, and it is not the
-        // anchor — so the failure is no-issuer, not bad-signature.
-        const good = makeSelfSignedCert("example.com");
+        // different-key anchor is a name collision. The leaf is self-signed and
+        // NOT pinned, so the default mode's self-signed guard rejects before
+        // path building (the builder-level no-issuer for a collision stays
+        // pinned in certificate-path.test.ts's decoy test).
+        const good = makeSelfSignedCert("example.com", ["example.com"]);
         const decoy = makeSelfSignedCert("example.com");
         const leaf = parseCertificateDetails(good.der);
         const chain: CertificateChain = { leaf, intermediates: [] };
@@ -402,8 +416,8 @@ describe("verifyChain", () => {
         await expect(
             verifyChain(chain, [anchor], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),
         ).rejects.toMatchObject({
-            reason: "no-issuer",
-            cause: { message: expect.stringMatching(/no issuer found for certificate at index 0/) },
+            reason: "self-signed",
+            cause: { message: expect.stringMatching(/self-signed and not a trust anchor/) },
         });
     });
 
@@ -445,7 +459,7 @@ describe("verifyChain", () => {
     });
 
     it("rejects an empty anchor list with the typed no-anchors error (hostname matching)", async () => {
-        const { der } = makeSelfSignedCert("example.com");
+        const { der } = makeSelfSignedCert("example.com", ["example.com"]);
         const chain: CertificateChain = { leaf: parseCertificateDetails(der), intermediates: [] };
         await expect(
             verifyChain(chain, [], "example.com", Math.floor(Date.UTC(2025, 0, 1) / 1000), crypto),

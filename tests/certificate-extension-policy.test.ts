@@ -27,7 +27,8 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createSign, generateKeyPairSync } from "node:crypto";
-import { validateCertificateChain } from "../src/connection/handshake-messages.js";
+import { validateCertificateChain, validateCertificateChainForPolicy } from "../src/connection/handshake-messages.js";
+import { resolveCertificatePolicy } from "../src/certificates/certificate-policy.js";
 import { parseCertificateDetails } from "../src/certificates/certificates.js";
 import { parseExtensionsBlock, parseExtendedKeyUsage } from "../src/certificates/cert-extensions.js";
 import {
@@ -666,13 +667,20 @@ function encodeTbs(
     issuerName: Uint8Array,
     spki: Uint8Array,
     extensionElements: Uint8Array[],
+    sans: readonly string[] = [],
 ): Uint8Array {
     const sigAlg = wrapSequenceOf(wrapOid("1.2.840.10045.4.3.2"), wrapNull());
     const validity = wrapSequenceOf(
         wrapGeneralizedTime("20240101000000Z"),
         wrapGeneralizedTime("21240101000000Z"),
     );
-    const extensionsWrapper = wrapTag(0xa3, wrapSequence(concatBytes(...extensionElements)));
+    // Optional SAN dNSName per entry — the default mode's Chromium-parity
+    // matcher reads SAN dNSNames only.
+    const sanElements = sans.map((san) => extWith(
+        "2.5.29.17",
+        wrapSequence(wrapTag(0x82, new TextEncoder().encode(san))),
+    ));
+    const extensionsWrapper = wrapTag(0xa3, wrapSequence(concatBytes(...extensionElements, ...sanElements)));
     return wrapSequenceOf(
         wrapTag(0xa0, wrapInteger(new Uint8Array([0x02]))), // [0] version v3
         wrapInteger(new Uint8Array([0x01])), // serialNumber
@@ -707,17 +715,17 @@ function makeCaSignedLeafWithExtensions(extensionElements: Uint8Array[]): BuiltC
     const rootDer = encodeCertificate(rootTbs, ecdsaSign(rootKey.pkcs8Pem, rootTbs));
 
     const leafKey = ecdsaKey();
-    const leafTbs = encodeTbs("example.com", rootName, leafKey.spki, extensionElements);
+    const leafTbs = encodeTbs("example.com", rootName, leafKey.spki, extensionElements, ["example.com"]);
     const leafDer = encodeCertificate(leafTbs, ecdsaSign(rootKey.pkcs8Pem, leafTbs));
     return { rootDer, leafDer };
 }
 
 /** A single SELF-SIGNED certificate carrying exactly `extensionElements` —
  * the pinned-anchor-exemption material (identity match requires self-signed). */
-function makeSelfSignedWithExtensions(extensionElements: Uint8Array[]): Uint8Array {
+function makeSelfSignedWithExtensions(extensionElements: Uint8Array[], sans: readonly string[] = []): Uint8Array {
     const key = ecdsaKey();
     const name = encodeName("extension-policy-test-self.example");
-    const tbs = encodeTbs("extension-policy-test-self.example", name, key.spki, extensionElements);
+    const tbs = encodeTbs("extension-policy-test-self.example", name, key.spki, extensionElements, sans);
     return encodeCertificate(tbs, ecdsaSign(key.pkcs8Pem, tbs));
 }
 
@@ -740,13 +748,17 @@ describe("the trust anchor is exempt (Chrome checks no extensions on a trust anc
     });
 
     it("accepts a PINNED certificate carrying an unknown critical extension (the anchor IS the chain)", async () => {
-        // The same critical-extension root, sent as the WHOLE chain and used as
-        // its own anchor: the pinned identity match ends the path, and the
-        // anchor position is exempt.
-        const root = fixtureDer("anchor-critical", "ca.pem");
+        // The critical-extension certificate, sent as the WHOLE chain and used
+        // as its own anchor: the pinned identity match ends the path, and the
+        // anchor position is exempt. Built in-test so the certificate carries a
+        // SAN (the default mode's matcher reads SAN dNSNames only).
+        const root = makeSelfSignedWithExtensions(
+            [extWith(UNKNOWN_CRIT_OID, wrapSequence(wrapOid("1.2.3.4.5.6.7.8")), true)],
+            ["extension-policy-test-self.example"],
+        );
         const chain = await validateCertificateChain(
             buildCertMessageBody([root]),
-            "anchor-critical-root.example", // CN fallback: the root has no SAN
+            "extension-policy-test-self.example",
             [root],
             NOW,
             crypto,
@@ -774,25 +786,29 @@ describe("the trust anchor is exempt (Chrome checks no extensions on a trust anc
 });
 
 describe("hostname-only mode is unchanged (no trust anchors — no chain validation at all)", () => {
-    it("accepts a leaf with an unknown critical extension when NO anchors are supplied", async () => {
-        const chain = await validateCertificateChain(
+    it("skips the extension policy in none mode (nothing is validated)", async () => {
+        // "none" performs no checks at all: the critical extension is PARSED
+        // (it rides the parsed chain) but the extension policy never runs.
+        const nonePolicy = resolveCertificatePolicy({ certificateVerification: "none" });
+        const chain = await validateCertificateChainForPolicy(
             buildCertMessageBody([fixtureDer("unknown-critical", "leaf.pem")]),
             "example.com",
-            [], // hostname-only: validateHostname + the signature-algorithm sweep run, nothing else
+            nonePolicy,
             NOW,
             crypto,
         );
         expect(chain.leaf.extensions.some((ext) => ext.oid === UNKNOWN_CRIT_OID && ext.critical)).toBe(true);
     });
 
-    it("accepts a chain with an unknown critical extension on every entry when NO anchors are supplied", async () => {
-        const chain = await validateCertificateChain(
+    it("skips the extension policy in none mode for a chain with the extension on every entry", async () => {
+        const nonePolicy = resolveCertificatePolicy({ certificateVerification: "none" });
+        const chain = await validateCertificateChainForPolicy(
             buildCertMessageBody([
                 fixtureDer("unknown-critical", "leaf-under-int.pem"),
                 fixtureDer("unknown-critical", "intermediate.pem"),
             ]),
             "example.com",
-            [],
+            nonePolicy,
             NOW,
             crypto,
         );

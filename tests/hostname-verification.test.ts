@@ -230,16 +230,18 @@ describe("end-to-end through the mode pipeline (real SAN parsing)", () => {
     it("a CN-only leaf: rejected by default, accepted with allowCommonNameFallback", async () => {
         expect(await e2e("cn-only", "leaf.pem", "example.com")).toBe(false);
         expect(await e2e("cn-only", "leaf.pem", "example.com", { allowCommonNameFallback: true })).toBe(true);
-        // the LEGACY mode (absent) still matches the CN — the transition default
-        const legacyPolicy = resolveCertificatePolicy({});
-        const legacyChain = await validateCertificateChainForPolicy(
-            certMessageBody([fixtureDer("cn-only", "leaf.pem")]),
-            "example.com",
-            legacyPolicy,
-            NOW,
-            crypto,
-        );
-        expect(legacyChain.leaf.commonName).toBe("example.com");
+        // The default (absent mode) resolves to the same chrome policy: the
+        // CN-only leaf fails hostname matching there too.
+        const defaultPolicy = resolveCertificatePolicy({ trustAnchors: [fixtureDer("cn-only", "ca.pem")] });
+        await expect(
+            validateCertificateChainForPolicy(
+                certMessageBody([fixtureDer("cn-only", "leaf.pem")]),
+                "example.com",
+                defaultPolicy,
+                NOW,
+                crypto,
+            ),
+        ).rejects.toMatchObject({ reason: "hostname-mismatch" });
     });
 
     it("an email-only SAN leaf: rejected by default (no dNSName/iPAddress, no fallback), accepted via the leniency", async () => {
