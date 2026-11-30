@@ -242,9 +242,12 @@ export const systemClock: Clock = {
  *   the same defaults, each sub-policy overridable through
  *   {@link CertificatePolicy}. Requires non-empty anchors.
  *
- * When the option is ABSENT the connection verifies exactly as it always has:
- * hostname + signature-algorithm sweep always, anchored path validation only
- * when legacy `trustAnchors` are supplied.
+ * The DEFAULT (option ABSENT) is Chrome-style verification — exactly the
+ * `"chrome"` policy over `trustAnchors`. Verification needs anchors: with no
+ * anchors anywhere the connection fails with a typed `TlsOptionsError`
+ * BEFORE any I/O. This package never resolves a platform root store itself —
+ * the caller supplies whatever store its runtime offers. `"none"` and
+ * `"custom"` are the ways to disable or loosen verification.
  */
 export type CertificateVerificationMode = "none" | "chrome" | "custom";
 
@@ -314,21 +317,22 @@ export interface TlsOptions {
     /** Connect + handshake timeout in milliseconds. Default 10_000. */
     readonly handshakeTimeoutMs?: number;
     /**
-     * LEGACY trust anchors (raw DER) — kept working. Relationship to the
-     * modes: `certificateVerification` absent → non-empty anchors reproduce
-     * today's anchored path validation, empty/absent anchors reproduce
-     * hostname-only verification. `"chrome"`/`"custom"` → these anchors ARE
-     * the store verification runs against (the custom-mode fallback when
-     * `certificatePolicy.trustAnchors` is not set). Setting these AND
-     * `certificatePolicy.trustAnchors` is a typed error. This package never
-     * resolves a platform root store itself — the caller supplies whatever
-     * store its runtime offers.
+     * Trust anchors (raw DER) — the store verification runs against. In the
+     * default and `"chrome"` modes these anchors ARE the store (required
+     * there: with no anchors anywhere the connection fails with a typed
+     * `TlsOptionsError` before any I/O); in `"custom"` mode they are the
+     * fallback when `certificatePolicy.trustAnchors` is not set. Setting
+     * these AND `certificatePolicy.trustAnchors` is a typed error. This
+     * package never resolves a platform root store itself — the caller
+     * supplies whatever store its runtime offers.
      */
     readonly trustAnchors?: readonly Uint8Array[];
     /**
-     * The certificate-authentication big switch. Absent = today's behaviour
-     * (transition default). Explicit `"chrome"`/`"custom"` require anchors;
-     * conflicting options are rejected with a typed error before any I/O.
+     * The certificate-authentication big switch. The DEFAULT (absent) is
+     * Chrome-style verification — exactly the `"chrome"` policy over
+     * {@link trustAnchors}, which are required there. Explicit
+     * `"chrome"`/`"custom"` require anchors; conflicting options are rejected
+     * with a typed error before any I/O.
      */
     readonly certificateVerification?: CertificateVerificationMode;
     /**

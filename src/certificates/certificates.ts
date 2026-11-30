@@ -28,8 +28,8 @@
 import type { Certificate, CryptoProvider } from "@browsercore/contracts";
 import { TlsHandshakeError, TlsMalformedExtensionError, TlsCertificateError, TlsLeafKeyUsageError, ensureTlsError, type CertificateFailureReason } from "../errors.js";
 import { constantTimeEqual } from "../utils.js";
-import { validateHostname, validateHostnameChrome } from "./hostname.js";
-import type { ResolvedCertificatePolicy } from "./certificate-policy.js";
+import { validateHostnameChrome } from "./hostname.js";
+import { chromeCertificatePolicy, type ResolvedCertificatePolicy } from "./certificate-policy.js";
 import {
     parseTime,
     peekTag,
@@ -88,7 +88,7 @@ export type { Certificate };
 // part of the public parsed-certificate shape.
 export type { CertificateChain, CertificateExtension, CertificatePath, CertificatePathFailureReason, ParsedCertificate, TrustAnchor } from "./certificate-path.js";
 export { buildCertificatePath, MAX_PATH_INTERMEDIATES, type CertificatePathPolicy, findPinnedAnchor } from "./certificate-path.js";
-export { resolveCertificatePolicy, legacyCertificatePolicy, type ResolvedCertificatePolicy, type ResolvedCertificateMode } from "./certificate-policy.js";
+export { resolveCertificatePolicy, chromeCertificatePolicy, type ResolvedCertificatePolicy } from "./certificate-policy.js";
 export { validateHostnameChrome, parseIpLiteral, classifyIpHost, type IpHostClassification, type HostnameMatchOptions } from "./hostname.js";
 export { analyzeSpkiKeyStrength, spkiKeyAcceptable, type SpkiKeyStrength } from "./spki.js";
 
@@ -426,17 +426,17 @@ export { validateHostname, matchDnsName } from "./hostname.js";
  *
  * Failures are typed: {@link TlsCertificateError} carries a discriminated
  * `reason` ("no-anchors", "no-issuer", "bad-signature", "expired",
- * "not-yet-valid", "not-a-ca", "missing-key-cert-sign", "path-too-long" and —
- * for the chrome/custom modes — "hostname-mismatch", "weak-signature",
- * "weak-key", "missing-digital-signature", "self-signed", "untrusted-root").
+ * "not-yet-valid", "not-a-ca", "missing-key-cert-sign", "path-too-long",
+ * "hostname-mismatch", "weak-signature", "weak-key",
+ * "missing-digital-signature", "self-signed", "untrusted-root").
  *
- * `policy` (a resolved chrome/custom verification policy) switches on the
- * mode extras: the Chromium-parity hostname matcher, the SHA-1 leniency flag,
+ * `policy` (a resolved chrome/custom verification policy) supplies the
+ * sub-policy: the Chromium-parity hostname matcher, the SHA-1 leniency flag,
  * the leaf digitalSignature requirement, the self-signed/untrusted-root
  * leniency flags and classification, and the path-builder policy extras (key
  * strength, validity tolerance, enforcement toggles, intermediate cap).
- * Omitted = the legacy behaviour: the RFC 6125 matcher with CommonName
- * fallback, no key-strength check, strict validity, no classification.
+ * Omitted = the DEFAULT policy (the chrome resolution — the same sub-policy
+ * an absent `certificateVerification` resolves to).
  *
  * Signature verification is delegated to @browsercore/crypto.
  */
@@ -454,26 +454,25 @@ export function verifyChain(
     // promise so callers can await uniformly; the original TlsHandshakeError is
     // propagated as-is (not re-wrapped) so its type reaches the caller.
     try {
+        // Omitted policy = the DEFAULT (the chrome resolution — the same
+        // sub-policy an absent `certificateVerification` resolves to; the
+        // anchors field of the default is unused here, the parsed anchors
+        // parameter is authoritative).
+        const resolved = policy ?? chromeCertificatePolicy([]);
         // The anchor list the leniency flags may extend (self-signed leaf /
         // server-sent self-signed root as candidate anchors); never the
         // caller's array itself.
         let effectiveAnchors = trustAnchors;
         // 1. Hostname validation against the leaf — FIRST: it is the cheap,
         //    always-applicable check and names the failure the caller cares
-        //    about most. chrome/custom use the Chromium-parity matcher; the
-        //    legacy path keeps the RFC 6125 matcher, its CommonName fallback
-        //    driven by the resolved policy's flag (always true there). The
-        //    leaf's iPAddress SAN octets ride along on both paths: an
-        //    IP-literal host is matched per Chromium's rule in every
-        //    verifying mode (#114).
-        const isMode = policy !== undefined && (policy.mode === "chrome" || policy.mode === "custom");
-        if (policy === undefined || !isMode || policy.verifyHostname) {
-            const matched = isMode
-                ? validateHostnameChrome(chain.leaf, hostname, {
-                    ipAddresses: chain.leaf.sanNames?.ipAddresses,
-                    allowCommonNameFallback: policy?.allowCommonNameFallback ?? false,
-                })
-                : validateHostname(chain.leaf, hostname, policy?.allowCommonNameFallback ?? true, chain.leaf.sanNames?.ipAddresses);
+        //    about most. The Chromium-parity matcher runs in every verifying
+        //    policy. The leaf's iPAddress SAN octets ride along: an
+        //    IP-literal host is matched per Chromium's rule (#114).
+        if (resolved.verifyHostname) {
+            const matched = validateHostnameChrome(chain.leaf, hostname, {
+                ipAddresses: chain.leaf.sanNames?.ipAddresses,
+                allowCommonNameFallback: resolved.allowCommonNameFallback,
+            });
             if (!matched) {
                 throw new TlsCertificateError(
                     "hostname-mismatch",
@@ -510,7 +509,7 @@ export function verifyChain(
                 // SHA-1); MD5 and non-conforming parameters stay rejected —
                 // Chromium's DigestPolicy::kStrong rejects SHA-1 and MD5 is
                 // never acceptable (simple_path_builder_delegate.cc:82-83).
-                if (policy?.allowSha1Signatures === true && algorithm.reason === "sha1") {
+                if (resolved.allowSha1Signatures === true && algorithm.reason === "sha1") {
                     continue;
                 }
                 throw new TlsCertificateError(
@@ -520,56 +519,54 @@ export function verifyChain(
             }
         }
 
-        if (isMode) {
-            // 3b. Leaf keyUsage digitalSignature — TLS 1.3 ONLY (BoringSSL
-            //     enforces it in the TLS 1.3 certificate handler,
-            //     ssl/tls13_both.cc:206-213 at the pin: "TLS 1.3 always uses
-            //     certificate keys for signing thus the correct keyUsage is
-            //     enforced"; the TLS 1.2 certificate path has no such check,
-            //     and Chromium's verifier is version-agnostic for everything
-            //     else). A MISSING keyUsage extension is unrestricted
-            //     (RFC 5280) and accepted — only present-without-the-bit
-            //     rejects.
-            const leafKeyUsageEnforced = handshakeVersion !== "tls12";
-            if (leafKeyUsageEnforced && chain.leaf.keyUsagePresent && !chain.leaf.keyUsageDigitalSignature) {
-                // Typed alert: BoringSSL sends fatal illegal_parameter (47) for
-                // this fault (ssl/tls13_both.cc:206-213 at the pin), not the
-                // default bad_certificate for certificate-phase failures.
-                throw new TlsLeafKeyUsageError(
-                    `leaf certificate (issuer DN "${chain.leaf.issuer}") carries a keyUsage extension ` +
-                        "without the digitalSignature bit: TLS 1.3 uses certificate keys for signing",
+        // 3b. Leaf keyUsage digitalSignature — TLS 1.3 ONLY (BoringSSL
+        //     enforces it in the TLS 1.3 certificate handler,
+        //     ssl/tls13_both.cc:206-213 at the pin: "TLS 1.3 always uses
+        //     certificate keys for signing thus the correct keyUsage is
+        //     enforced"; the TLS 1.2 certificate path has no such check,
+        //     and Chromium's verifier is version-agnostic for everything
+        //     else). A MISSING keyUsage extension is unrestricted
+        //     (RFC 5280) and accepted — only present-without-the-bit
+        //     rejects.
+        const leafKeyUsageEnforced = handshakeVersion !== "tls12";
+        if (leafKeyUsageEnforced && chain.leaf.keyUsagePresent && !chain.leaf.keyUsageDigitalSignature) {
+            // Typed alert: BoringSSL sends fatal illegal_parameter (47) for
+            // this fault (ssl/tls13_both.cc:206-213 at the pin), not the
+            // default bad_certificate for certificate-phase failures.
+            throw new TlsLeafKeyUsageError(
+                `leaf certificate (issuer DN "${chain.leaf.issuer}") carries a keyUsage extension ` +
+                    "without the digitalSignature bit: TLS 1.3 uses certificate keys for signing",
+            );
+        }
+
+        // 3c. Self-signed leaf (classification + leniency): a self-signed
+        //     leaf that is not a pinned anchor is trusted by nobody —
+        //     reject with the dedicated reason unless the explicit
+        //     leniency flag accepts it (then the leaf itself becomes the
+        //     pinned anchor, and the single-certificate path still runs
+        //     every path check against it).
+        const leafPinned = findPinnedAnchor(chain.leaf, effectiveAnchors);
+        if (leafPinned === undefined && chain.leaf.selfSigned) {
+            if (!resolved.allowSelfSigned) {
+                throw new TlsCertificateError(
+                    "self-signed",
+                    `leaf certificate (issuer DN "${chain.leaf.issuer}") is self-signed and not a ` +
+                        "trust anchor: nothing vouches for it",
                 );
             }
+            effectiveAnchors = [...effectiveAnchors, chain.leaf];
+        }
 
-            // 3c. Self-signed leaf (classification + leniency): a self-signed
-            //     leaf that is not a pinned anchor is trusted by nobody —
-            //     reject with the dedicated reason unless the explicit
-            //     leniency flag accepts it (then the leaf itself becomes the
-            //     pinned anchor, and the single-certificate path still runs
-            //     every path check against it).
-            const leafPinned = findPinnedAnchor(chain.leaf, effectiveAnchors);
-            if (leafPinned === undefined && chain.leaf.selfSigned) {
-                if (!policy.allowSelfSigned) {
-                    throw new TlsCertificateError(
-                        "self-signed",
-                        `leaf certificate (issuer DN "${chain.leaf.issuer}") is self-signed and not a ` +
-                            "trust anchor: nothing vouches for it",
-                    );
-                }
-                effectiveAnchors = [...effectiveAnchors, chain.leaf];
-            }
-
-            // 3d. allowUntrustedRoot: a server-sent SELF-SIGNED certificate
-            //     (usually the root of a private PKI) becomes a candidate
-            //     anchor, so a chain that terminates in it is accepted — the
-            //     caller explicitly trusted whatever the server presents as
-            //     self-signed. Without the flag such a chain fails with the
-            //     "untrusted-root" reason (classified below).
-            if (policy.allowUntrustedRoot) {
-                const selfSignedSent = sent.filter((cert) => cert.selfSigned);
-                if (selfSignedSent.length > 0) {
-                    effectiveAnchors = [...effectiveAnchors, ...selfSignedSent];
-                }
+        // 3d. allowUntrustedRoot: a server-sent SELF-SIGNED certificate
+        //     (usually the root of a private PKI) becomes a candidate
+        //     anchor, so a chain that terminates in it is accepted — the
+        //     caller explicitly trusted whatever the server presents as
+        //     self-signed. Without the flag such a chain fails with the
+        //     "untrusted-root" reason (classified below).
+        if (resolved.allowUntrustedRoot) {
+            const selfSignedSent = sent.filter((cert) => cert.selfSigned);
+            if (selfSignedSent.length > 0) {
+                effectiveAnchors = [...effectiveAnchors, ...selfSignedSent];
             }
         }
 
@@ -578,34 +575,27 @@ export function verifyChain(
         //    candidate path (validity, CA flags, path length) so backtracking
         //    can skip routes that would fail a check — the returned path is
         //    the first fully valid one, never verify a pair twice.
-        // The builder policy is mapped for EVERY mode (legacy values are the
-        // old behaviour: tolerance 0, cap 8, all toggles on, minimumRsaKeyBits
-        // 0 = the key-strength check disabled — the legacy path has none).
         const built = buildCertificatePath(
             chain,
             effectiveAnchors,
             provider,
             now,
-            policy === undefined
-                ? undefined
-                : {
-                    maxIntermediates: policy.maxIntermediates,
-                    validityToleranceSeconds: policy.validityToleranceSeconds,
-                    minimumRsaKeyBits: policy.minimumRsaKeyBits,
-                    enforceNameConstraints: policy.enforceNameConstraints,
-                    enforceServerAuthEku: policy.enforceServerAuthEku,
-                    enforceCriticalExtensions: policy.enforceCriticalExtensions,
-                    allowSha1Signatures: policy.allowSha1Signatures,
-                },
+            {
+                maxIntermediates: resolved.maxIntermediates,
+                validityToleranceSeconds: resolved.validityToleranceSeconds,
+                minimumRsaKeyBits: resolved.minimumRsaKeyBits,
+                enforceNameConstraints: resolved.enforceNameConstraints,
+                enforceServerAuthEku: resolved.enforceServerAuthEku,
+                enforceCriticalExtensions: resolved.enforceCriticalExtensions,
+                allowSha1Signatures: resolved.allowSha1Signatures,
+            },
         );
         if (built.kind === "unanchored") {
-            // Self-signed/untrusted-root classification (chrome/custom only):
+            // Self-signed/untrusted-root classification:
             // a no-issuer failure whose deepest certificate is self-signed is
             // a chain rooted in an authority the caller never supplied.
             const reason: CertificateFailureReason =
-                isMode
-                && built.reason === "no-issuer"
-                && built.certificate.selfSigned
+                built.reason === "no-issuer" && built.certificate.selfSigned
                     ? "untrusted-root"
                     : built.reason;
             const message = reason === "untrusted-root"
