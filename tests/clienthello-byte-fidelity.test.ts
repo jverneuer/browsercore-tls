@@ -369,6 +369,7 @@ describe("D8: initial ClientHello record carries legacy version 0x0301", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -388,6 +389,7 @@ describe("D8: initial ClientHello record carries legacy version 0x0301", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");

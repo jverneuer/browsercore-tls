@@ -91,6 +91,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -117,6 +118,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -132,6 +134,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.alpnProtocol).toBe("h2");
@@ -157,6 +160,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -206,6 +210,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -229,6 +234,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable("expected the ALPS-without-ALPN handshake to fail");
@@ -254,6 +260,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable("expected the ALPS-with-http/1.1 handshake to fail");
@@ -283,6 +290,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: noAlpsProfile,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable("expected the unsolicited ALPS ack to fail the handshake");
@@ -312,6 +320,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable("expected the double ALPS ack to fail the handshake");
@@ -333,6 +342,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -348,6 +358,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.alpnProtocol).toBeUndefined();
@@ -362,6 +373,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: { ...PROFILE, supportedVersions: [TLS_1_2] },
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(TlsHandshakeError);
@@ -381,6 +393,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: { ...PROFILE, keyShareGroups: ["x448"] },
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(TlsHandshakeError);
@@ -390,6 +403,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: { ...PROFILE, keyShareGroups: ["x448"] },
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
         } catch (e) {
@@ -411,7 +425,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             sim.responses[0] = new Uint8Array([ContentType.APPLICATION_DATA, ...sh.subarray(1)]);
         };
         await expect(
-            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, events: createMockEventProvider() }),
+            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, certificateVerification: "none", events: createMockEventProvider() }),
         ).rejects.toThrow(TlsHandshakeError);
     });
 
@@ -427,7 +441,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             finished[finished.length - 1]! ^= 0xff;
         };
         await expect(
-            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, events: createMockEventProvider() }),
+            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, certificateVerification: "none", events: createMockEventProvider() }),
         ).rejects.toThrow();
     });
 
@@ -439,6 +453,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.peerCertificate).toBeDefined();
@@ -463,6 +478,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -479,6 +495,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -497,6 +514,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: { ...PROFILE, alpnProtocols: ["h2", "http/1.1"] },
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -523,6 +541,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
@@ -537,6 +556,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable("expected a CertificateVerify verification failure");
@@ -564,6 +584,7 @@ describe("connectTls full handshake (runHandshake)", () => {
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             }),
         ).rejects.toThrow(/certificate_verify/);
@@ -590,7 +611,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             sim.responses = [buildAlertRecord(2, 50)];
         };
         await expect(
-            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, events: createMockEventProvider() }),
+            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, certificateVerification: "none", events: createMockEventProvider() }),
         ).rejects.toThrow(/decode_error/);
     });
 
@@ -605,7 +626,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             sim.responses = [buildAlertRecord(1, 40)];
         };
         await expect(
-            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, events: createMockEventProvider() }),
+            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, certificateVerification: "none", events: createMockEventProvider() }),
         ).rejects.toThrow(/handshake_failure/);
     });
 
@@ -621,7 +642,7 @@ describe("connectTls full handshake (runHandshake)", () => {
             sim.responses = [new Uint8Array([ContentType.APPLICATION_DATA, 0x03, 0x03, 0x00, 0x00])];
         };
         await expect(
-            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, events: createMockEventProvider() }),
+            connectTls({ transport, serverName: "example.com", profile: PROFILE, crypto, certificateVerification: "none", events: createMockEventProvider() }),
         ).rejects.toThrow(/expected handshake record/);
     });
 });

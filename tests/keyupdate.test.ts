@@ -79,6 +79,8 @@ async function openConnection(): Promise<{
         crypto,
         serverName: "example.com",
         profile: PROFILE,
+        certificateVerification: "none",
+        certificateVerification: "none",
         events: createMockEventProvider(),
     });
     return { conn, transport, internals: conn as unknown as Internals };
@@ -224,6 +226,7 @@ describe("Error cleanup on handshake failure", () => {
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable("expected handshake to fail");
@@ -242,6 +245,7 @@ describe("Error cleanup on handshake failure", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         }).catch((e) => e);
         expect(error).toBeInstanceOf(TlsHandshakeError);
@@ -263,6 +267,7 @@ describe("Error cleanup on handshake failure", () => {
                 crypto,
                 serverName: "example.com",
                 profile: PROFILE,
+                certificateVerification: "none",
                 events: createMockEventProvider(),
             });
             expect.unreachable("expected handshake to fail");
@@ -300,6 +305,7 @@ describe("sendAlert during handshake", () => {
             crypto,
             serverName: "example.com",
             profile: PROFILE,
+            certificateVerification: "none",
             events: createMockEventProvider(),
         }).catch(() => {
             // Expected.

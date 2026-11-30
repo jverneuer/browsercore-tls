@@ -139,6 +139,7 @@ async function connectClient(port: number, events: EventProvider): Promise<TlsCo
         crypto: createTestCryptoProvider(),
         serverName: "localhost",
         profile: PROFILE,
+        certificateVerification: "none",
         events,
     });
 }
