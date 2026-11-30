@@ -234,7 +234,7 @@ Chromium `140.0.7339.207`).
 
 | Flag | Kind | Default | Effect |
 | --- | --- | --- | --- |
-| `trustAnchors` | anchors | n/a | raw DER root certificates for `"custom"` mode; required there |
+| `trustAnchors` | anchors | none (falls back to `trustAnchors`) | raw DER root certificates for `"custom"` mode; required there |
 | `verifyHostname` | custom-only | `true` | verifies the leaf against `serverName` with the Chromium-parity matcher; `false` skips the check entirely (unsafe) |
 | `allowCommonNameFallback` | leniency | `false` | falls back to the subject CommonName when no SAN dNSName matched, the pre-parity matcher's behaviour, for old internal appliances |
 | `validityToleranceSeconds` | leniency | `0` | tolerates notBefore/notAfter skew by this many seconds, whole path; a non-negative integer. A fractional or non-finite value (NaN, Infinity) would disable the window entirely and is rejected |
