@@ -550,14 +550,15 @@ onto the injected provider under a connection-unique channel, so a
 process-wide provider (e.g. browsersmith's `nodeEventProvider` singleton)
 never cross-delivers `close`/`error` events between connections. Every
 connection ends in the terminal `"closed"` state with exactly one `"close"`
-emission (and at most one `"error"` before it) — local `close()`, the
-transport dying underneath it, a peer `close_notify`, a RECEIVED FATAL
-alert, a record-layer abort, and the handshake budget all included; the
-state lands before the emissions, and the channels detach only after they
-have been delivered. A received WARNING alert surfaces `"error"` only and
-the connection stays open. A closed connection therefore leaves the shared
-provider's listener counts exactly where they were before it connected, and
-listener registrations on a closed connection are no-ops.
+emission (warning alerts may surface `"error"` while the connection stays
+open, so several can precede the end; a terminal failure emits its one
+`"error"` before that single `"close"`): local `close()`, the transport
+dying underneath it, a peer `close_notify`, a received fatal alert, a
+record-layer abort, and the handshake budget all included. The state lands
+before the emissions, and the channels detach only after they have been
+delivered. A closed connection therefore leaves the shared provider's
+listener counts exactly where they were before it connected, and listener
+registrations on a closed connection are no-ops.
 
 ## Architecture
 
