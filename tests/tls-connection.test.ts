@@ -232,32 +232,30 @@ describe("read", () => {
         // close_notify: level=warning(1), description=0.
         writeEncryptedRecord(transport, "AES-128-GCM", SECRETS.server, ContentType.ALERT, new Uint8Array([0x01, 0x00]), 0, crypto);
         transport.readQueue.push(transport.written.pop()!);
-        // read() processes the alert (graceful close -> state "closed"), then
-        // loops to read the next record. Since no more data arrives it parks;
-        // race it to observe the state transition without hanging.
-        await expect(Promise.race([
-            conn.read(),
-            new Promise((_r, reject) => setTimeout(() => reject(new Error("parked")), 50)),
-        ])).rejects.toThrow("parked");
+        // read() processes the alert (graceful close -> state "closed") and
+        // then SETTLES with the terminal rejection — a read never parks on a
+        // connection that cannot carry data again.
+        await expect(conn.read()).rejects.toThrow(/closed by a TLS alert/);
         expect(conn.state.state).toBe("closed");
     });
 
-    it("handles a fatal alert by emitting an error to listeners", async () => {
+    it("handles a fatal alert by emitting error + close and terminalizing", async () => {
         const conn = openConnection();
         const transport = (conn as unknown as { transport: FakeTransport }).transport;
         const errorListener = vi.fn();
+        const closeListener = vi.fn();
         conn.on("error", errorListener);
+        conn.on("close", closeListener);
         // Fatal alert: level=2, description=40 (handshake_failure).
         writeEncryptedRecord(transport, "AES-128-GCM", SECRETS.server, ContentType.ALERT, new Uint8Array([0x02, 40]), 0, crypto);
         transport.readQueue.push(transport.written.pop()!);
-        // The fatal alert emits an error but does NOT close; read() loops waiting
-        // for the next record. Since none arrives it parks forever — race it.
-        await expect(Promise.race([
-            conn.read(),
-            new Promise((_r, reject) => setTimeout(() => reject(new Error("timeout")), 50)),
-        ])).rejects.toThrow("timeout");
+        // A FATAL alert terminalizes: one "error", exactly one "close", state
+        // "closed", and the pending read settles instead of parking forever.
+        await expect(conn.read()).rejects.toThrow(/closed by a TLS alert/);
         expect(errorListener).toHaveBeenCalledTimes(1);
         expect(errorListener.mock.calls[0]![0]).toBeInstanceOf(TlsError);
+        expect(closeListener).toHaveBeenCalledTimes(1);
+        expect(conn.state.state).toBe("closed");
     });
 
     it("ignores post-handshake handshake messages and keeps reading", async () => {

@@ -544,7 +544,21 @@ inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced
 composes (dependency injection, no `node:events` import), the canonical
 `Clock` (see [Time](#time-the-canonical-clock)), and the `TlsHandshakeEngine`
 contract tls satisfies (see
-[TlsHandshakeEngine conformance](#tlshandshakeengine-conformance)).
+[TlsHandshakeEngine conformance](#tlshandshakeengine-conformance)). Event
+delivery is scoped per connection: registrations and emissions are namespaced
+onto the injected provider under a connection-unique channel, so a
+process-wide provider (e.g. browsersmith's `nodeEventProvider` singleton)
+never cross-delivers `close`/`error` events between connections. Every
+connection ends in the terminal `"closed"` state with exactly one `"close"`
+emission (warning alerts may surface `"error"` while the connection stays
+open, so several can precede the end; a terminal failure emits its one
+`"error"` before that single `"close"`): local `close()`, the transport
+dying underneath it, a peer `close_notify`, a received fatal alert, a
+record-layer abort, and the handshake budget all included. The state lands
+before the emissions, and the channels detach only after they have been
+delivered. A closed connection therefore leaves the shared provider's
+listener counts exactly where they were before it connected, and listener
+registrations on a closed connection are no-ops.
 
 ## Architecture
 
