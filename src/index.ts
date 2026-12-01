@@ -32,12 +32,15 @@ export {
     TlsAlertError,
     ensureTlsError,
     AlertDescription,
+    ALERT_DESCRIPTION_NAMES,
+    alertDescriptionLabel,
 } from "./errors.js";
 export type {
     HandshakePhase,
     AlertLevel,
     CertificateFailureReason,
     PskSelectionFailureReason,
+    ReceivedAlert,
 } from "./errors.js";
 
 export {

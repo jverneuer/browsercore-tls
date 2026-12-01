@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { AlertDescription } from "../src/errors.js";
+import { ALERT_DESCRIPTION_NAMES, AlertDescription, alertDescriptionLabel } from "../src/errors.js";
 
 /** The exact key set of AlertDescription — new entries must be pinned here. */
 const EXPECTED_KEYS = [
@@ -126,5 +126,43 @@ describe("AlertDescription — table pinned against BoringSSL ssl3.h/tls1.h (pin
     it("INTERNAL_ERROR is 80", () => {
         // TLS1_AD_INTERNAL_ERROR 80 (include/openssl/tls1.h:37); RFC 8446 §6.2 internal_error(80).
         expect(AlertDescription.INTERNAL_ERROR).toBe(80);
+    });
+});
+
+/**
+ * The received-alert NAME table (RFC 8446 Appendix B.2) pinned by value and by
+ * key set: a diagnostic names a known code instead of rendering "unknown(n)",
+ * and adding/removing an entry without updating the pin fails here.
+ */
+describe("ALERT_DESCRIPTION_NAMES — RFC 8446 Appendix B.2 name table", () => {
+    /** Every wire value in the Appendix B.2 AlertDescription enum. */
+    const EXPECTED_CODES = [
+        0, 10, 20, 21, 22, 30, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+        60, 70, 71, 80, 86, 90, 100, 109, 110, 111, 112, 113, 114, 115, 116, 120,
+    ] as const;
+
+    it("covers exactly the Appendix B.2 values", () => {
+        expect(Object.keys(ALERT_DESCRIPTION_NAMES).map(Number).sort((a, b) => a - b))
+            .toEqual([...EXPECTED_CODES]);
+    });
+
+    it("names 120 no_application_protocol (the ALPN rejection)", () => {
+        expect(ALERT_DESCRIPTION_NAMES[120]).toBe("no_application_protocol");
+    });
+
+    it("names 50 decode_error and 110 unsupported_extension", () => {
+        expect(ALERT_DESCRIPTION_NAMES[50]).toBe("decode_error");
+        expect(ALERT_DESCRIPTION_NAMES[110]).toBe("unsupported_extension");
+    });
+
+    it("keeps bad_certificate at 42, not 41", () => {
+        // RFC 8446 B.2: 41 is no_certificate_RESERVED; 42 is bad_certificate.
+        expect(ALERT_DESCRIPTION_NAMES[41]).toBe("no_certificate_RESERVED");
+        expect(ALERT_DESCRIPTION_NAMES[42]).toBe("bad_certificate");
+    });
+
+    it("renders an unassigned code as unknown(<code>)", () => {
+        expect(alertDescriptionLabel(200)).toBe("unknown(200)");
+        expect(alertDescriptionLabel(120)).toBe("no_application_protocol");
     });
 });

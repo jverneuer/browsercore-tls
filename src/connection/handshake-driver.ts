@@ -26,7 +26,15 @@ import type {
     TlsResumptionTicket,
     TrafficSecrets,
 } from "@browsercore/contracts";
-import { TlsHandshakeError, TlsUnexpectedMessageError, type AlertLevel, type HandshakePhase as TimeoutPhase } from "../errors.js";
+import {
+    ALERT_DESCRIPTION_NAMES,
+    TlsHandshakeError,
+    TlsUnexpectedMessageError,
+    alertDescriptionLabel,
+    type AlertLevel,
+    type HandshakePhase as TimeoutPhase,
+    type ReceivedAlert,
+} from "../errors.js";
 import type { KeyPair, PskIdentity } from "../types.js";
 
 import {
@@ -295,35 +303,38 @@ interface PlaintextHandshakeMessage {
 /**
  * The typed error for a record that is not a handshake message where the
  * ServerHello belongs. A 2-byte ALERT fragment is decoded so the server's
- * rejection reason is actionable (RFC 8446 §6); any other content type is the
- * generic framing fault.
+ * rejection reason is actionable (RFC 8446 §6): the error carries it both
+ * rendered and as structured {@link ReceivedAlert} data, so a consumer can
+ * branch on e.g. `no_application_protocol` without parsing messages. Any other
+ * content type (or a short fragment) is the generic framing fault.
  */
 function nonHandshakeRecordError(type: ContentType, fragment: Uint8Array): TlsHandshakeError {
-    if (type === ContentType.ALERT && fragment.length >= 2) {
-        const alertLevel = fragment[0]; // 1=warning, 2=fatal
-        const alertDesc = fragment[1]; // RFC 8446 §6
-        const alertNames: Record<number, string> = {
-            0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac",
-            40: "handshake_failure", 41: "bad_certificate", 43: "unsupported_certificate",
-            44: "certificate_revoked", 45: "certificate_expired", 47: "illegal_parameter",
-            48: "unknown_ca", 49: "access_denied", 50: "decode_error", 51: "decrypt_error",
-            70: "protocol_version", 71: "insufficient_security", 80: "internal_error",
-            86: "inappropriate_fallback", 90: "user_canceled", 100: "no_renegotiation",
-            109: "missing_extension", 110: "unsupported_extension", 111: "certificate_unobtainable",
-            112: "unrecognized_name", 113: "bad_certificate_status_response",
-            114: "bad_certificate_hash_value", 115: "unknown_psk_identity", 116: "certificate_required",
-        };
-        const levelStr = alertLevel === 2 ? "fatal" : alertLevel === 1 ? "warning" : `level=${alertLevel}`;
-        const descStr = alertDesc === undefined ? "unknown" : (alertNames[alertDesc] ?? `unknown(${alertDesc})`);
+    if (type !== ContentType.ALERT) {
         return new TlsHandshakeError("server_hello", {
-            cause: new Error(
-                `server sent TLS Alert: ${levelStr} ${descStr} (${alertDesc}). ` +
-                `The server rejected our ClientHello.`,
-            ),
+            cause: new Error(`expected handshake record, got content type ${type}`),
         });
     }
+    const alertLevel = fragment[0]; // 1=warning, 2=fatal
+    const alertDesc = fragment[1]; // RFC 8446 §6
+    if (alertLevel === undefined || alertDesc === undefined) {
+        // An alert is exactly level(1) || description(1); anything shorter is a
+        // malformed record, not an unknown alert value.
+        return new TlsHandshakeError("server_hello", {
+            cause: new Error(`expected handshake record, got content type ${type}`),
+        });
+    }
+    const receivedAlert: ReceivedAlert = {
+        level: alertLevel === 2 ? "fatal" : "warning",
+        description: alertDesc,
+        name: ALERT_DESCRIPTION_NAMES[alertDesc],
+    };
+    const levelStr = alertLevel === 2 ? "fatal" : alertLevel === 1 ? "warning" : `level=${alertLevel}`;
     return new TlsHandshakeError("server_hello", {
-        cause: new Error(`expected handshake record, got content type ${type}`),
+        cause: new Error(
+            `server sent TLS Alert: ${levelStr} ${alertDescriptionLabel(alertDesc)} (${alertDesc}). ` +
+            `The server rejected our ClientHello.`,
+        ),
+        receivedAlert,
     });
 }
 

@@ -630,6 +630,74 @@ describe("connectTls full handshake (runHandshake)", () => {
         ).rejects.toThrow(/handshake_failure/);
     });
 
+    it("surfaces a received alert as structured data (level, description, RFC name)", async () => {
+        // fatal no_application_protocol (120), RFC 8446 Appendix B.2: the server
+        // rejected the ClientHello's ALPN offer. The error must carry the alert
+        // fields so a consumer can identify the mismatch without parsing text.
+        const sim = new TlsServerSim();
+        const transport = new HandshakeTransport(sim);
+        sim.onClientHello = (rec: Uint8Array) => {
+            void rec;
+            sim.responses = [buildAlertRecord(2, 120)];
+        };
+        try {
+            await connectTls({
+                transport, serverName: "example.com", profile: PROFILE, crypto,
+                certificateVerification: "none", events: createMockEventProvider(),
+            });
+            expect.unreachable("expected the alert to abort the handshake");
+        } catch (e) {
+            const err = e as TlsHandshakeError;
+            expect(err).toBeInstanceOf(TlsHandshakeError);
+            expect(err.phase).toBe("server_hello");
+            expect(err.receivedAlert).toEqual({ level: "fatal", description: 120, name: "no_application_protocol" });
+            expect(err.cause?.message).toContain("no_application_protocol (120)");
+            expect(err.cause?.message).not.toContain("unknown(120)");
+        }
+    });
+
+    it("leaves alert undefined on a non-alert handshake failure", async () => {
+        const sim = new TlsServerSim();
+        const transport = new HandshakeTransport(sim);
+        sim.onClientHello = (rec: Uint8Array) => {
+            void rec;
+            sim.responses = [new Uint8Array([ContentType.APPLICATION_DATA, 0x03, 0x03, 0x00, 0x00])];
+        };
+        try {
+            await connectTls({
+                transport, serverName: "example.com", profile: PROFILE, crypto,
+                certificateVerification: "none", events: createMockEventProvider(),
+            });
+            expect.unreachable("expected the unexpected content type to abort");
+        } catch (e) {
+            const err = e as TlsHandshakeError;
+            expect(err).toBeInstanceOf(TlsHandshakeError);
+            expect(err.receivedAlert).toBeUndefined();
+        }
+    });
+
+    it("falls back to the generic framing fault for a truncated alert record", async () => {
+        // ALERT content type with only one payload byte: not a decodable alert.
+        const sim = new TlsServerSim();
+        const transport = new HandshakeTransport(sim);
+        sim.onClientHello = (rec: Uint8Array) => {
+            void rec;
+            sim.responses = [new Uint8Array([ContentType.ALERT, 0x03, 0x03, 0x00, 0x01, 0x02])];
+        };
+        try {
+            await connectTls({
+                transport, serverName: "example.com", profile: PROFILE, crypto,
+                certificateVerification: "none", events: createMockEventProvider(),
+            });
+            expect.unreachable("expected the truncated alert to abort");
+        } catch (e) {
+            const err = e as TlsHandshakeError;
+            expect(err).toBeInstanceOf(TlsHandshakeError);
+            expect(err.cause?.message).toMatch(/expected handshake record/);
+            expect(err.receivedAlert).toBeUndefined();
+        }
+    });
+
     it("reports a generic handshake-record error for an unexpected content type", async () => {
         // A content type that is neither Alert (21) nor Handshake (22) — e.g.
         // APPLICATION_DATA (23) — must produce the generic "expected handshake
