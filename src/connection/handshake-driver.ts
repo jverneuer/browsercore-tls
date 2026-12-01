@@ -82,6 +82,7 @@ import {
     type BrotliDecompressor,
 } from "./handshake-messages.js";
 import {
+    concat,
     readHeaderBytes,
     readRawRecord,
     writeEncryptedRecord,
@@ -279,6 +280,100 @@ export async function runHandshake(
     return outcome.applicationSecrets;
 }
 
+/** A complete plaintext handshake message plus the rest of its record stream. */
+interface PlaintextHandshakeMessage {
+    /** Exactly one handshake message: 4-byte header + body. */
+    readonly whole: Uint8Array;
+    /** Complete sibling messages coalesced after it, in wire order (RFC 8446 §5.1 / RFC 5246 §6.2.1). */
+    readonly queued: readonly Uint8Array[];
+    /** Trailing bytes of a sibling message that was still incomplete. */
+    readonly buffered: Uint8Array;
+    /** Transport bytes left after the last record read. */
+    readonly readBuffer: Uint8Array;
+}
+
+/**
+ * The typed error for a record that is not a handshake message where the
+ * ServerHello belongs. A 2-byte ALERT fragment is decoded so the server's
+ * rejection reason is actionable (RFC 8446 §6); any other content type is the
+ * generic framing fault.
+ */
+function nonHandshakeRecordError(type: ContentType, fragment: Uint8Array): TlsHandshakeError {
+    if (type === ContentType.ALERT && fragment.length >= 2) {
+        const alertLevel = fragment[0]; // 1=warning, 2=fatal
+        const alertDesc = fragment[1]; // RFC 8446 §6
+        const alertNames: Record<number, string> = {
+            0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac",
+            40: "handshake_failure", 41: "bad_certificate", 43: "unsupported_certificate",
+            44: "certificate_revoked", 45: "certificate_expired", 47: "illegal_parameter",
+            48: "unknown_ca", 49: "access_denied", 50: "decode_error", 51: "decrypt_error",
+            70: "protocol_version", 71: "insufficient_security", 80: "internal_error",
+            86: "inappropriate_fallback", 90: "user_canceled", 100: "no_renegotiation",
+            109: "missing_extension", 110: "unsupported_extension", 111: "certificate_unobtainable",
+            112: "unrecognized_name", 113: "bad_certificate_status_response",
+            114: "bad_certificate_hash_value", 115: "unknown_psk_identity", 116: "certificate_required",
+        };
+        const levelStr = alertLevel === 2 ? "fatal" : alertLevel === 1 ? "warning" : `level=${alertLevel}`;
+        const descStr = alertDesc === undefined ? "unknown" : (alertNames[alertDesc] ?? `unknown(${alertDesc})`);
+        return new TlsHandshakeError("server_hello", {
+            cause: new Error(
+                `server sent TLS Alert: ${levelStr} ${descStr} (${alertDesc}). ` +
+                `The server rejected our ClientHello.`,
+            ),
+        });
+    }
+    return new TlsHandshakeError("server_hello", {
+        cause: new Error(`expected handshake record, got content type ${type}`),
+    });
+}
+
+/**
+ * Read ONE complete plaintext handshake message, reassembling it across
+ * records (RFC 8446 §5.1 / RFC 5246 §6.2.1).
+ *
+ * The first flight is a record stream like any other: a record may carry only
+ * part of the ServerHello (or HelloRetryRequest), several messages at once, or
+ * end in the middle of the next one. Each record is fed to
+ * {@link HandshakeMessageReassembler}; when a complete message emerges, the
+ * remaining complete siblings and any trailing partial message are returned
+ * too, so the caller hands them to their next consumer instead of losing them
+ * with the consumed record.
+ */
+async function readPlaintextHandshakeMessage(
+    ctx: HandshakeContext,
+    reassembly: HandshakeMessageReassembler,
+): Promise<PlaintextHandshakeMessage> {
+    let buffer = ctx.readBuffer;
+    for (;;) {
+        // eslint-disable-next-line no-await-in-loop
+        const header = await readHeaderBytes(buffer, ctx.transport, ctx.onDebug);
+        buffer = header.readBuffer;
+        // eslint-disable-next-line no-await-in-loop
+        const record = await readRawRecord(buffer, ctx.transport, header, ctx.onDebug);
+        buffer = record.readBuffer;
+        if (record.type !== ContentType.HANDSHAKE) {
+            throw nonHandshakeRecordError(record.type, record.fragment);
+        }
+        const messages = reassembly.feed(record.fragment, ctx.currentPhase);
+        if (messages.length > 0) {
+            const first = messages[0];
+            /* v8 ignore next 6 -- messages.length > 0 above guarantees the element exists; the guard only satisfies noUncheckedIndexedAccess */
+            if (first === undefined) {
+                // Length was just checked; satisfies noUncheckedIndexedAccess.
+                throw new TlsHandshakeError(ctx.currentPhase, {
+                    cause: new Error("reassembly returned an empty message list"),
+                });
+            }
+            return {
+                whole: first,
+                queued: messages.slice(1),
+                buffered: reassembly.bufferedBytes(),
+                readBuffer: buffer,
+            };
+        }
+    }
+}
+
 /**
  * Drive the client handshake against `ctx`, accepting BOTH protocol versions:
  * the ServerHello policy module (src/tls12/server-hello.ts) is BoringSSL's
@@ -365,47 +460,21 @@ export async function runClientHandshake(
     ctx.onDebug?.(`phase: client_hello — ClientHello sent (${clientHello.length} bytes)`);
 
     // 3. Read the ServerHello (still plaintext) and validate the negotiation.
+    // The first flight is a message stream like any other: the ServerHello may
+    // span several records and share a record with following messages (RFC
+    // 8446 §5.1 / RFC 5246 §6.2.1), so it is consumed message-by-message through
+    // the reassembler. The SAME buffer then serves the post-HRR read below.
     ctx.currentPhase = "server_hello";
     ctx.onDebug?.("phase: server_hello — waiting for ServerHello record");
-    const shHeader = await readHeaderBytes(ctx.readBuffer, ctx.transport, ctx.onDebug);
-    ctx.readBuffer = shHeader.readBuffer;
-    const shRecord = await readRawRecord(ctx.readBuffer, ctx.transport, shHeader, ctx.onDebug);
-    ctx.readBuffer = shRecord.readBuffer;
-    if (shRecord.type !== ContentType.HANDSHAKE) {
-        // Parse Alert to show the server's rejection reason
-        if (shRecord.type === 21 && shRecord.fragment.length >= 2) {
-            const alertLevel = shRecord.fragment[0]; // 1=warning, 2=fatal
-            const alertDesc = shRecord.fragment[1];  // RFC 8446 §6
-            const alertNames: Record<number, string> = {
-                0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac",
-                40: "handshake_failure", 41: "bad_certificate", 43: "unsupported_certificate",
-                44: "certificate_revoked", 45: "certificate_expired", 47: "illegal_parameter",
-                48: "unknown_ca", 49: "access_denied", 50: "decode_error", 51: "decrypt_error",
-                70: "protocol_version", 71: "insufficient_security", 80: "internal_error",
-                86: "inappropriate_fallback", 90: "user_canceled", 100: "no_renegotiation",
-                109: "missing_extension", 110: "unsupported_extension", 111: "certificate_unobtainable",
-                112: "unrecognized_name", 113: "bad_certificate_status_response",
-                114: "bad_certificate_hash_value", 115: "unknown_psk_identity", 116: "certificate_required",
-            };
-            const levelStr = alertLevel === 2 ? "fatal" : alertLevel === 1 ? "warning" : `level=${alertLevel}`;
-            const descStr = alertDesc === undefined ? "unknown" : (alertNames[alertDesc] ?? `unknown(${alertDesc})`);
-            throw new TlsHandshakeError("server_hello", {
-                cause: new Error(
-                    `server sent TLS Alert: ${levelStr} ${descStr} (${alertDesc}). ` +
-                    `The server rejected our ClientHello.`,
-                ),
-            });
-        }
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error(`expected handshake record, got content type ${shRecord.type}`),
-        });
-    }
+    const plaintextReassembly = new HandshakeMessageReassembler();
+    const shMessage = await readPlaintextHandshakeMessage(ctx, plaintextReassembly);
+    ctx.readBuffer = shMessage.readBuffer;
     // The version seam (the ServerHello policy module, ssl/handshake_client.cc
     // parse_server_version): a legacy_version 0x0303 ServerHello whose
     // supported_versions selects TLS 1.2 — or that has no supported_versions at
     // all — is a TLS 1.2 negotiation; anything selecting 0x0304 continues into
     // the TLS 1.3 flow below.
-    const negotiated = parseTls12ServerHello(shRecord.fragment.subarray(4), {
+    const negotiated = parseTls12ServerHello(shMessage.whole.subarray(4), {
         cipherSuites: profile.cipherSuites.filter(isTls12AeadCipherSuite),
         alpnProtocols: profile.alpnProtocols ?? [],
         clientHelloSessionId: tls12ClientHelloSessionId(clientHello),
@@ -420,7 +489,10 @@ export async function runClientHandshake(
             onDebug: ctx.onDebug,
             accepted: negotiated,
             clientHelloMessage: clientHello,
-            serverHelloMessage: shRecord.fragment,
+            serverHelloMessage: shMessage.whole,
+            // The coalesced siblings (and any partial trailing message) after
+            // the ServerHello stay queued for the TLS 1.2 flight reader.
+            pendingHandshakeBytes: concat(...shMessage.queued, shMessage.buffered),
             serverName,
             trustAnchors,
             // The resolved policy applies to the TLS 1.2 handshake too
@@ -443,8 +515,8 @@ export async function runClientHandshake(
         ctx.cipherSuite = outcome.cipherSuite;
         return { kind: "tls12", session: outcome.session, peerCertificate: outcome.peerCertificate, alpn: outcome.alpn, cipherSuite: outcome.cipherSuite };
     }
-    ctx.transcript.push(shRecord.fragment);
-    const firstHello = parseServerHello(shRecord.fragment.subarray(4), {
+    ctx.transcript.push(shMessage.whole);
+    const firstHello = parseServerHello(shMessage.whole.subarray(4), {
         cipherSuites: profile.cipherSuites,
         supportedVersions: profile.supportedVersions,
     });
@@ -472,7 +544,7 @@ export async function runClientHandshake(
         ctx.transcript.pop(); // remove ClientHello_1
         const ch1Hash = transcriptHash([clientHello], ctx.hash, ctx.crypto);
         const ch1MessageHash = buildMessageHashMessage(ch1Hash);
-        ctx.transcript.push(ch1MessageHash, shRecord.fragment);
+        ctx.transcript.push(ch1MessageHash, shMessage.whole);
 
         // Parse HRR extensions: selected_group + optional cookie.
         const hrr = parseHelloRetryRequestExtensions(firstHello.extensions);
@@ -487,7 +559,7 @@ export async function runClientHandshake(
         // unusable, so the PSK is DROPPED and the handshake continues full
         // (bssl:extensions.cc `should_offer_psk`, "skip offering the session
         // if the selected cipher in HelloRetryRequest does not match").
-        const rewrittenTranscript = [ch1MessageHash, shRecord.fragment];
+        const rewrittenTranscript = [ch1MessageHash, shMessage.whole];
         if (offering !== undefined && offering.identity.hash !== ctx.hash) {
             ctx.onDebug?.("phase: server_hello — dropping the PSK offer: HRR selected a different PRF hash");
             offering = undefined;
@@ -501,19 +573,14 @@ export async function runClientHandshake(
         await writeRecord(ctx.transport, ContentType.HANDSHAKE, clientHello2);
         ctx.onDebug?.(`phase: server_hello — ClientHello_2 sent after HRR (${clientHello2.length} bytes)`);
 
-        // Read the *real* ServerHello.
+        // Read the *real* ServerHello. The same reassembly buffer continues the
+        // plaintext stream, so a fragmented or coalesced real ServerHello is
+        // consumed message-by-message exactly like the HRR was.
         ctx.onDebug?.("phase: server_hello — waiting for real ServerHello after HRR");
-        const realShHeader = await readHeaderBytes(ctx.readBuffer, ctx.transport, ctx.onDebug);
-        ctx.readBuffer = realShHeader.readBuffer;
-        const realShRecord = await readRawRecord(ctx.readBuffer, ctx.transport, realShHeader, ctx.onDebug);
-        ctx.readBuffer = realShRecord.readBuffer;
-        if (realShRecord.type !== ContentType.HANDSHAKE) {
-            throw new TlsHandshakeError("server_hello", {
-                cause: new Error(`expected handshake record after HRR, got content type ${realShRecord.type}`),
-            });
-        }
-        ctx.transcript.push(realShRecord.fragment);
-        serverHello = parseServerHello(realShRecord.fragment.subarray(4), {
+        const realShMessage = await readPlaintextHandshakeMessage(ctx, plaintextReassembly);
+        ctx.readBuffer = realShMessage.readBuffer;
+        ctx.transcript.push(realShMessage.whole);
+        serverHello = parseServerHello(realShMessage.whole.subarray(4), {
             cipherSuites: profile.cipherSuites,
             supportedVersions: profile.supportedVersions,
         });

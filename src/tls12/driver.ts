@@ -126,6 +126,17 @@ export interface Tls12HandshakeInput {
     readonly clientHelloMessage: Uint8Array;
     /** The server's full ServerHello handshake message (transcript message 2). */
     readonly serverHelloMessage: Uint8Array;
+    /**
+     * Plaintext handshake bytes that followed the ServerHello in the same
+     * record stream and were already reassembled by the caller (RFC 5246
+     * §6.2.1 lets one record carry several messages or end mid-message):
+     * complete sibling messages first, then any trailing partial message.
+     * Empty when the ServerHello filled its record exactly. Seeded into the
+     * flight reader as if those bytes had arrived in later records, so
+     * coalesced siblings reach their consumers instead of being dropped with
+     * the consumed record.
+     */
+    readonly pendingHandshakeBytes: Uint8Array;
     /** Certificate validation hostname. */
     readonly serverName: string;
     /**
@@ -311,8 +322,11 @@ class PlaintextFlightReader {
         private readonly transport: ByteStream,
         readBuffer: Uint8Array,
         private readonly onDebug: ((msg: string) => void) | undefined,
+        /** Already-reassembled handshake bytes that follow the ServerHello. */
+        pendingHandshakeBytes: Uint8Array,
     ) {
         this.readBuffer = readBuffer;
+        this.buffered = pendingHandshakeBytes;
     }
 
     currentBuffer(): Uint8Array {
@@ -746,7 +760,12 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
     // from the ClientHello onward (RFC 5246 §7.4.9 handshake_messages).
     const transcript: Uint8Array[] = [clientHelloMessage, serverHelloMessage];
 
-    const reader = new PlaintextFlightReader(transport, input.readBuffer, onDebug);
+    const reader = new PlaintextFlightReader(
+        transport,
+        input.readBuffer,
+        onDebug,
+        input.pendingHandshakeBytes,
+    );
 
     // ---- Certificate (always present for the certificate-authenticated suites). ----
     input.setPhase("certificate");
