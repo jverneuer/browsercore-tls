@@ -26,7 +26,7 @@ import { concat, readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as 
 
 /** Extract the negotiated certificate-compression algorithm (RFC 8879) from EncryptedExtensions, if any. */
 export function parseCertCompressionFromEncryptedExtensions(body: Uint8Array): number | undefined {
-    const extensions = parseExtensions(body);
+    const extensions = parseExtensions(body, "encrypted_extensions");
     const ext = findExtension(extensions, ExtensionType.COMPRESS_CERTIFICATE);
     if (ext === undefined || ext.data.length < 2) {
         return undefined;
@@ -88,7 +88,7 @@ export type AlpsCodepoint =
  *   SSL_AD_ILLEGAL_PARAMETER).
  */
 export function parseApplicationSettingsAckFromEncryptedExtensions(body: Uint8Array): AlpsCodepoint[] {
-    const extensions = parseExtensions(body);
+    const extensions = parseExtensions(body, "encrypted_extensions");
     const acked: AlpsCodepoint[] = [];
     const ack = findExtension(extensions, ExtensionType.APPLICATION_SETTINGS);
     if (ack !== undefined) {
@@ -356,7 +356,7 @@ export function expandCompressedCertificate(
 
 /** Extract the negotiated ALPN protocol from EncryptedExtensions, if any. */
 export function parseAlpnFromEncryptedExtensions(body: Uint8Array): string | undefined {
-    const extensions = parseExtensions(body);
+    const extensions = parseExtensions(body, "encrypted_extensions");
     const alpn = findExtension(extensions, ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION);
     if (alpn === undefined) {
         return undefined;

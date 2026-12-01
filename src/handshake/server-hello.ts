@@ -213,7 +213,7 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
     expect(extensionsLen);
     const extensions = buf.subarray(extensionsStart, o + extensionsLen);
 
-    const parsedExtensions = parseExtensions(extensions);
+    const parsedExtensions = parseExtensions(extensions, "server_hello");
     const selectedVersion = negotiateVersion(parsedExtensions, offered.supportedVersions);
     const selectedIdentity = parseSelectedIdentity(parsedExtensions);
 

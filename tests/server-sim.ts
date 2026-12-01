@@ -380,7 +380,7 @@ export class TlsServerSim {
         const compLen = clientHelloMsg[o]!; o += 1 + compLen;
         // Extensions: length-prefixed block (includes the 2-byte prefix).
         const extBlock = clientHelloMsg.subarray(o);
-        const extensions = parseExtensions(extBlock);
+        const extensions = parseExtensions(extBlock, "client_hello");
         const ks = findExtension(extensions, ExtensionType.KEY_SHARE);
         if (ks === undefined) throw new Error("ClientHello has no key_share extension");
         // Client key_share: client_shares_len(2) || share { group(2), len(2), key }.
@@ -689,7 +689,7 @@ export class TlsServerSim {
         const sidLen = clientHelloMsg[o]!; o += 1 + sidLen;
         const csLen = (clientHelloMsg[o]! << 8) | clientHelloMsg[o + 1]!; o += 2 + csLen;
         const compLen = clientHelloMsg[o]!; o += 1 + compLen;
-        const extensions = parseExtensions(clientHelloMsg.subarray(o));
+        const extensions = parseExtensions(clientHelloMsg.subarray(o), "client_hello");
         const psk = findExtension(extensions, ExtensionType.PRE_SHARED_KEY);
         if (psk === undefined || psk.data.length < 8) {
             return undefined;

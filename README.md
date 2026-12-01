@@ -624,7 +624,11 @@ connection.
 
 Errors all carry a `kind` discriminator so callers can narrow and inspect
 without leaking backend specifics (`TlsHandshakeError(phase)`,
-`TlsDecryptError`, `TlsAlertError(level, description)`).
+`TlsDecryptError`, `TlsAlertError(level, description)`). Extension-block
+parsing takes the message being read as its phase argument, so a failure is
+attributed to the message whose bytes were malformed — an EncryptedExtensions
+truncation reports phase `"encrypted_extensions"`, never a fixed
+`"server_hello"`.
 
 ## Handshake messages across records
 

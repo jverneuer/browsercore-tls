@@ -6,7 +6,7 @@
  */
 
 import type { NamedGroup, ProtocolVersion, SignatureScheme } from "../types.js";
-import { TlsHandshakeError } from "../errors.js";
+import { TlsHandshakeError, type HandshakePhase } from "../errors.js";
 import { NAMED_GROUP_CODES, SIGNATURE_SCHEME_CODES } from "../iana/index.js";/** TLS extension types, per IANA / RFC 8446. */
 export const ExtensionType = {
     SERVER_NAME: 0,
@@ -69,12 +69,18 @@ export interface SignatureAlgorithms {
  * Parse the extensions block (a length-prefixed list) into typed TlsExtension records.
  * Throws {@link TlsHandshakeError} on malformed input.
  *
+ * `phase` is the message whose bytes are being parsed (ServerHello,
+ * EncryptedExtensions, HelloRetryRequest, …): every failure is attributed to
+ * it, so an error names the message that actually failed instead of a fixed
+ * phase. It defaults to "server_hello" for callers that parse ServerHello
+ * blocks and for direct use.
+ *
  * Layout: extensions_length(2) || extensions, where each extension is
  * type(2) || data_length(2) || data.
  */
-export function parseExtensions(buf: Uint8Array): readonly TlsExtension[] {
+export function parseExtensions(buf: Uint8Array, phase: HandshakePhase = "server_hello"): readonly TlsExtension[] {
     if (buf.length < 2) {
-        throw new TlsHandshakeError("server_hello", {
+        throw new TlsHandshakeError(phase, {
             cause: new Error(`extensions block too short: ${buf.length} < 2`),
         });
     }
@@ -82,7 +88,7 @@ export function parseExtensions(buf: Uint8Array): readonly TlsExtension[] {
     const readByte = (): number => {
         const byte = buf[o];
         if (byte === undefined) {
-            throw new TlsHandshakeError("server_hello", {
+            throw new TlsHandshakeError(phase, {
                 cause: new Error(`extension byte truncated at offset ${o}`),
             });
         }
@@ -91,7 +97,7 @@ export function parseExtensions(buf: Uint8Array): readonly TlsExtension[] {
     };
     const extensionsLen = (readByte() << 8) | readByte();
     if (o + extensionsLen > buf.length) {
-        throw new TlsHandshakeError("server_hello", {
+        throw new TlsHandshakeError(phase, {
             cause: new Error(`extensions length ${extensionsLen} exceeds buffer ${buf.length - o}`),
         });
     }
@@ -99,20 +105,20 @@ export function parseExtensions(buf: Uint8Array): readonly TlsExtension[] {
     const extensions: TlsExtension[] = [];
     while (o < end) {
         if (o + 4 > end) {
-            throw new TlsHandshakeError("server_hello", {
+            throw new TlsHandshakeError(phase, {
                 cause: new Error(`extension header truncated at offset ${o}`),
             });
         }
         const type = (readByte() << 8) | readByte();
         const dataLen = (readByte() << 8) | readByte();
         if (o + dataLen > end) {
-            throw new TlsHandshakeError("server_hello", {
+            throw new TlsHandshakeError(phase, {
                 cause: new Error(`extension data truncated: type=${type} len=${dataLen} at ${o}`),
             });
         }
         const data = buf.subarray(o, o + dataLen);
         o += dataLen;
-        extensions.push({ type: wireToExtensionType(type), data });
+        extensions.push({ type: wireToExtensionType(type, phase), data });
     }
     return extensions;
 }
@@ -186,8 +192,11 @@ export function wireToNamedGroup(wire: number): NamedGroup {
  * GREASE values (RFC 8701, the 0x?a?a pattern) are intentionally accepted and
  * returned as-is: real browsers send GREASE extensions that a parser must
  * tolerate and ignore, not reject.
+ *
+ * `phase` is the message whose bytes carried the type; it defaults to
+ * "server_hello" for direct callers.
  */
-export function wireToExtensionType(wire: number): ExtensionType {
+export function wireToExtensionType(wire: number, phase: HandshakePhase = "server_hello"): ExtensionType {
     switch (wire) {
         case ExtensionType.SERVER_NAME:
         case ExtensionType.STATUS_REQUEST:
@@ -217,7 +226,7 @@ export function wireToExtensionType(wire: number): ExtensionType {
             if (isGreaseValue(wire)) {
                 return wire as ExtensionType;
             }
-            throw new TlsHandshakeError("server_hello", {
+            throw new TlsHandshakeError(phase, {
                 cause: new Error(`unsupported extension type wire value: 0x${wire.toString(16)}`),
             });
     }
