@@ -106,7 +106,7 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `connectTls()` | function | Perform the TLS handshake over a transport |
 | `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug`, `resumptionTicket` (caller-supplied ticket to offer) |
 | `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch. ABSENT (the default) = Chrome-style verification over `trustAnchors`, exactly the `"chrome"` policy (required anchors: with no anchors anywhere the connection fails with a typed `TlsOptionsError` before any I/O); `"none"` (no checks: parse + CertificateVerify only) and `"custom"` (the same engine, each sub-policy overridable) disable or loosen it |
-| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"`: every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted) |
+| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"`: every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted); a key outside the interface is a typed `TlsOptionsError` naming the key, thrown at option resolution before any transport I/O |
 | `TlsLeafKeyUsageError` | class | The leaf's keyUsage lacks the digitalSignature bit. It carries the RFC 8446 §6 `alert` BoringSSL sends (fatal `illegal_parameter` 47, ssl/tls13_both.cc:206-213; extends `TlsCertificateError`, reason `missing-digital-signature`) |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
 | `TlsState` | discriminated union | `connecting \| handshaking \| open \| closed` |
@@ -191,7 +191,10 @@ switch. The DEFAULT root store is whatever the caller supplies; this package
 never resolves a platform store itself (the composition root hands it over,
 tracked in #96/#97). Conflict rules are enforced where the options are
 resolved (`resolveCertificatePolicy`) and throw `TlsOptionsError` BEFORE any
-transport I/O.
+transport I/O. Every key inside `certificatePolicy` must be one of the
+`CertificatePolicy` fields: an unknown key (a misspelled `trustAnchors`, for
+example) is rejected naming the key rather than silently dropped, so a typo can
+never change which anchors verification uses.
 
 | Mode | Verifies against | Checks |
 | --- | --- | --- |
