@@ -176,6 +176,19 @@ describe("parseAlpnFromEncryptedExtensions", () => {
         const body = extBlock(ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION, new Uint8Array([0x00, 0x01, 99]));
         expect(parseAlpnFromEncryptedExtensions(body)).toBeUndefined();
     });
+
+    it("attributes a truncated extensions block to encrypted_extensions, not server_hello", () => {
+        // extensions_len says 8 bytes follow but the buffer ends after 2: the
+        // shared parser reports the message whose bytes failed.
+        const body = new Uint8Array([0x00, 0x08, 0x00, 0x2b]);
+        try {
+            parseAlpnFromEncryptedExtensions(body);
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsHandshakeError);
+            expect((e as TlsHandshakeError).phase).toBe("encrypted_extensions");
+        }
+    });
 });
 
 // ---------------------------------------------------------------------------
@@ -345,6 +358,18 @@ describe("parseCertificateMessage", () => {
     it("throws when the list length exceeds the body", () => {
         const body = new Uint8Array([0x00, 0xff, 0xff, 0xff]);
         expect(() => parseCertificateMessage(body)).toThrow(TlsHandshakeError);
+    });
+
+    it("attributes a certificate_list truncation to the certificate phase", () => {
+        const body = new Uint8Array([0x00, 0xff, 0xff, 0xff]);
+        try {
+            parseCertificateMessage(body);
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsHandshakeError);
+            expect((e as TlsHandshakeError).phase).toBe("certificate");
+            expect((e as TlsHandshakeError).cause?.message).toMatch(/certificate_list length exceeds/);
+        }
     });
 
     it("throws when the body is truncated mid-read", () => {

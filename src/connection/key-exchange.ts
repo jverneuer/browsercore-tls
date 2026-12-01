@@ -21,7 +21,7 @@ import { assertNever, constantTimeEqual } from "../utils.js";
 
 /** Compute the (EC)DHE shared secret from the server's selected key share. */
 export function computeSharedSecret(serverHello: ServerHello, keyPairs: readonly KeyPair[], provider: CryptoProvider): Uint8Array {
-    const extensions = parseExtensions(serverHello.extensions);
+    const extensions = parseExtensions(serverHello.extensions, "server_hello");
     const keyShare = findExtension(extensions, ExtensionType.KEY_SHARE);
     if (keyShare === undefined) {
         throw new TlsHandshakeError("server_hello", {

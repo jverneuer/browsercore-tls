@@ -50,7 +50,19 @@
  */
 
 import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
-import { AlertDescription, Tls12BadRecordMacError, Tls12IllegalParameterError, Tls12UnexpectedMessageError, TlsError, TlsHandshakeError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
+import {
+    ALERT_DESCRIPTION_NAMES,
+    AlertDescription,
+    Tls12BadRecordMacError,
+    Tls12IllegalParameterError,
+    Tls12UnexpectedMessageError,
+    TlsError,
+    TlsHandshakeError,
+    TlsHandshakeFramingError,
+    alertDescriptionLabel,
+    type HandshakePhase,
+    type ReceivedAlert,
+} from "../errors.js";
 import { validateParsedCertificateChainForPolicy, type Certificate } from "../connection/handshake-messages.js";
 import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
@@ -268,24 +280,26 @@ function parseAlertFragment(phase: HandshakePhase, fragment: Uint8Array): Parsed
     if (level === 1 && description === 0) {
         return { close: true };
     }
-    const names: Record<number, string> = {
-        0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac",
-        40: "handshake_failure", 41: "no_certificate", 42: "bad_certificate",
-        47: "illegal_parameter", 50: "decode_error", 51: "decrypt_error",
-        70: "protocol_version", 80: "internal_error", 100: "no_renegotiation",
-        112: "unrecognized_name",
-    };
-    const name = description === undefined ? "unknown" : (names[description] ?? `unknown(${description})`);
     if (level === 1) {
         // A warning other than close_notify: BoringSSL tolerates up to 4
         // consecutive ones and continues (ssl/tls_record.cc:43-45, :475-481).
         return { close: false, warning: true };
     }
+    // Structured alert surface: a consumer can branch on the description code
+    // (e.g. an ALPN rejection) without parsing the rendered message.
+    const receivedAlert: ReceivedAlert = {
+        level: "fatal",
+        description: description ?? 0,
+        name: description === undefined ? undefined : ALERT_DESCRIPTION_NAMES[description],
+    };
     return {
         close: false,
         warning: false,
         error: new TlsHandshakeError(phase, {
-            cause: new Error(`server sent TLS Alert: fatal ${name} (${description ?? "?"})`),
+            cause: new Error(
+                `server sent TLS Alert: fatal ${alertDescriptionLabel(description ?? 0)} (${description ?? "?"})`,
+            ),
+            receivedAlert,
         }),
     };
 }

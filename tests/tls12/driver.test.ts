@@ -288,6 +288,9 @@ describe("TLS 1.2 handshake driver against the independent sim", () => {
         const error = await drive({ flightOverride: [tls12Record(21, new Uint8Array([2, 99]))] }).catch((e: unknown) => e);
         expect(error).toBeInstanceOf(TlsHandshakeError);
         expect((error as TlsHandshakeError).cause?.message).toContain("unknown(99)");
+        // Structured surface: 99 is outside RFC 8446 Appendix B.2, so name is
+        // undefined while level and description are exact.
+        expect((error as TlsHandshakeError).receivedAlert).toEqual({ level: "fatal", description: 99, name: undefined });
     });
 
     it.each([

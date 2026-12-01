@@ -18,8 +18,11 @@ import { validateCertificateChainForPolicy } from "../src/connection/handshake-m
 import { resolveCertificatePolicy } from "../src/certificates/certificate-policy.js";
 import { pemToDer } from "../src/certificates/pem.js";
 import { parseSignatureAlgorithm } from "../src/certificates/signature-algorithm.js";
+import { connectTls } from "../src/tls.js";
+import { TLS_1_3, type CertificatePolicy } from "../src/types.js";
 import { TlsOptionsError } from "../src/errors.js";
-import { createTestCryptoProvider } from "./test-helpers.js";
+import { createMockEventProvider, createTestCryptoProvider } from "./test-helpers.js";
+import { FakeTransport } from "./fake-transport.js";
 
 const crypto = createTestCryptoProvider();
 
@@ -64,6 +67,15 @@ async function validate(
 ) {
     const policy = resolveCertificatePolicy(options);
     return validateCertificateChainForPolicy(body, serverName, policy, now, crypto);
+}
+
+/**
+ * Model a JavaScript caller's policy object: keys outside `CertificatePolicy`
+ * reach the resolver exactly as they do at runtime (the union is compile-time
+ * only, so a typo is a plain string key).
+ */
+function jsPolicy(policy: Record<string, unknown>): CertificatePolicy {
+    return policy as CertificatePolicy;
 }
 
 /** Expect a rejection carrying the given typed reason. */
@@ -370,6 +382,102 @@ describe("hostname switch (custom-only verifyHostname: false)", () => {
             body,
             "other.example",
         );
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Unknown keys are caller typos, never silently ignored: an unread key next to
+// real ones changes nothing, and a misspelled trustAnchors would swap the
+// pinned anchors for another source.
+// ---------------------------------------------------------------------------
+
+describe("unknown certificatePolicy keys — rejected at option resolution", () => {
+    const anchors = [fixtureDer("rsa-pkcs1-sha256", "ca.pem")];
+
+    it("names a misspelled sub-policy key even when real keys sit beside it", () => {
+        let message = "";
+        try {
+            resolveCertificatePolicy({
+                certificateVerification: "custom",
+                trustAnchors: anchors,
+                certificatePolicy: jsPolicy({ allowSelfSigned: true, minimumRsaKeyBit: 2048, enforceNameConstraint: false }),
+            });
+            expect.unreachable("expected the unknown key to be rejected");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsOptionsError);
+            message = (e as Error).message;
+        }
+        expect(message).toContain('"minimumRsaKeyBit"');
+        expect(message).toContain('"enforceNameConstraint"');
+        // The valid spellings are offered so the typos are obvious.
+        expect(message).toContain("minimumRsaKeyBits");
+        expect(message).toContain("enforceNameConstraints");
+        expect(message).not.toContain('"allowSelfSigned"');
+    });
+
+    it("rejects a misspelled trustAnchors key instead of blaming the chain", () => {
+        // Before the unknown-key check this constructed (the custom anchors were
+        // empty) and failed later with a misleading missing-anchors error.
+        let message = "";
+        try {
+            resolveCertificatePolicy({
+                certificateVerification: "custom",
+                certificatePolicy: jsPolicy({ trustAnchorzzz: anchors }),
+            });
+            expect.unreachable("expected the unknown key to be rejected");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsOptionsError);
+            message = (e as Error).message;
+        }
+        expect(message).toContain('"trustAnchorzzz"');
+        expect(message).not.toContain("supply non-empty");
+    });
+
+    it("rejects an unknown key in chrome mode too (a typo is not masked by the chrome-pins error)", () => {
+        let message = "";
+        try {
+            resolveCertificatePolicy({
+                certificateVerification: "chrome",
+                trustAnchors: anchors,
+                certificatePolicy: jsPolicy({ enforceNameConstraint: false }),
+            });
+            expect.unreachable("expected the unknown key to be rejected");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsOptionsError);
+            message = (e as Error).message;
+        }
+        expect(message).toContain('"enforceNameConstraint"');
+    });
+
+    it("connectTls rejects an unknown policy key before any transport I/O", async () => {
+        const transport = new FakeTransport();
+        let message = "";
+        try {
+            await connectTls({
+                transport,
+                crypto,
+                events: createMockEventProvider(),
+                serverName: "example.com",
+                profile: {
+                    cipherSuites: ["TLS_AES_128_GCM_SHA256"],
+                    extensionOrder: [0, 43, 51],
+                    keyShareGroups: ["x25519"],
+                    signatureAlgorithms: ["ecdsa_secp256r1_sha256"],
+                    supportedVersions: [TLS_1_3],
+                    serverName: "example.com",
+                    grease: false,
+                },
+                certificateVerification: "custom",
+                trustAnchors: anchors,
+                certificatePolicy: jsPolicy({ trustAnchorzzz: anchors }),
+            });
+            expect.unreachable("expected the unknown key to be rejected");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsOptionsError);
+            message = (e as Error).message;
+        }
+        expect(message).toContain('"trustAnchorzzz"');
+        expect(transport.written).toHaveLength(0);
     });
 });
 

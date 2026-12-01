@@ -57,13 +57,40 @@ export type HandshakePhase =
     | "client_key_exchange"
     | "new_session_ticket";
 
+/**
+ * A TLS alert received from the peer, carried on
+ * {@link TlsHandshakeError.receivedAlert} when the handshake failed on one.
+ * Structured so a consumer can branch on the
+ * description code (e.g. `no_application_protocol` for an ALPN mismatch)
+ * instead of parsing the rendered message text.
+ */
+export interface ReceivedAlert {
+    /** Wire alert level (RFC 8446 §6): warning or fatal. */
+    readonly level: AlertLevel;
+    /** Numeric description code (IANA TLS Alert Registry / RFC 8446 §B.2). */
+    readonly description: number;
+    /**
+     * The RFC 8446 Appendix B.2 name for the code, or undefined when the value
+     * is outside that table (unassigned/reserved-for-future-use).
+     */
+    readonly name: string | undefined;
+}
+
 /** The TLS handshake failed at a specific phase. */
 export class TlsHandshakeError extends Error {
     public readonly kind = "TlsHandshakeError" as const;
     public readonly phase: HandshakePhase;
     public override readonly cause: Error | undefined;
+    /**
+     * The peer's alert when the failure was a received alert record (the
+     * plaintext first-flight rejection, e.g. an ALPN mismatch); undefined for
+     * every other handshake failure. Additive: the phase, message and class are
+     * unchanged. Named `receivedAlert` so it cannot collide with the
+     * "alert to send" `alert` fields on the policy-error subclasses.
+     */
+    public readonly receivedAlert: ReceivedAlert | undefined;
 
-    constructor(phase: HandshakePhase, options?: { cause?: Error }) {
+    constructor(phase: HandshakePhase, options?: { cause?: Error; receivedAlert?: ReceivedAlert }) {
         const cause = options?.cause;
         // Surface the underlying cause in the message so the specific reason is
         // visible without drilling into `.cause`; the cause is still attached for
@@ -72,6 +99,7 @@ export class TlsHandshakeError extends Error {
         this.name = "TlsHandshakeError";
         this.phase = phase;
         this.cause = cause;
+        this.receivedAlert = options?.receivedAlert;
     }
 }
 
@@ -371,6 +399,58 @@ export const AlertDescription = {
 
 /** Union of alert-description values this client can send. */
 export type AlertDescription = (typeof AlertDescription)[keyof typeof AlertDescription];
+
+/**
+ * The RFC 8446 Appendix B.2 `AlertDescription` table, keyed by wire value.
+ * Received alerts are named from here so a diagnostic never renders a known
+ * code as "unknown" (120 is `no_application_protocol`, not `unknown(120)`).
+ * Codes the RFC marks `_RESERVED` keep that registry name: they were used by
+ * earlier TLS versions and a receiver may still see them.
+ */
+export const ALERT_DESCRIPTION_NAMES: Readonly<Record<number, string>> = {
+    0: "close_notify",
+    10: "unexpected_message",
+    20: "bad_record_mac",
+    21: "decryption_failed_RESERVED",
+    22: "record_overflow",
+    30: "decompression_failure_RESERVED",
+    40: "handshake_failure",
+    41: "no_certificate_RESERVED",
+    42: "bad_certificate",
+    43: "unsupported_certificate",
+    44: "certificate_revoked",
+    45: "certificate_expired",
+    46: "certificate_unknown",
+    47: "illegal_parameter",
+    48: "unknown_ca",
+    49: "access_denied",
+    50: "decode_error",
+    51: "decrypt_error",
+    60: "export_restriction_RESERVED",
+    70: "protocol_version",
+    71: "insufficient_security",
+    80: "internal_error",
+    86: "inappropriate_fallback",
+    90: "user_canceled",
+    100: "no_renegotiation_RESERVED",
+    109: "missing_extension",
+    110: "unsupported_extension",
+    111: "certificate_unobtainable_RESERVED",
+    112: "unrecognized_name",
+    113: "bad_certificate_status_response",
+    114: "bad_certificate_hash_value_RESERVED",
+    115: "unknown_psk_identity",
+    116: "certificate_required",
+    120: "no_application_protocol",
+};
+
+/**
+ * Render an alert description code for a diagnostic message: its RFC 8446
+ * Appendix B.2 name, or `unknown(<code>)` when the value is outside the table.
+ */
+export function alertDescriptionLabel(description: number): string {
+    return ALERT_DESCRIPTION_NAMES[description] ?? `unknown(${description})`;
+}
 
 /** A TLS alert received from the peer (or sent to the peer). */
 export class TlsAlertError extends Error {

@@ -32,6 +32,9 @@
  *   `trustAnchors` → error;
  * - `certificatePolicy` present while `certificateVerification` is absent →
  *   error (a sub-policy without a mode would be silently ignored);
+ * - a key outside {@link CertificatePolicy} → error naming the key (an option
+ *   this package does not read is a caller typo; dropping it silently can swap
+ *   a pinned anchor source for another one);
  * - `minimumRsaKeyBits < 1024` → error (Chrome's floor is the minimum);
  * - `validityToleranceSeconds < 0`, non-integer/negative `maxIntermediates` →
  *   error;
@@ -113,6 +116,49 @@ export function chromeCertificatePolicy(anchors: readonly Uint8Array[]): Resolve
     };
 }
 
+/**
+ * Every field name {@link CertificatePolicy} declares, in declaration order.
+ * The accepted key set for the unknown-key check below — adding a policy field
+ * requires adding its name here.
+ */
+const CERTIFICATE_POLICY_KEYS: readonly (keyof CertificatePolicy)[] = [
+    "trustAnchors",
+    "verifyHostname",
+    "allowCommonNameFallback",
+    "validityToleranceSeconds",
+    "allowUntrustedRoot",
+    "allowSelfSigned",
+    "allowSha1Signatures",
+    "minimumRsaKeyBits",
+    "enforceNameConstraints",
+    "enforceServerAuthEku",
+    "enforceCriticalExtensions",
+    "requireSct",
+    "maxIntermediates",
+];
+
+/**
+ * Reject every key this package does not read. A silently dropped key is
+ * indistinguishable from a recognized one that happens to have no effect: the
+ * misspelled `trustAnchorzzz` would otherwise be ignored while the effective
+ * anchors came from somewhere else entirely.
+ */
+function assertNoUnknownCertificatePolicyKeys(policy: CertificatePolicy | undefined): void {
+    // Absent/empty policies carry no key; malformed non-objects are already
+    // rejected by isEmptyPolicy before this runs.
+    if (policy === undefined || policy === null || typeof policy !== "object") {
+        return;
+    }
+    const knownKeys = new Set<string>(CERTIFICATE_POLICY_KEYS);
+    const unknown = Object.keys(policy).filter((key) => !knownKeys.has(key));
+    if (unknown.length > 0) {
+        throw new TlsOptionsError(
+            `unknown certificatePolicy ${unknown.length === 1 ? "key" : "keys"} ` +
+                `${unknown.map((key) => `"${key}"`).join(", ")}; valid keys: ${CERTIFICATE_POLICY_KEYS.join(", ")}`,
+        );
+    }
+}
+
 /** True when `policy` is absent or carries no field (the "absent/empty" test). */
 function isEmptyPolicy(policy: CertificatePolicy | undefined): boolean {
     // `null` (a JS caller) is treated exactly like the `trustAnchors` field
@@ -150,6 +196,8 @@ export function resolveCertificatePolicy(
     const anchors = trustAnchors ?? [];
     const anchorsPresent = anchors.length > 0;
     const policyPresent = !isEmptyPolicy(policy);
+    // Absent/empty policies carry no key; the checker no-ops for them.
+    assertNoUnknownCertificatePolicyKeys(policy);
 
     // A sub-policy with no mode would be silently ignored — a caller who
     // sets certificatePolicy intends verification policy; fail fast instead.

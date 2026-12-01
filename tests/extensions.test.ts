@@ -214,6 +214,46 @@ describe("wireToExtensionType (chrome-140 new types)", () => {
     });
 });
 
+describe("parseExtensions phase attribution", () => {
+    it("attributes a truncated block to the message being parsed", () => {
+        // The phase is passed in by the caller: an EncryptedExtensions failure
+        // must not be reported as server_hello.
+        const block = new Uint8Array([0x00, 0x0a, 0x00, 0x2b]);
+        try {
+            parseExtensions(block, "encrypted_extensions");
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect(e).toBeInstanceOf(TlsHandshakeError);
+            expect((e as TlsHandshakeError).phase).toBe("encrypted_extensions");
+        }
+    });
+
+    it("attributes an unknown extension type to the message being parsed", () => {
+        const ext = new Uint8Array([0x00, 0x99, 0x00, 0x01, 0x42]);
+        const total = ext.length;
+        const block = new Uint8Array(2 + total);
+        block[0] = (total >> 8) & 0xff;
+        block[1] = total & 0xff;
+        block.set(ext, 2);
+        try {
+            parseExtensions(block, "encrypted_extensions");
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect((e as TlsHandshakeError).phase).toBe("encrypted_extensions");
+            expect((e as TlsHandshakeError).cause?.message).toMatch(/unsupported extension type/);
+        }
+    });
+
+    it("defaults to the server_hello phase for a direct caller", () => {
+        try {
+            parseExtensions(new Uint8Array([0x00]));
+            expect.unreachable("expected a throw");
+        } catch (e) {
+            expect((e as TlsHandshakeError).phase).toBe("server_hello");
+        }
+    });
+});
+
 describe("parseExtensions byte-truncation guard", () => {
     it("throws when reading an extension byte past the end of the buffer", () => {
         // extensions_len = 10, so the outer `o + extensionsLen > buf.length`

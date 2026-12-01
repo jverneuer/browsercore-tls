@@ -106,7 +106,7 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `connectTls()` | function | Perform the TLS handshake over a transport |
 | `TlsOptions` | interface | Options for `connectTls`: `transport`, `serverName`, `profile`, `crypto` (required), `events` (required), optional `alpnProtocols`, `handshakeTimeoutMs` (default 10 000), `trustAnchors`, `certificateVerification`, `certificatePolicy`, `clock`, `compression`, `onDebug`, `resumptionTicket` (caller-supplied ticket to offer) |
 | `CertificateVerificationMode` | string-literal union | The certificate-authentication big switch. ABSENT (the default) = Chrome-style verification over `trustAnchors`, exactly the `"chrome"` policy (required anchors: with no anchors anywhere the connection fails with a typed `TlsOptionsError` before any I/O); `"none"` (no checks: parse + CertificateVerify only) and `"custom"` (the same engine, each sub-policy overridable) disable or loosen it |
-| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"`: every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted) |
+| `CertificatePolicy` | interface | Sub-policy for `"chrome"`/`"custom"`: every field defaults to its Chrome 140 value (see [Certificate verification modes](#certificate-verification-modes)); rejected when non-empty in `"chrome"` mode and without an explicit mode (an empty object carries no field and is accepted); a key outside the interface is a typed `TlsOptionsError` naming the key, thrown at option resolution before any transport I/O |
 | `TlsLeafKeyUsageError` | class | The leaf's keyUsage lacks the digitalSignature bit. It carries the RFC 8446 §6 `alert` BoringSSL sends (fatal `illegal_parameter` 47, ssl/tls13_both.cc:206-213; extends `TlsCertificateError`, reason `missing-digital-signature`) |
 | `TlsConnectionImpl` | class | Concrete connection (thin coordinator over `./connection/` modules) |
 | `TlsState` | discriminated union | `connecting \| handshaking \| open \| closed` |
@@ -120,7 +120,7 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `PskSelectionFailureReason` | string-literal union | `unsolicited`, `duplicate`, `malformed`, `unknown-identity`, `missing-key-share`, `prf-hash-mismatch` |
 | `TlsUnexpectedMessageError` | class | A handshake message the negotiated flight shape forbids (e.g. a Certificate in a resumed handshake); `expected`/`received` names and the `unexpected_message` alert (extends `TlsHandshakeError`) |
 | `TlsError` | class | Base typed error |
-| `TlsHandshakeError` | class | Handshake failure at a specific phase |
+| `TlsHandshakeError` | class | Handshake failure at a specific phase; when the failure was a received alert record, `receivedAlert` carries the structured level/description/RFC name (see `ReceivedAlert`) |
 | `TlsOptionsError` | class | Contradictory or unsatisfiable `TlsOptions` (e.g. an explicit mode without anchors, `"chrome"` with a policy override, double anchors), thrown at option resolution, before any transport I/O |
 | `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
 | `TlsMalformedExtensionError` | class | A known extension whose VALUE is structurally malformed; carries `extensionOid` (extends `TlsHandshakeError`, phase `"certificate"`) |
@@ -128,6 +128,8 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long`, `unsupported-critical-extension`, `missing-server-auth-eku`, `name-constraint-violation`, `hostname-mismatch`, `weak-signature`, `weak-key`, `missing-digital-signature`, `self-signed`, `untrusted-root` |
 | `TlsDecryptError` | class | Record decryption / auth failure |
 | `TlsAlertError` | class | TLS alert with level + description |
+| `ReceivedAlert` | interface | A peer alert carried on `TlsHandshakeError.receivedAlert`: `level`, numeric `description`, and the RFC 8446 Appendix B.2 `name` where known (e.g. `no_application_protocol`) |
+| `ALERT_DESCRIPTION_NAMES` / `alertDescriptionLabel()` | const / function | The RFC 8446 Appendix B.2 alert-description table keyed by wire value, and its `name` or `unknown(<code>)` renderer |
 | `Certificate` | interface | Parsed X.509 certificate (validation-relevant fields; the canonical contract type) |
 | `ParsedCertificate` | interface | tls-internal superset of `Certificate` carrying the subject/issuer DN byte spans (plus the RDNSequence value spans for DN matching), keyUsage presence + keyCertSign bit, `pathLenConstraint`, the ordered extension inventory (`extensions`: `{ oid, critical, value }` per RFC 5280 §4.1.2.9), the parsed extendedKeyUsage OID list (`extendedKeyUsagePresent` + `extendedKeyUsage`), the parsed SAN (`sanNames`) and nameConstraints (`nameConstraints`) |
 | `CertificateChain` | interface | The server-sent list: `leaf` first, `intermediates` = every following entry in wire order; there is no `root` field |
@@ -191,7 +193,10 @@ switch. The DEFAULT root store is whatever the caller supplies; this package
 never resolves a platform store itself (the composition root hands it over,
 tracked in #96/#97). Conflict rules are enforced where the options are
 resolved (`resolveCertificatePolicy`) and throw `TlsOptionsError` BEFORE any
-transport I/O.
+transport I/O. Every key inside `certificatePolicy` must be one of the
+`CertificatePolicy` fields: an unknown key (a misspelled `trustAnchors`, for
+example) is rejected naming the key rather than silently dropped, so a typo can
+never change which anchors verification uses.
 
 | Mode | Verifies against | Checks |
 | --- | --- | --- |
@@ -621,7 +626,16 @@ connection.
 
 Errors all carry a `kind` discriminator so callers can narrow and inspect
 without leaking backend specifics (`TlsHandshakeError(phase)`,
-`TlsDecryptError`, `TlsAlertError(level, description)`).
+`TlsDecryptError`, `TlsAlertError(level, description)`). Extension-block
+parsing takes the message being read as its phase argument, so a failure is
+attributed to the message whose bytes were malformed — an EncryptedExtensions
+truncation reports phase `"encrypted_extensions"`, never a fixed
+`"server_hello"`. A handshake that aborts on a peer alert carries it as
+structured data: `TlsHandshakeError.receivedAlert` holds the alert's `level`,
+numeric `description`, and RFC 8446 Appendix B.2 `name` (`no_application_protocol`
+for an ALPN mismatch), so a consumer identifies the cause without parsing the
+rendered message; the human-readable diagnostic names the same code via
+`alertDescriptionLabel()`.
 
 ## Handshake messages across records
 

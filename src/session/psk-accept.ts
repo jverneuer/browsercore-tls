@@ -95,7 +95,7 @@ export function acceptServerHelloPsk(input: PskAcceptanceInput): PskAcceptance {
         );
     }
 
-    const extensions = parseExtensions(serverHello.extensions);
+    const extensions = parseExtensions(serverHello.extensions, "server_hello");
     const pskEntries = extensions.filter((ext) => ext.type === ExtensionType.PRE_SHARED_KEY);
 
     // 2. Duplicates are forbidden.

@@ -80,10 +80,12 @@ export interface HelloRetryRequestExtensions {
  * has from `parseServerHello`.
  *
  * Throws {@link TlsHandshakeError} with phase `"server_hello"` if the required
- * `key_share` extension with `selected_group` is missing or malformed.
+ * `key_share` extension with `selected_group` is missing or malformed. An HRR
+ * is a ServerHello-variant message (RFC 8446 §4.1.3) and the driver processes
+ * it in the server_hello phase, so that is the honest attribution.
  */
 export function parseHelloRetryRequestExtensions(extensions: Uint8Array): HelloRetryRequestExtensions {
-    const parsed = parseExtensions(extensions);
+    const parsed = parseExtensions(extensions, "server_hello");
 
     // pre_shared_key is never solicited in an HRR (the offer is decided by the
     // ClientHello_1 the server just rejected with the HRR); BoringSSL's HRR
