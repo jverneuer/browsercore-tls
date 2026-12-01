@@ -627,15 +627,18 @@ without leaking backend specifics (`TlsHandshakeError(phase)`,
 
 RFC 8446 §5.1 lets a sender coalesce several handshake messages into one
 record or fragment one message across several records; the client handles
-both everywhere it reads handshake messages: the server's encrypted flight
-and post-handshake messages (NewSessionTicket, KeyUpdate). A reassembly
-buffer (`HandshakeMessageReassembler` in `src/connection/handshake-messages.ts`)
+both everywhere it reads handshake messages: the plaintext ServerHello /
+HelloRetryRequest (plus the TLS 1.2 flight coalesced behind it, RFC 5246
+§6.2.1), the server's encrypted flight, and post-handshake messages
+(NewSessionTicket, KeyUpdate). A reassembly buffer
+(`HandshakeMessageReassembler` in `src/connection/handshake-messages.ts`)
 retains the trailing partial message between records, splices the next
 decrypted record onto it, and only ever hands complete messages to the parser,
 so the transcript hashes the reassembled stream byte-identically to a
-non-fragmented delivery. Every decrypted record consumes one AEAD sequence
-number; change_cipher_spec records are skipped anywhere in the handshake
-without consuming one. No-progress records (skipped change_cipher_spec
+non-fragmented delivery. On the plaintext path a coalesced sibling message is
+queued for its next consumer rather than dropped with the consumed record.
+Every decrypted record consumes one AEAD sequence number; change_cipher_spec
+records are skipped anywhere in the handshake without consuming one. No-progress records (skipped change_cipher_spec
 records and empty handshake records, one shared counter) are tolerated up to
 32 consecutive (BoringSSL `kMaxEmptyRecords`; a non-empty record resets the
 count, a skipped CCS never does). The buffer is bounded: a message

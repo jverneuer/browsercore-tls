@@ -902,6 +902,18 @@ export class HandshakeMessageReassembler {
     }
 
     /**
+     * Copy of the incomplete trailing message's bytes (empty when none).
+     *
+     * A record may end in the middle of a handshake message; those bytes belong
+     * to the message stream, not to the record that carried them, so a reader
+     * handing the stream to its next consumer (RFC 8446 §5.1 / RFC 5246
+     * §6.2.1) must pass them along rather than drop them.
+     */
+    public bufferedBytes(): Uint8Array {
+        return this.buffered.slice();
+    }
+
+    /**
      * Count one no-progress record against the shared empty-record budget.
      *
      * BoringSSL shares ONE `empty_record_count` between change_cipher_spec
