@@ -20,9 +20,10 @@
  * - CBC suites (RFC 5246 §6.2.3.1/§6.2.3.2): MAC-then-encrypt with HMAC-SHA1
  *   over seq_num || type || 0x0303 || length || fragment, then
  *   plaintext || MAC || padding || padding_length padded to a whole 16-byte
- *   block, and the fragment is IV (16) || AES-CBC ciphertext. The IV is the
- *   key-block write IV for the first record and the last ciphertext block of
- *   the previous record afterwards (the brief's RFC/BoringSSL rule).
+ *   block, and the fragment is IV (16) || AES-CBC ciphertext. Every record
+ *   carries a fresh random IV ("SHOULD be chosen at random, and MUST be
+ *   unpredictable", RFC 5246 §6.2.3.2); the chaining to the previous record's
+ *   last ciphertext block is the TLS 1.0 "CBC residue" that rule removed.
  *
  * EXPLICIT-NONCE POLICY (established from BoringSSL, not preference — the
  * bytes are visible on the wire and fingerprintable): BoringSSL
@@ -343,31 +344,30 @@ function tls12CbcMac(
 }
 
 /**
- * RFC 5246 §6.2.3.2 padding_length: the smallest value in 1..16 that makes
- * content + MAC + padding + padding_length a whole number of 16-byte blocks.
- * BoringSSL's `aead_tls_seal_scatter` computes
- * `block_size - ((in_len + mac_len) % block_size)` padding bytes (each value
- * padding_len - 1); when that count is 1 the RFC's legal padding_length is 0.
- * This implementation keeps the stricter floor at 1 — the block-aligned case
- * pads a whole extra block (padding_length 16) — which OpenSSL's
- * `tls1_cbc_remove_padding_and_mac` accepts.
+ * The trailing padding bytes of one sealed record, BoringSSL's rule
+ * (`aead_tls_seal_scatter`, crypto/cipher/e_tls.cc):
+ * `padding_len = block_size - ((in_len + mac_len) % block_size)` bytes, each
+ * carrying `padding_len - 1`. The last byte is the RFC 5246 §6.2.3.2
+ * padding_length field, so padding_length runs 0..15 and every padding byte
+ * holds that value ("Each uint8 in the padding data vector MUST be filled with
+ * the padding length value"). Content and MAC that end one byte short of a
+ * block therefore get padding_length 0, the minimum the RFC allows; the
+ * record's wire length matches Chrome's that way.
  */
-function tls12CbcPaddingLength(contentPlusMacLength: number): number {
-    const remainder = (contentPlusMacLength + 1) % TLS12_CBC_BLOCK_SIZE;
-    return remainder === 0 ? TLS12_CBC_BLOCK_SIZE : TLS12_CBC_BLOCK_SIZE - remainder;
+function tls12CbcPaddingBytes(contentPlusMacLength: number): number {
+    return TLS12_CBC_BLOCK_SIZE - (contentPlusMacLength % TLS12_CBC_BLOCK_SIZE);
 }
 
 /**
  * RFC 5246 §6.2.3.2 CBC seal: MAC = HMAC-SHA1(seq_num || type || 0x0303 ||
  * length || fragment); plaintext = fragment || MAC || padding ||
  * padding_length; wire fragment = IV (16) || AES-CBC(key, plaintext). The IV
- * is supplied by the caller (the direction's current chaining value).
+ * is fresh random material for every record (RFC 5246 §6.2.3.2).
  */
 function sealTls12CbcFragment(
     crypto: Tls12CbcCapableProvider,
     key: Uint8Array,
     macKey: Uint8Array,
-    iv: Uint8Array,
     algorithm: Tls12RowCbcCipher,
     seq: bigint,
     contentType: ContentType,
@@ -375,23 +375,43 @@ function sealTls12CbcFragment(
 ): Uint8Array {
     assertSealablePlaintext(algorithm, plaintext);
     const mac = tls12CbcMac(crypto.hmacSha1, macKey, seq, contentType, plaintext);
-    const paddingLength = tls12CbcPaddingLength(plaintext.length + mac.length);
-    const body = new Uint8Array(plaintext.length + mac.length + paddingLength + 1);
+    const paddingBytes = tls12CbcPaddingBytes(plaintext.length + mac.length);
+    const body = new Uint8Array(plaintext.length + mac.length + paddingBytes);
     body.set(plaintext, 0);
     body.set(mac, plaintext.length);
-    // RFC 5246 §6.2.3.2: every padding uint8 carries the padding length value,
-    // the final padding_length byte included.
-    body.fill(paddingLength, plaintext.length + mac.length);
+    // The padding bytes and the padding_length byte all carry padding_length,
+    // which is one less than their count.
+    body.fill(paddingBytes - 1, plaintext.length + mac.length);
+    const iv = crypto.randomBytes(TLS12_CBC_IV_LENGTH);
     const ciphertext = crypto.aesCbcEncrypt(key, iv, body);
     return concatBytes(iv, ciphertext);
 }
 
 /**
+ * 0xff when `a >= b`, 0x00 otherwise, computed as arithmetic instead of a
+ * comparison operator so the result can be used as a mask: `a - b` has its
+ * sign bit set exactly when `a < b`.
+ */
+function maskIfNotLessThan(a: number, b: number): number {
+    return ~((a - b) >> 31) & 0xff;
+}
+
+/**
  * RFC 5246 §6.2.3.2 CBC open. The IV comes from the wire; the ciphertext must
- * be a whole number of blocks with room for the MAC and padding; the padding
- * must not reach into the MAC; the MAC is compared in constant time. EVERY
- * failure throws the same {@link TlsDecryptError} the AEAD open path throws,
- * so a peer cannot tell a padding failure from a MAC failure.
+ * be a whole number of blocks with room for the MAC and padding; every byte of
+ * the declared padding must carry the padding length; the MAC must verify.
+ *
+ * Everything after the size checks reads decrypted bytes, so none of it may
+ * branch on their value, index by their value, or repeat a secret number of
+ * times (the Lucky Thirteen family). The shape is BoringSSL's
+ * (`EVP_tls_cbc_remove_padding`, crypto/cipher/tls_cbc.cc): a fixed-size
+ * padding scan, a failed padding check read as zero padding rather than
+ * reported, and both candidate MACs computed before the verdict is consulted.
+ * What a provider-level HMAC cannot hide is the cost of the second MAC, whose
+ * input length follows the declared padding byte; the verdict itself never
+ * changes what is computed. EVERY failure throws the same
+ * {@link TlsDecryptError} the AEAD open path throws, and a padding failure
+ * carries the same cause text as a MAC failure.
  */
 function openTls12CbcFragment(
     crypto: Tls12CbcCapableProvider,
@@ -407,6 +427,7 @@ function openTls12CbcFragment(
             cause: new Error(`TLS 1.2 CBC record rejected: ${detail} (RFC 5246 §6.2.3.2)`),
         });
     };
+    // The record length is public, so these checks may branch on it.
     if (fragment.length < TLS12_CBC_IV_LENGTH + 2 * TLS12_CBC_BLOCK_SIZE) {
         reject(`fragment ${fragment.length} is shorter than IV + two blocks (${TLS12_CBC_IV_LENGTH + 2 * TLS12_CBC_BLOCK_SIZE})`);
     }
@@ -419,6 +440,7 @@ function openTls12CbcFragment(
     }
     const iv = fragment.subarray(0, TLS12_CBC_IV_LENGTH);
     const ciphertext = fragment.subarray(TLS12_CBC_IV_LENGTH);
+    // From here on every byte is decrypted, hence secret.
     const body = crypto.aesCbcDecrypt(key, iv, ciphertext);
     const declaredPadding = body.at(-1);
     /* v8 ignore next 3 -- unreachable: the minimum-size check above guarantees body.length >= 32, so .at(-1) is always defined */
@@ -427,48 +449,63 @@ function openTls12CbcFragment(
             cause: new Error("TLS 1.2 CBC record rejected: empty CBC plaintext (RFC 5246 §6.2.3.2)"),
         });
     }
-    // Constant-time padding check (BoringSSL `EVP_tls_cbc_remove_padding`):
-    // the padding must not reach into the MAC and every padding byte must
-    // carry the length value. On failure the padding is treated as zero and
-    // the MAC check still runs, so the failure is indistinguishable from a
-    // MAC mismatch by error type and by timing.
-    let paddingOk = 1 + TLS12_CBC_MAC_LENGTH + declaredPadding <= body.length;
-    for (let i = 0; i < declaredPadding; i++) {
-        const paddingByte = body[body.length - 1 - i];
-        if (paddingByte === undefined || paddingByte !== declaredPadding) {
-            paddingOk = false;
-        }
+    const overhead = 1 + TLS12_CBC_MAC_LENGTH; // padding_length byte + MAC
+    // Padding scan. The last declaredPadding + 1 bytes must all equal
+    // declaredPadding, and the padding must leave the MAC intact. Every
+    // position that could be padding is visited whatever the last byte says
+    // ("We can't check just `padding_length+1` bytes because that leaks
+    // decrypted information"), and each position only ANDs a mask.
+    let paddingGood = maskIfNotLessThan(body.length, overhead + declaredPadding);
+    // 256 = the widest padding_length (255) plus the length byte.
+    const positionsToCheck = Math.min(256, body.length);
+    for (let i = 0; i < positionsToCheck; i++) {
+        /* v8 ignore next -- unreachable: i < positionsToCheck <= body.length keeps the index in bounds */
+        const paddingByte = body[body.length - 1 - i] ?? 0;
+        const insidePadding = maskIfNotLessThan(declaredPadding, i);
+        paddingGood &= ~(insidePadding & (declaredPadding ^ paddingByte));
     }
-    const paddingLength = paddingOk ? declaredPadding : 0;
-    const contentLength = body.length - paddingLength - 1 - TLS12_CBC_MAC_LENGTH;
-    /* v8 ignore next 2 -- unreachable: the minimum-size check guarantees body.length >= 32, so contentLength >= 11 even with paddingLength treated as 0 */
-    if (contentLength < 0) {
-        reject("padding reaches into the MAC");
-    }
-    const content = body.subarray(0, contentLength);
-    const mac = body.subarray(contentLength, contentLength + TLS12_CBC_MAC_LENGTH);
-    const expectedMac = tls12CbcMac(crypto.hmacSha1, macKey, seq, contentType, content);
-    if (!constantTimeEqual(mac, expectedMac)) {
+    // paddingGood keeps 0xff only if no masked comparison differed.
+    const paddingOk = ((paddingGood & 0xff) + 1) >> 8;
+    // MAC check. The verdict decides where the content ends and the MAC sits.
+    // A failed padding check reads as zero padding instead of failing on its
+    // own: telling "good padding, bad MAC" from "bad padding" would give
+    // POODLE its padding oracle. Both readings are therefore MAC'd on every
+    // record, and the verdict only selects between the finished results. The
+    // declared reading overruns the record when declaredPadding is too large;
+    // it is clamped so the candidate is still computed, and never selected.
+    const zeroContentLength = body.length - overhead;
+    const declaredContentLength = zeroContentLength - declaredPadding;
+    const declaredMacOffset = Math.max(0, declaredContentLength);
+    // 1 when the MAC bytes at `offset` verify over the `offset` bytes before them.
+    const macOk = (offset: number): number => {
+        const received = body.subarray(offset, offset + TLS12_CBC_MAC_LENGTH);
+        return constantTimeEqual(received, tls12CbcMac(crypto.hmacSha1, macKey, seq, contentType, body.subarray(0, offset))) ? 1 : 0;
+    };
+    const zeroMacOk = macOk(zeroContentLength);
+    const declaredMacOk = macOk(declaredMacOffset);
+    if (((paddingOk & declaredMacOk) | ((1 - paddingOk) & zeroMacOk)) !== 1) {
         reject("MAC mismatch");
     }
-    if (content.length > TLS12_CBC_MAX_PLAINTEXT_LENGTH) {
-        reject(`plaintext length ${content.length} exceeds 2^14 (${TLS12_CBC_MAX_PLAINTEXT_LENGTH})`);
+    const contentLength = paddingOk === 1 ? declaredContentLength : zeroContentLength;
+    if (contentLength > TLS12_CBC_MAX_PLAINTEXT_LENGTH) {
+        reject(`plaintext length ${contentLength} exceeds 2^14 (${TLS12_CBC_MAX_PLAINTEXT_LENGTH})`);
     }
-    return content;
+    return body.subarray(0, contentLength);
 }
 
 /** Type guard: does the provider carry all three CBC primitives? */
-function isTls12CbcCapable(crypto: CryptoProvider): crypto is Tls12CbcCapableProvider {
+export function providerSupportsTls12Cbc(crypto: CryptoProvider): crypto is Tls12CbcCapableProvider {
     return crypto.aesCbcEncrypt !== undefined && crypto.aesCbcDecrypt !== undefined && crypto.hmacSha1 !== undefined;
 }
 
 /**
- * Fail closed unless the provider carries all three CBC primitives; the
- * absence of any one is the outcome before these optional methods existed —
- * the CBC suite is unsupported (tls #54).
+ * Fail closed unless the provider carries all three CBC primitives. The
+ * TLS 1.2 handshake driver makes the same check at the ServerHello
+ * (`runTls12Handshake`), where a provider without them used to be told the
+ * suite is unsupported; this guard keeps the factory safe for direct callers.
  */
 function assertCbcPrimitives(suiteRow: Tls12CbcCipherSuiteInfo, crypto: CryptoProvider): Tls12CbcCapableProvider {
-    if (!isTls12CbcCapable(crypto)) {
+    if (!providerSupportsTls12Cbc(crypto)) {
         throw new Tls12UnsupportedSuiteError(suiteRow.code);
     }
     return crypto;
@@ -489,10 +526,10 @@ function requireCbcMacKey(
 }
 
 /**
- * Assemble the CBC union member. The seal closures chain the record IV per
- * direction: the first record uses the key-block write IV, each later record
- * uses the last ciphertext block of the previous record. The open closures
- * read the IV from the wire, so a peer's IV choice is tolerated.
+ * Assemble the CBC union member. Each seal draws its own random record IV
+ * (RFC 5246 §6.2.3.2); the key-block write IVs are still derived, because the
+ * key block of section 6.3 has those slots, but no record uses them. The open
+ * closures read the IV from the wire, so any peer's IV choice is tolerated.
  */
 function makeCbcProtection(
     suite: Tls12CbcCipherSuite,
@@ -502,23 +539,17 @@ function makeCbcProtection(
 ): Tls12RecordProtection {
     const clientMacKey = requireCbcMacKey(suite, "client", keys.client);
     const serverMacKey = requireCbcMacKey(suite, "server", keys.server);
-    let clientIv = Uint8Array.from(keys.client.fixedIv);
-    let serverIv = Uint8Array.from(keys.server.fixedIv);
     return {
         suite,
         kind: "cbc",
         algorithm: cipher,
         sealClient: (seq, contentType, plaintext) => {
-            const sealed = sealTls12CbcFragment(crypto, keys.client.key, clientMacKey, clientIv, cipher, seq, contentType, plaintext);
-            clientIv = Uint8Array.from(sealed.subarray(sealed.length - TLS12_CBC_BLOCK_SIZE));
-            return sealed;
+            return sealTls12CbcFragment(crypto, keys.client.key, clientMacKey, cipher, seq, contentType, plaintext);
         },
         openServer: (seq, contentType, fragment) =>
             openTls12CbcFragment(crypto, keys.server.key, serverMacKey, cipher, seq, contentType, fragment),
         sealServer: (seq, contentType, plaintext) => {
-            const sealed = sealTls12CbcFragment(crypto, keys.server.key, serverMacKey, serverIv, cipher, seq, contentType, plaintext);
-            serverIv = Uint8Array.from(sealed.subarray(sealed.length - TLS12_CBC_BLOCK_SIZE));
-            return sealed;
+            return sealTls12CbcFragment(crypto, keys.server.key, serverMacKey, cipher, seq, contentType, plaintext);
         },
         openClient: (seq, contentType, fragment) =>
             openTls12CbcFragment(crypto, keys.client.key, clientMacKey, cipher, seq, contentType, fragment),

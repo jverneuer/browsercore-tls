@@ -759,6 +759,19 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
   nonce and the RFC 5246 §6.2.3.3 additional data, ChaCha20-Poly1305 records
   follow RFC 7905 §2, and the CBC records use HMAC-SHA1 (RFC 5246 §6.2.3.1)
   with the RFC 5246 §6.2.3.2 padding and record IV.
+- The CBC suites need three optional provider methods (contracts 0.2.12:
+  `aesCbcEncrypt`, `aesCbcDecrypt`, `hmacSha1`). A provider that does not
+  carry them is answered at the ServerHello — `TlsHandshakeError` at phase
+  `server_hello`, handshake_failure on the wire — before another byte is read
+  or sent, which is where the unsupported-suite rejection happened before the
+  suites existed.
+- CBC records are opened the way BoringSSL opens them
+  (`EVP_tls_cbc_remove_padding`, crypto/cipher/tls_cbc.cc): the padding scan
+  visits a fixed number of bytes whatever the padding_length says, a failed
+  padding check is read as zero padding instead of reported (reporting it
+  would hand a peer POODLE's padding oracle), and both candidate MACs are
+  computed before the verdict selects one — a second HMAC-SHA1 per record,
+  about 12–20 µs for 1–16 KiB under node:crypto.
 - The RFC 5246 §6.3 key block and the RFC 7627 extended master secret (the
   `extended_master_secret` echo switches the derivation).
 - ServerKeyExchange signatures verified against the certificate key with the

@@ -67,7 +67,7 @@ import { validateParsedCertificateChainForPolicy, type Certificate } from "../co
 import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
 import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage } from "./messages.js";
-import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection, type Tls12RecordProtection } from "./record-protection.js";
+import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection, providerSupportsTls12Cbc, type Tls12RecordProtection } from "./record-protection.js";
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite, type Tls12CbcCipherSuite, type Tls12SupportedCipherSuite } from "./suites.js";
 import { verifyServerKeyExchange, type Tls12ServerHelloAccepted } from "./server-key-exchange.js";
 
@@ -765,6 +765,17 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
             "server_hello",
             `negotiated TLS 1.2 suite ${accepted.cipherSuite} has no derivation parameters`,
         );
+    }
+    // The CBC fallbacks need the provider's optional AES-CBC / HMAC-SHA1
+    // methods (contracts 0.2.12). A provider without them fails HERE, at the
+    // ServerHello and before another byte is read or sent — where the
+    // unsupported-suite rejection happened before those suites existed — not
+    // at record-protection time, after the server's whole flight and our own
+    // ClientKeyExchange.
+    if (suite.kind === "CBC" && !providerSupportsTls12Cbc(crypto)) {
+        throw new TlsHandshakeError("server_hello", {
+            cause: new Error(`${suite.name} needs the crypto provider's aesCbcEncrypt, aesCbcDecrypt and hmacSha1, and this provider does not carry them`),
+        });
     }
     const prfHash = suite.prfHash;
     const clientRandom = tls12ClientHelloRandom(clientHelloMessage);

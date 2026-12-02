@@ -398,8 +398,8 @@ describe("TLS 1.2 CBC fallback suites on loopback TLS 1.2 (node:tls server)", ()
                 expect(server.cipher()).toBe(entry.serverCipher);
 
                 // 40 000 bytes spans THREE client records (2^14 + 2^14 + 7 232)
-                // and the server's echo spans three records back — the CBC
-                // chaining must survive every record boundary.
+                // and the server's echo spans three records back — the record
+                // protection must hold across every record boundary.
                 const payload = new Uint8Array(40_000).map((_, i) => i & 0xff);
                 await connection.write(payload);
                 const chunks: Uint8Array[] = [];

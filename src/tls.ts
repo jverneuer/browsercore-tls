@@ -1007,8 +1007,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      *   Tls13CertificateVerifyDecodeError (CertificateVerify grammar:
      *   truncation, length overrun, trailing bytes) and malformed TLS 1.2
      *   CertificateRequest
-     * - `handshake_failure` (40): bad cipher suite / version negotiation and
-     *   the remaining handshake failures
+     * - `handshake_failure` (40): bad cipher suite / version negotiation, a
+     *   TLS 1.2 CBC suite the crypto provider lacks the primitives for (checked
+     *   at the ServerHello), and the remaining handshake failures
      * - `internal_error` (80): anything not covered above
      */
     private errorToAlertDescription(error: TlsError): number {
