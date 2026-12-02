@@ -8,7 +8,7 @@
  * this plumbing.
  */
 
-import type { Clock } from "@browsercore/contracts";
+import type { Clock, TimerHandle } from "@browsercore/contracts";
 import { systemClock, type TlsState } from "../types.js";
 import { TlsAlertError, TlsHandshakeError, type HandshakePhase } from "../errors.js";
 import { ContentType } from "../record/record.js";
@@ -22,11 +22,16 @@ import { assertNever } from "../utils.js";
  * (the connection) exposes a mutable `currentPhase` field that the driver
  * updates before each step, and passes `() => this.currentPhase` here.
  *
- * The clock is the canonical contracts `Clock` (0.4.17); only its `sleep` is
- * consumed today. Future deadline hardening: `Clock.monotonic()` exists on the
- * same seam for elapsed/deadline math, so this can switch from a single
- * `sleep(ms)` race to a monotonic deadline loop (immune to wall-clock jumps)
- * without any signature change at the call sites.
+ * The clock is the canonical contracts `Clock` (0.4.17). The timer is armed
+ * with `Clock.setTimeout` and CLEARED in a `finally` once `run` settles (or the
+ * timeout fires), so a completed call leaves nothing armed on the shared clock
+ * — previously the pending `sleep` timer kept the event loop alive for the full
+ * budget after an instant completion (measured: exit 1003 ms after a 0 ms call).
+ *
+ * Future deadline hardening: `Clock.monotonic()` exists on the same seam for
+ * elapsed/deadline math, so this can switch from a single timer race to a
+ * monotonic deadline loop (immune to wall-clock jumps) without any signature
+ * change at the call sites.
  */
 export async function withTimeout(
     ms: number,
@@ -34,12 +39,22 @@ export async function withTimeout(
     clock: Clock = systemClock,
     getPhase: () => HandshakePhase = () => "init",
 ): Promise<void> {
-    const timeout = clock.sleep(ms).then(() => {
-        throw new TlsHandshakeError(getPhase(), {
-            cause: new Error(`handshake timed out after ${ms}ms`),
+    let timer: TimerHandle | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timer = clock.setTimeout(ms, () => {
+            reject(new TlsHandshakeError(getPhase(), {
+                cause: new Error(`handshake timed out after ${ms}ms`),
+            }));
         });
     });
-    await Promise.race([run(), timeout]);
+    try {
+        await Promise.race([run(), timeout]);
+    } finally {
+        // The Promise executor above runs synchronously, so `timer` is always
+        // assigned by the time the wrapped promise settles; the cast only
+        // satisfies the definite-assignment analysis.
+        clock.clearTimeout(timer as TimerHandle);
+    }
 }
 
 /**
