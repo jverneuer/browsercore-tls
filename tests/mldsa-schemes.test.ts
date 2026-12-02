@@ -236,6 +236,30 @@ describe("(b) a peer signing with ML-DSA against a non-ML-DSA key is rejected fa
         expect((thrown as TlsMlDsaUnsupportedError).message).toContain("no ML-DSA backend");
         expect(spy.calls()).toBe(0);
     });
+
+    // mldsa65/87 drive the two wireToSignatureSchemeName arms that mldsa44
+    // does not reach (handshake-messages.ts): the code must map the wire value
+    // BEFORE the key/scheme gate, or these would surface as a generic
+    // wrong-signature-type error naming nothing.
+    it.each([
+        ["mldsa65", 0x0905],
+        ["mldsa87", 0x0906],
+    ] as const)("CertificateVerify with %s: TlsMlDsaUnsupportedError, no provider call", (schemeName, schemeWire) => {
+        const body = certificateVerifyBody(schemeWire, new Uint8Array(64).fill(0x77));
+        const spy = spyingProvider();
+        let thrown: unknown;
+        try {
+            verifyCertificateVerify(body, RSA_CERT.subjectPublicKeyInfo, TRANSCRIPT, "SHA-256", spy.provider, [schemeName]);
+        } catch (error) {
+            thrown = error;
+        }
+        expect(thrown).toBeInstanceOf(TlsMlDsaUnsupportedError);
+        const error = thrown as TlsMlDsaUnsupportedError;
+        expect(error.phase).toBe("certificate_verify");
+        expect(error.scheme).toBe(schemeName);
+        expect(error.schemeWire).toBe(schemeWire);
+        expect(spy.calls()).toBe(0);
+    });
 });
 
 describe("(a) a server certificate whose SPKI is ML-DSA is rejected fail-closed", () => {
@@ -255,6 +279,37 @@ describe("(a) a server certificate whose SPKI is ML-DSA is rejected fail-closed"
         expect(error.message).toContain("ML-DSA certificate key");
         expect(error.message).toContain("id-ML-DSA-44");
         expect(spy.calls()).toBe(0);
+    });
+
+    // The suite/certificate key-type gate fires BEFORE the signature-scheme
+    // gate, so an ECDHE_RSA suite paired with an ML-DSA certificate key fails
+    // there; the diagnostic names the ML-DSA key (describePeerKey's ml-dsa arm,
+    // server-key-exchange.ts) rather than "unsupported algorithm OID".
+    it("an ECDHE_RSA suite with an ML-DSA certificate key fails the suite/key match naming ML-DSA", () => {
+        const mlDsaCert = { ...RSA_CERT, subjectPublicKeyInfo: ML_DSA_SPKI };
+        const message = buildServerKeyExchangeMessage("secp256r1", fakePoint("secp256r1"), 0x0804, pattern(64, 0x66));
+        const ske = parseServerKeyExchange(message.subarray(4));
+        let thrown: unknown;
+        try {
+            verifyServerKeyExchange({
+                ske,
+                serverCertificate: mlDsaCert,
+                negotiatedSuite: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                clientRandom: new Uint8Array(32),
+                serverRandom: new Uint8Array(32),
+                offeredSchemes: ["rsa_pss_rsae_sha256"],
+                provider,
+            });
+        } catch (error) {
+            thrown = error;
+        }
+        expect(thrown).toBeInstanceOf(TlsHandshakeError);
+        expect(thrown).not.toBeInstanceOf(TlsMlDsaUnsupportedError);
+        const error = thrown as TlsHandshakeError;
+        expect(error.phase).toBe("server_key_exchange");
+        expect(error.message).toContain(
+            "an ML-DSA key (FIPS 204, algorithm OID 2.16.840.1.101.3.4.3.17)",
+        );
     });
 
     it("the ML-DSA rejection is still a TlsHandshakeError (alert mapping routes it to illegal_parameter)", () => {
