@@ -1247,27 +1247,64 @@ describe("RFC 5246 CBC record protection", () => {
         });
     });
 
-    it.each(CBC_SUITES)("$name: a failed padding check reads as zero padding and still needs the MAC", (suite) => {
+    it.each(CBC_SUITES)("$name: a failed padding check rejects the record even when the failure reading's MAC verifies", (suite) => {
         const fixture = makeCbcProtection(suite);
-        const plaintext = plaintextFixture(11);
-        // content (11) || MAC (20) || one byte claiming three padding bytes
-        // that are not there (32 bytes). The padding check fails, so the
-        // record is read with zero padding: 11 bytes of content, and the MAC
-        // verifies. Reporting the padding failure instead would let a peer
-        // tell it apart from a MAC failure (POODLE's padding oracle).
-        const body = Buffer.concat([Buffer.from(plaintext), oracleCbcMac(fixture.client.macKey, 9n, ContentType.APPLICATION_DATA, plaintext), Buffer.from([0x03])]);
-        const fragment = oracleCbcSealBody(suite.opensslCipher, fixture.client.key, fixture.client.iv, body);
-        expect(fixture.protection.openClient(9n, ContentType.APPLICATION_DATA, fragment)).toEqual(plaintext);
+        // BoringSSL (crypto/cipher/e_tls.cc): a failed padding check reads as no
+        // padding removed, the MAC is computed for that reading too, and the
+        // record is rejected whatever it says (`good &= padding_ok`). Here that
+        // reading verifies: content || MAC with nothing after it. The padding
+        // check fails because the last byte of the MAC poses as a padding
+        // length the bytes before it do not confirm.
+        let plaintext: Uint8Array = new Uint8Array();
+        let mac: Buffer = Buffer.alloc(0);
+        for (let length = 12; length < 400; length++) {
+            const candidate = plaintextFixture(length);
+            const candidateMac = oracleCbcMac(fixture.client.macKey, 9n, ContentType.APPLICATION_DATA, candidate);
+            const declared = candidateMac[candidateMac.length - 1];
+            if (declared !== 0 && declared !== 0xff && candidateMac[candidateMac.length - 2] !== declared) {
+                plaintext = candidate;
+                mac = candidateMac;
+                break;
+            }
+        }
+        expect(mac.length).toBe(CBC_MAC_LENGTH);
+        const fragment = oracleCbcSealBody(suite.opensslCipher, fixture.client.key, fixture.client.iv, Buffer.concat([Buffer.from(plaintext), mac]));
+        expectTypedDecryptError(() => {
+            fixture.protection.openClient(9n, ContentType.APPLICATION_DATA, fragment);
+        });
     });
 
-    it.each(CBC_SUITES)("$name: ciphertext above 2^14 + 2048 → TlsDecryptError", (suite) => {
+    it.each(CBC_SUITES)("$name: the padding scan visits all 256 possible positions", (suite) => {
         const fixture = makeCbcProtection(suite);
-        // IV(16) + 18 448 ciphertext: a multiple of the 16-byte block, above
-        // the RFC 5246 §6.2.1 TLSCiphertext cap of 18 432.
-        const oversized = new Uint8Array(16 + 18_448);
+        const plaintext = plaintextFixture(12);
+        const mac = oracleCbcMac(fixture.client.macKey, 10n, ContentType.APPLICATION_DATA, plaintext);
+        // content (12) || MAC (20) || 256 bytes of 0xff: the padding_length byte
+        // claims 255 padding bytes, exactly what precedes it, and the bound
+        // holds (288 >= 21 + 255). The widest legal padding opens.
+        const padding = Buffer.alloc(256, 0xff);
+        const seal = (field: Buffer): Uint8Array => oracleCbcSealBody(suite.opensslCipher, fixture.client.key, fixture.client.iv, Buffer.concat([Buffer.from(plaintext), mac, field]));
+        expect(fixture.protection.openClient(10n, ContentType.APPLICATION_DATA, seal(padding))).toEqual(plaintext);
+        // The OLDEST padding byte is scan position 255. A scan that stops one
+        // position early misses it, and the declared reading would verify.
+        padding[0] = 0xfe;
         expectTypedDecryptError(() => {
-            fixture.protection.openServer(0n, ContentType.APPLICATION_DATA, oversized);
+            fixture.protection.openClient(10n, ContentType.APPLICATION_DATA, seal(padding));
         });
+    });
+
+    it.each(CBC_SUITES)("$name: the size cap is the whole fragment, record IV included (2^14 + 2048)", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        // RFC 5246 §6.2.1 caps TLSCiphertext.length. At the cap the size check
+        // passes and the record fails later, as any unauthenticated record does;
+        // one block over the cap it fails on the size check itself.
+        const atCap = new Uint8Array(16 + 18_416);
+        const oneBlockOver = new Uint8Array(16 + 18_432);
+        expect(expectTypedDecryptError(() => {
+            fixture.protection.openServer(0n, ContentType.APPLICATION_DATA, atCap);
+        }).cause?.message).toContain("MAC mismatch");
+        expect(expectTypedDecryptError(() => {
+            fixture.protection.openServer(0n, ContentType.APPLICATION_DATA, oneBlockOver);
+        }).cause?.message).toContain("exceeds 2^14 + 2048");
     });
 
     it.each(CBC_SUITES)("$name: opened plaintext above 2^14 → TlsDecryptError", (suite) => {

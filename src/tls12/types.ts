@@ -145,7 +145,7 @@ export interface Tls12CbcCipherSuiteInfo {
     readonly cipher: Tls12CbcCipher;
     /** MAC algorithm (RFC 5246 §6.2.3.1). */
     readonly macAlgorithm: Tls12CbcMacAlgorithm;
-    /** MAC-key length in octets: 20 for HMAC-SHA1 (RFC 5246 §6.2.3.1, §6.3). */
+    /** MAC-key length in octets: 20 for HMAC-SHA1 (RFC 5246 Appendix C, MAC table). */
     readonly macKeyLength: number;
     /** Encryption-key length in octets (16 for AES-128, 32 for AES-256). */
     readonly keyLength: number;

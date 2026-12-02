@@ -402,16 +402,18 @@ function maskIfNotLessThan(a: number, b: number): number {
  * the declared padding must carry the padding length; the MAC must verify.
  *
  * Everything after the size checks reads decrypted bytes, so none of it may
- * branch on their value, index by their value, or repeat a secret number of
- * times (the Lucky Thirteen family). The shape is BoringSSL's
- * (`EVP_tls_cbc_remove_padding`, crypto/cipher/tls_cbc.cc): a fixed-size
- * padding scan, a failed padding check read as zero padding rather than
- * reported, and both candidate MACs computed before the verdict is consulted.
- * What a provider-level HMAC cannot hide is the cost of the second MAC, whose
- * input length follows the declared padding byte; the verdict itself never
- * changes what is computed. EVERY failure throws the same
- * {@link TlsDecryptError} the AEAD open path throws, and a padding failure
- * carries the same cause text as a MAC failure.
+ * branch on the verdict before the MAC check, index by their value, or repeat
+ * a secret number of times (the Lucky Thirteen family). The padding scan is
+ * BoringSSL's `EVP_tls_cbc_remove_padding` (crypto/cipher/tls_cbc.cc): a fixed
+ * number of positions, masks instead of branches. The MAC check is what a
+ * provider-level HMAC allows of BoringSSL's rule (crypto/cipher/e_tls.cc): both
+ * readings are MAC'd before the verdict is consulted, and only the declared
+ * reading can accept — a failed padding check rejects the record whatever the
+ * other MAC says. What this cannot hide, and BoringSSL does with
+ * `EVP_sha1_final_with_secret_suffix`: the declared reading's HMAC input
+ * length follows the padding byte, so its cost moves in 64-byte steps with it.
+ * EVERY failure throws the same {@link TlsDecryptError} the AEAD open path
+ * throws, and a padding failure carries the same cause text as a MAC failure.
  */
 function openTls12CbcFragment(
     crypto: Tls12CbcCapableProvider,
@@ -435,8 +437,9 @@ function openTls12CbcFragment(
     if (ciphertextLength % TLS12_CBC_BLOCK_SIZE !== 0) {
         reject(`ciphertext length ${ciphertextLength} is not a multiple of the ${TLS12_CBC_BLOCK_SIZE}-byte block`);
     }
-    if (ciphertextLength > TLS12_CBC_MAX_CIPHERTEXT_LENGTH) {
-        reject(`ciphertext length ${ciphertextLength} exceeds 2^14 + 2048 (${TLS12_CBC_MAX_CIPHERTEXT_LENGTH})`);
+    // RFC 5246 §6.2.1 caps TLSCiphertext.length — the whole fragment, record IV included.
+    if (fragment.length > TLS12_CBC_MAX_CIPHERTEXT_LENGTH) {
+        reject(`fragment length ${fragment.length} exceeds 2^14 + 2048 (${TLS12_CBC_MAX_CIPHERTEXT_LENGTH})`);
     }
     const iv = fragment.subarray(0, TLS12_CBC_IV_LENGTH);
     const ciphertext = fragment.subarray(TLS12_CBC_IV_LENGTH);
@@ -466,27 +469,30 @@ function openTls12CbcFragment(
     }
     // paddingGood keeps 0xff only if no masked comparison differed.
     const paddingOk = ((paddingGood & 0xff) + 1) >> 8;
-    // MAC check. The verdict decides where the content ends and the MAC sits.
-    // A failed padding check reads as zero padding instead of failing on its
-    // own: telling "good padding, bad MAC" from "bad padding" would give
-    // POODLE its padding oracle. Both readings are therefore MAC'd on every
-    // record, and the verdict only selects between the finished results. The
-    // declared reading overruns the record when declaredPadding is too large;
-    // it is clamped so the candidate is still computed, and never selected.
-    const zeroContentLength = body.length - overhead;
-    const declaredContentLength = zeroContentLength - declaredPadding;
-    const declaredMacOffset = Math.max(0, declaredContentLength);
+    // MAC check, BoringSSL's rule (crypto/cipher/e_tls.cc, the CBC open): the
+    // padding verdict decides where the content ends; a failed check reads as
+    // no padding removed (`good & (padding_length + 1)`), the MAC is computed
+    // for that reading too, and the record is then rejected whatever it says
+    // (`good &= padding_ok`). Both readings are therefore MAC'd on every
+    // record and the work never depends on the verdict, so "bad padding" and
+    // "bad MAC" end in the same error after the same computation (POODLE's
+    // padding oracle needs them to differ). The declared reading overruns the
+    // record when the padding is too long; it is clamped so it is still
+    // computed, and the bound in the scan guarantees it is never selected.
+    const declaredContentLength = body.length - overhead - declaredPadding;
     // 1 when the MAC bytes at `offset` verify over the `offset` bytes before them.
     const macOk = (offset: number): number => {
         const received = body.subarray(offset, offset + TLS12_CBC_MAC_LENGTH);
         return constantTimeEqual(received, tls12CbcMac(crypto.hmacSha1, macKey, seq, contentType, body.subarray(0, offset))) ? 1 : 0;
     };
-    const zeroMacOk = macOk(zeroContentLength);
-    const declaredMacOk = macOk(declaredMacOffset);
-    if (((paddingOk & declaredMacOk) | ((1 - paddingOk) & zeroMacOk)) !== 1) {
+    const macs = {
+        failure: macOk(body.length - TLS12_CBC_MAC_LENGTH), // padding_length byte counted as content
+        declared: macOk(Math.max(0, declaredContentLength)),
+    };
+    if ((paddingOk & macs.declared) !== 1) {
         reject("MAC mismatch");
     }
-    const contentLength = paddingOk === 1 ? declaredContentLength : zeroContentLength;
+    const contentLength = declaredContentLength;
     if (contentLength > TLS12_CBC_MAX_PLAINTEXT_LENGTH) {
         reject(`plaintext length ${contentLength} exceeds 2^14 (${TLS12_CBC_MAX_PLAINTEXT_LENGTH})`);
     }

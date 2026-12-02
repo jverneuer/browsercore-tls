@@ -228,8 +228,8 @@ export const TLS12_CBC_IV_LENGTH = 16 as const;
 export const TLS12_CBC_MAC_LENGTH = 20 as const;
 
 /**
- * RFC 5246 §6.2.1: TLSCiphertext.fragment is capped at 2^14 + 2048 octets
- * (the CBC ciphertext — record IV + content + MAC + padding — must fit).
+ * RFC 5246 §6.2.1: TLSCiphertext.length — the whole CBC fragment, record IV
+ * included — is capped at 2^14 + 2048 octets.
  */
 export const TLS12_CBC_MAX_CIPHERTEXT_LENGTH = 18_432 as const;
 
