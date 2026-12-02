@@ -778,9 +778,10 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
   carry them fails at the ServerHello with `TlsHandshakeError` at phase
   `server_hello`, before another byte is read or sent — where the
   unsupported-suite rejection happened before the suites existed. The error
-  maps to the handshake_failure alert, and like every early handshake failure
-  of this client that alert is not written: `sendAlert` drops alerts until a
-  session exists (tracked in #130), so the peer sees the connection close.
+  maps to the handshake_failure alert. Like every early handshake failure of
+  this client it is written as ONE plaintext record (`15 03 03 00 02 02 28`)
+  before the transport closes: `sendAlert` sends a fatal alert in clear while
+  no record protection is active on the write side (tls#130).
 - CBC records are opened by BoringSSL's rules. The padding scan is
   `EVP_tls_cbc_remove_padding` (crypto/cipher/tls_cbc.cc): a fixed number of
   positions whatever the padding_length says, masks instead of branches. The
@@ -864,11 +865,11 @@ drives the outcome end to end:
   §4.2 lets the ServerHello carry the extension in ANY position (must-be-last
   binds the ClientHello only), so position is not checked. Every violation is
   the typed `TlsPskSelectionError` carrying that alert. These failures abort
-  before any handshake traffic key exists, so no alert record goes on the
-  wire; the alert description rides the typed error only (BoringSSL sends
-  the same verdicts as plaintext alerts; sending our alert pre-keys is
-  tracked in tls#96). An unsolicited `pre_shared_key` inside a
-  HelloRetryRequest aborts the same way.
+  before any handshake traffic key exists, so the alert is written as ONE
+  plaintext record (`15 03 03 00 02 02 <description>`) — BoringSSL sends the
+  same verdicts as plaintext alerts before its write cipher state is installed
+  (tls#130). An unsolicited `pre_shared_key` inside a HelloRetryRequest aborts
+  the same way.
 - No `pre_shared_key` in the ServerHello means the server declined: the full
   handshake proceeds unchanged.
 - On acceptance, the key schedule mixes the ticket PSK as the early secret's
