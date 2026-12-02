@@ -344,12 +344,21 @@ describe("Tls13ServerHelloError — every gate's typed reason and alert", () => 
         expect((err as Tls13ServerHelloError).alert).toBe(50);
     });
 
-    it("the pre-existing decode classes keep their names and phase", () => {
+    it("the pre-existing decode classes keep their names, phase and no policy alert", () => {
+        // The decode classes are NOT Tls13ServerHelloError: a grammar failure
+        // carries no per-violation reason/alert (errorToAlertDescription maps
+        // them to decode_error by the explicit class branch in tls.ts).
         const truncated = catchParse(new Uint8Array(2 + 32));
         expect(truncated).toBeInstanceOf(Tls13ServerHelloDecodeError);
+        expect(truncated).not.toBeInstanceOf(Tls13ServerHelloError);
+        expect((truncated as unknown as { alert?: number }).alert).toBeUndefined();
+        expect((truncated as unknown as { reason?: string }).reason).toBeUndefined();
         expect(truncated.phase).toBe("server_hello");
         const legacy = catchParse(buildServerHelloBody({ legacyVersion: 0x0304 }));
         expect(legacy).toBeInstanceOf(Tls13ServerHelloLegacyVersionError);
+        expect(legacy).not.toBeInstanceOf(Tls13ServerHelloError);
+        expect((legacy as unknown as { alert?: number }).alert).toBeUndefined();
+        expect((legacy as unknown as { reason?: string }).reason).toBeUndefined();
         expect(legacy.phase).toBe("server_hello");
     });
 });
