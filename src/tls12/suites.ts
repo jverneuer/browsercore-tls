@@ -31,7 +31,7 @@ import type { Tls12CipherSuiteInfo } from "./types.js";
  * ECDHE AEAD suites, the two ECDHE_RSA AES-CBC fallback suites, and the four
  * static-RSA suites.
  *
- * AEAD rows (RFC 5289 §5 / RFC 7905 §3 / RFC 5288 §3): the four ECDHE
+ * AEAD rows (RFC 5289 §3 / RFC 7905 §2 / RFC 5288 §3): the four ECDHE
  * AES-GCM suites (0xC02B, 0xC02F, 0xC02C, 0xC030), the two
  * ChaCha20-Poly1305 suites (0xCCA9, 0xCCA8) and the two static-RSA AES-GCM
  * suites (0x009C, 0x009D).
@@ -40,15 +40,14 @@ import type { Tls12CipherSuiteInfo } from "./types.js";
  *   octets ("salt length (SecurityParameters.fixed_iv_length) is 4 octets",
  *   RFC 5288 §3, the AES-GCM parameter document RFC 5289 references).
  * - ChaCha20-Poly1305 suites: PRF hash SHA-256, 32-byte key, fixed IV 12
- *   bytes ("SecurityParameters.fixed_iv_length is twelve bytes", RFC 7905 §3;
+ *   bytes ("SecurityParameters.fixed_iv_length is twelve bytes", RFC 7905 §2;
  *   AEAD_CHACHA20_POLY1305 takes a 256-bit key, RFC 7905 §2).
  *
- * CBC rows — HMAC-SHA1 ("all of the RFC 4492 suites use HMAC-SHA1 as their
- * MAC algorithm", RFC 5289 §1; 20-byte key and 20-byte MAC, the `SHA` row of
- * RFC 5246 Appendix C's MAC table), 16/32-byte encryption key, 16-byte record
- * IV (the AES block size, RFC 5246 §6.2.3.2), PRF SHA-256 (RFC 5246 §5: the
- * SHA-256 PRF serves suites defined in documents published before it under
- * TLS 1.2). The two ECDHE_RSA rows are RFC 4492 §6
+ * CBC rows — HMAC-SHA1 (RFC 5246 §6.2.3.1; 20-byte key and 20-byte MAC, the
+ *   `SHA` row of RFC 5246 Appendix C's MAC table), 16/32-byte encryption key,
+ *   16-byte record IV (the AES block size, RFC 5246 §6.2.3.2), PRF SHA-256
+ *   (RFC 5246 §5: the SHA-256 PRF serves suites defined in documents published
+ *   before it under TLS 1.2). The two ECDHE_RSA rows are RFC 4492 §6
  * (TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA = {0xC0, 0x13},
  * TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA = {0xC0, 0x14}); the two static-RSA rows
  * are RFC 5246 Appendix C (TLS_RSA_WITH_AES_128_CBC_SHA = {0x00, 0x2F},
@@ -223,7 +222,7 @@ export type Tls12SupportedCipherSuiteRow = (typeof TLS12_SUPPORTED_CIPHER_SUITES
 
 /**
  * The TLS 1.2 AEAD suite names, DERIVED from the table above — the `name`
- * literals of the rows whose `kind` is "AEAD" (RFC 5288 §2, RFC 7905 §2: the
+ * literals of the rows whose `kind` is "AEAD" (RFC 5289 §3, RFC 7905 §2: the
  * AES-GCM and ChaCha20-Poly1305 ECDHE suites). One definition: a suite can
  * only join the union by being added to the table with its full
  * derivation/protection parameter row, so the type, the guard and both

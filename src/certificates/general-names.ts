@@ -311,7 +311,7 @@ export function formatIpAddress(bytes: Uint8Array): string {
 }
 
 /**
- * OID of the pkcs-9 emailAddress attribute (RFC 2985 §5.3.1) — the subject
+ * OID of the pkcs-9 emailAddress attribute (RFC 2985 §5.2.1) — the subject
  * attribute the rfc822Name constraint applies to when the certificate has no
  * subjectAltName (BoringSSL verify_name_match.cc FindEmailAddressesInName,
  * `kTypeEmailAddressOid`).

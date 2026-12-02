@@ -8,13 +8,13 @@
  * TLS 1.3 (RFC 8446 §5.2) in ALL of nonce construction, AAD layout, and
  * fragment carriage:
  *
- * - AES-GCM suites (RFC 5288 §2–§3): per-record nonce = fixed_iv (4 bytes)
+ * - AES-GCM suites (RFC 5288 §3): per-record nonce = fixed_iv (4 bytes)
  *   || explicit nonce (8 bytes); the explicit nonce is carried at the START
  *   of the GeneralFragment; additional data = seq_num (8, big-endian) ||
  *   TLSCompressed.type (1) || TLSCompressed.version (2, 0x0303) ||
  *   TLSCompressed.length (2, big-endian); fragment = explicit || ciphertext
  *   || tag (16).
- * - ChaCha20-Poly1305 suites (RFC 7905 §2–§3): nonce = write_iv (12) XOR
+ * - ChaCha20-Poly1305 suites (RFC 7905 §2): nonce = write_iv (12) XOR
  *   (four zero bytes || seq_num (8, big-endian)); NO explicit nonce on the
  *   wire; identical AAD layout; fragment = ciphertext || tag (16).
  * - CBC suites (RFC 5246 §6.2.3.1/§6.2.3.2): MAC-then-encrypt with HMAC-SHA1

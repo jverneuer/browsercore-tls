@@ -37,8 +37,8 @@ import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite, type Tls12Cbc
  * Type guard: is a negotiated suite one of the eight TLS 1.2 AEAD suites
  * this module protects (the six ECDHE AEAD suites and the two static-RSA
  * AES-GCM suites)? Membership is tested against the single suite table in
- * `./suites.js` (RFC 5288 §2, RFC 7905 §2), NOT a local list — one source of
- * truth for both the key-derivation and record-protection consumers.
+ * `./suites.js` (RFC 5289 §3, RFC 7905 §2, RFC 5288 §3), NOT a local list — one
+ * source of truth for both the key-derivation and record-protection consumers.
  *
  * AEAD-ONLY by design: the CBC suites are supported too, but they dispatch to
  * a different record-protection member, so callers that specifically need the
@@ -73,7 +73,7 @@ export function isTls12SupportedCipherSuite(suite: CipherSuite): suite is Tls12S
 export interface Tls12DirectionKeyMaterial {
     /**
      * Encryption key: 16 bytes for the AES-128 suites, 32 bytes for the
-     * AES-256 and ChaCha20-Poly1305 suites (RFC 5288 §2, RFC 7905 §2).
+     * AES-256 and ChaCha20-Poly1305 suites (RFC 5289 §3, RFC 7905 §2, RFC 5288 §3).
      */
     readonly key: Uint8Array;
     /**

@@ -320,7 +320,7 @@ type ExtendResult =
  * so the sweep never relaxes it.
  */
 const SHA1_CERTIFICATE_SCHEME_BY_OID: ReadonlyMap<string, "rsa_pkcs1_sha1" | "ecdsa_sha1"> = new Map([
-    ["1.2.840.113549.1.1.5", "rsa_pkcs1_sha1"], // sha1WithRSAEncryption (RFC 3279 §2.2.3)
+    ["1.2.840.113549.1.1.5", "rsa_pkcs1_sha1"], // sha1WithRSAEncryption (RFC 3279 §2.2.1)
     ["1.2.840.10045.4.1", "ecdsa_sha1"], // ecdsa-with-SHA1 (RFC 3279 §2.2.3)
 ]);
 
