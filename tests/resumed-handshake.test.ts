@@ -126,6 +126,7 @@ function concatBytes(...chunks: Uint8Array[]): Uint8Array {
 }
 
 const ContentTypeHandshake = 22; // ContentType.HANDSHAKE
+const ContentTypeChangeCipherSpec = 20; // ContentType.CHANGE_CIPHER_SPEC
 
 // ---------------------------------------------------------------------------
 // Independent RFC 8446 §7.1 oracle — node:crypto only, no src/ code.
@@ -566,9 +567,11 @@ describe("resumed handshake end-to-end (TlsServerSim resumption mode)", () => {
         // resumed flight, so no peer certificate exists.
         expect(conn.peerCertificate).toBeUndefined();
         expect(conn.alpnProtocol).toBe("h2");
-        // The client still sends its Finished under the PSK-derived handshake keys.
-        expect(transport.written.length).toBe(2);
-        expect(transport.written[1]![0]).toBe(23);
+        // The client still sends its Finished under the PSK-derived handshake
+        // keys, after the RFC 8446 Appendix D.4 compatibility ChangeCipherSpec.
+        expect(transport.written.length).toBe(3);
+        expect(transport.written[1]![0]).toBe(ContentTypeChangeCipherSpec);
+        expect(transport.written[2]![0]).toBe(23);
     });
 
     it("rejects an unsolicited pre_shared_key inside the HelloRetryRequest", async () => {

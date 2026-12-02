@@ -896,6 +896,69 @@ export class Tls13ServerHelloLegacyVersionError extends TlsHandshakeError {
 }
 
 /**
+ * Why a TLS 1.3 ServerHello was rejected by {@link parseServerHello}'s policy
+ * gates. One reason per acceptance rule, at the granularity BoringSSL's client
+ * answers them (ssl/tls13_client.cc `do_read_hello_retry_request` /
+ * `do_read_server_hello`, ssl/handshake_client.cc `ssl_parse_server_hello` /
+ * `parse_server_version`, ssl/ssl_versions.cc `ssl_supports_version`); each
+ * reason maps to the alert BoringSSL sends for that failure.
+ */
+export type Tls13ServerHelloFailureReason =
+    /** The selected cipher suite was not one this client offered (SSL_R_WRONG_CIPHER_RETURNED). */
+    | "cipher-suite-not-offered"
+    /** The supported_versions extension selected a version absent from the offered list. */
+    | "version-not-offered"
+    /** The selected version is outside this client's supported set (SSL_R_UNSUPPORTED_PROTOCOL). */
+    | "unsupported-version"
+    /** ServerHello.random ends in a RFC 8446 §4.1.3 downgrade sentinel (SSL_R_TLS13_DOWNGRADE). */
+    | "downgrade-sentinel"
+    /** compression_method was not the null method (SSL_R_DECODE_ERROR in the TLS 1.3 re-parse). */
+    | "compression-method"
+    /** The required supported_versions extension was absent (SSL_R_SECOND_SERVERHELLO_VERSION_MISMATCH). */
+    | "missing-supported-versions"
+    /** The supported_versions body was not exactly one uint16 (SSL_R_DECODE_ERROR). */
+    | "malformed-supported-versions";
+
+/**
+ * A TLS 1.3 ServerHello policy violation (RFC 8446 §4.1.3, §4.2.1). A subclass
+ * of {@link TlsHandshakeError} with phase fixed to "server_hello" whose `alert`
+ * is the RFC 8446 §6 description BoringSSL sends for the matched rule — the
+ * connection's abort path forwards it by CLASS identity (the class-first table
+ * in `errorToAlertDescription`), before the legacy message-substring fallback.
+ *
+ * BoringSSL names the alert per violation rather than answering every
+ * ServerHello rejection with handshake_failure: the cipher check in
+ * `do_read_hello_retry_request` (ssl/tls13_client.cc:208-216) and its recheck
+ * in `do_read_server_hello` (:452-456) send SSL_R_WRONG_CIPHER_RETURNED +
+ * SSL_AD_ILLEGAL_PARAMETER; the TLS 1.3 re-parse's fixed-legacy-values gate
+ * (`parse_server_hello_tls13`, :125-131) sends SSL_R_DECODE_ERROR +
+ * SSL_AD_DECODE_ERROR; the supported_versions recheck (:498-507) sends
+ * SSL_R_SECOND_SERVERHELLO_VERSION_MISMATCH + SSL_AD_ILLEGAL_PARAMETER; the
+ * version-support gate (`ssl_supports_version`, ssl/handshake_client.cc
+ * :573-576) sends SSL_R_UNSUPPORTED_PROTOCOL + SSL_AD_PROTOCOL_VERSION; and
+ * the TLS 1.2 anti-downgrade check (ssl/handshake_client.cc:658-698) sends
+ * SSL_R_TLS13_DOWNGRADE + SSL_AD_ILLEGAL_PARAMETER.
+ *
+ * The pre-existing {@link Tls13ServerHelloDecodeError} (truncated grammar) and
+ * {@link Tls13ServerHelloLegacyVersionError} (legacy_version != 0x0303) cover
+ * the grammar's decode_error outcomes; this class covers the gates that used
+ * to throw a bare `TlsHandshakeError`, which the phase fallback mapped to
+ * handshake_failure (40).
+ */
+export class Tls13ServerHelloError extends TlsHandshakeError {
+    public readonly reason: Tls13ServerHelloFailureReason;
+    /** RFC 8446 §6 alert description the connection sends before teardown. */
+    public readonly alert: number;
+
+    constructor(reason: Tls13ServerHelloFailureReason, alert: number, message: string) {
+        super("server_hello", { cause: new Error(message) });
+        this.name = "Tls13ServerHelloError";
+        this.reason = reason;
+        this.alert = alert;
+    }
+}
+
+/**
  * The TLS 1.3 CertificateVerify's signature scheme failed the
  * offered-list / certificate-key compatibility gate. BoringSSL's TLS 1.3
  * client runs `tls12_check_peer_sigalg` on the CertificateVerify scheme

@@ -98,11 +98,13 @@ describe("connectTls full handshake (runHandshake)", () => {
         expect(conn.cipherSuite).toBe("TLS_AES_128_GCM_SHA256");
         expect(conn.protocolVersion).toEqual(TLS_1_3);
 
-        // The client wrote two things: the ClientHello (plaintext) and the
+        // The client wrote three things: the ClientHello (plaintext), the
+        // RFC 8446 Appendix D.4 compatibility ChangeCipherSpec, and the
         // client Finished (encrypted APPLICATION_DATA).
-        expect(transport.written.length).toBe(2);
+        expect(transport.written.length).toBe(3);
         expect(transport.written[0]![0]).toBe(ContentType.HANDSHAKE);
-        expect(transport.written[1]![0]).toBe(ContentType.APPLICATION_DATA);
+        expect(transport.written[1]![0]).toBe(ContentType.CHANGE_CIPHER_SPEC);
+        expect(transport.written[2]![0]).toBe(ContentType.APPLICATION_DATA);
     });
 
     it("completes the handshake when the server uses an injected X25519Backend (breaks circular masking)", async () => {
@@ -179,17 +181,19 @@ describe("connectTls full handshake (runHandshake)", () => {
             0x08, 0x00, 0x00, 0x06, 0x00, 0x04, 0x44, 0xcd, 0x00, 0x00,
         ]);
 
-        // Flight order on the wire: ClientHello (plaintext), client
-        // application_settings record, client Finished record.
-        expect(transport.written.length).toBe(3);
+        // Flight order on the wire: ClientHello (plaintext), compatibility
+        // ChangeCipherSpec, client application_settings record, client Finished
+        // record.
+        expect(transport.written.length).toBe(4);
         expect(transport.written[0]![0]).toBe(ContentType.HANDSHAKE);
-        expect(transport.written[1]![0]).toBe(ContentType.APPLICATION_DATA);
+        expect(transport.written[1]![0]).toBe(ContentType.CHANGE_CIPHER_SPEC);
         expect(transport.written[2]![0]).toBe(ContentType.APPLICATION_DATA);
+        expect(transport.written[3]![0]).toBe(ContentType.APPLICATION_DATA);
         // The application_settings record is the FIRST encrypted handshake
         // record (client AEAD seq 0) and Finished the second (seq 1) — the
         // server reads EE first (its absence is the GFE rejection).
-        const eeRecord = transport.written[1]!;
-        const finRecord = transport.written[2]!;
+        const eeRecord = transport.written[2]!;
+        const finRecord = transport.written[3]!;
         expect(eeRecord.length).toBe(5 + 10 + 1 + 16); // header + EE msg + inner type + AEAD tag
         expect(finRecord.length).toBe(5 + 36 + 1 + 16); // header + Finished msg + inner type + AEAD tag
     });
@@ -346,7 +350,10 @@ describe("connectTls full handshake (runHandshake)", () => {
             events: createMockEventProvider(),
         });
         expect(conn.state.state).toBe("open");
-        expect(transport.written.length).toBe(2);
+        // ClientHello, compatibility ChangeCipherSpec (RFC 8446 Appendix D.4),
+        // Finished — no application_settings message.
+        expect(transport.written.length).toBe(3);
+        expect(transport.written[1]![0]).toBe(ContentType.CHANGE_CIPHER_SPEC);
         expect(sim.clientApplicationSettingsMessage).toBeUndefined();
     });
 

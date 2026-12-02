@@ -237,6 +237,59 @@ function applyNegotiation(ctx: HandshakeContext): void {
 }
 
 /**
+ * Write the TLS 1.3 middlebox-compatibility ChangeCipherSpec (RFC 8446
+ * Appendix D.4).
+ *
+ * In compatibility mode the ClientHello carries a non-empty
+ * `legacy_session_id` (RFC 8446 §4.1.2: "In compatibility mode (see
+ * Appendix D.4), this field MUST be non-empty"), and Appendix D.4 says: "If
+ * not offering early data, the client sends a dummy change_cipher_spec record
+ * (see the third paragraph of Section 5) immediately before its second flight.
+ * This may either be before its second ClientHello or before its encrypted
+ * handshake flight." This client offers no early data, so the record belongs
+ * here — after the first ServerHello/HelloRetryRequest has been READ and before
+ * it is parsed, so it precedes whatever the client sends next: the second
+ * ClientHello after a HelloRetryRequest, the encrypted second flight, or a
+ * fatal alert.
+ *
+ * BoringSSL queues exactly one record at this position. The TLS 1.3 state
+ * machine's first state is `state_read_hello_retry_request` (state 0), so the
+ * first ServerHello read runs `do_read_hello_retry_request`
+ * (ssl/tls13_client.cc:184), which calls
+ * `ssl->method->add_change_cipher_spec(ssl)` at :192-197 — "Queue up a
+ * ChangeCipherSpec for whenever we next send something. This will be before
+ * the second ClientHello. If we offered early data, this was already done." —
+ * BEFORE `parse_server_hello_tls13` (:202-203). A normal ServerHello then
+ * transitions to `state_read_server_hello` (:244-247), whose
+ * `do_read_server_hello` (:431) does NOT queue again; the real ServerHello
+ * after an HRR is read by that same function. So the record is sent ONCE, and
+ * the Chrome capture of the normal path confirms it precedes the encrypted
+ * second flight.
+ *
+ * This client's version seam (`parseTls12ServerHello`, src/tls12/server-hello.ts)
+ * plays the role of BoringSSL's `parse_server_version`: it decides TLS 1.3 from
+ * supported_versions. The record is written only once that seam has selected
+ * TLS 1.3, so a TLS 1.2 negotiation gets no TLS 1.3 CCS — the TLS 1.2 driver
+ * sends its own RFC 5246 §7.1 CCS later (src/tls12/driver.ts:1049).
+ *
+ * The record is `14 03 03 00 01 01` (RFC 8446 §5, third paragraph: "an
+ * unencrypted record of type change_cipher_spec consisting of the single byte
+ * value 0x01"). It is not encrypted, so it consumes no AEAD sequence number and
+ * leaves `clientHsSeq` unchanged.
+ */
+async function writeCompatibilityChangeCipherSpec(ctx: HandshakeContext, clientHello: Uint8Array): Promise<void> {
+    // RFC 8446 §4.1.2: the compatibility-mode condition is a non-empty
+    // legacy_session_id. buildClientHello always emits 32 bytes, but the check
+    // is kept so the RFC rule is explicit (a future empty-session-id build
+    // would skip the record, as Appendix D.4 requires).
+    if (tls12ClientHelloSessionId(clientHello).length === 0) {
+        return;
+    }
+    await writeRecord(ctx.transport, ContentType.CHANGE_CIPHER_SPEC, new Uint8Array([0x01]));
+    ctx.onDebug?.("phase: server_hello — compatibility ChangeCipherSpec sent (RFC 8446 Appendix D.4)");
+}
+
+/**
  * What a completed client handshake produced: the TLS 1.3 application secrets
  * (the TLS 1.3 flow), or the established TLS 1.2 record session with its
  * negotiated parameters.
@@ -543,6 +596,13 @@ export async function runClientHandshake(
         ctx.cipherSuite = outcome.cipherSuite;
         return { kind: "tls12", session: outcome.session, peerCertificate: outcome.peerCertificate, alpn: outcome.alpn, cipherSuite: outcome.cipherSuite };
     }
+    // Compatibility ChangeCipherSpec (RFC 8446 Appendix D.4). Written once the
+    // first ServerHello/HelloRetryRequest has been read and the version seam
+    // has selected TLS 1.3, BEFORE parseServerHello validates it — mirroring
+    // BoringSSL's queue in do_read_hello_retry_request (ssl/tls13_client.cc
+    // :192-197) — so it precedes the second ClientHello, the encrypted second
+    // flight, or a fatal alert. See writeCompatibilityChangeCipherSpec.
+    await writeCompatibilityChangeCipherSpec(ctx, clientHello);
     ctx.transcript.push(shMessage.whole);
     const firstHello = parseServerHello(shMessage.whole.subarray(4), {
         cipherSuites: profile.cipherSuites,

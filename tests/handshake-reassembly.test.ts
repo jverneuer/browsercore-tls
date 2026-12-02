@@ -686,11 +686,13 @@ describe("fragmented server flights (RFC 8446 §5.1)", () => {
         expect(sim.clientFlightVerified).toBe(true);
         expect(sim.clientApplicationSettings?.length).toBe(0);
         // Client flight = exactly two encrypted records after the plaintext
-        // ClientHello: application_settings first, Finished second.
-        expect(transport.written).toHaveLength(3);
+        // ClientHello and the RFC 8446 Appendix D.4 compatibility
+        // ChangeCipherSpec: application_settings first, Finished second.
+        expect(transport.written).toHaveLength(4);
         expect(transport.written[0]![0]).toBe(ContentType.HANDSHAKE); // ClientHello
-        expect(transport.written[1]![0]).toBe(ContentType.APPLICATION_DATA); // application_settings
-        expect(transport.written[2]![0]).toBe(ContentType.APPLICATION_DATA); // Finished
+        expect(transport.written[1]![0]).toBe(ContentType.CHANGE_CIPHER_SPEC); // compatibility CCS
+        expect(transport.written[2]![0]).toBe(ContentType.APPLICATION_DATA); // application_settings
+        expect(transport.written[3]![0]).toBe(ContentType.APPLICATION_DATA); // Finished
     });
 });
 
