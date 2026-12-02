@@ -12,13 +12,13 @@
  *   mind", do_read_certificate_status] → ServerKeyExchange (REQUIRED for the
  *   ECDHE suites — `ssl_cipher_requires_server_key_exchange` is true exactly
  *   for SSL_kECDHE, ssl/ssl_cipher.cc:1341-1345, so a flight that moves on
- *   without one aborts unexpected_message, ssl/handshake_client.cc:1073-1081;
+ *   without one aborts unexpected_message, ssl/handshake_client.cc:961-967;
  *   FORBIDDEN for the static-RSA suites — RFC 5246 §7.4.3: "It is not legal
  *   to send the ServerKeyExchange message for the following key exchange
  *   methods: RSA …", so one arriving anyway aborts unexpected_message)
  *   → [CertificateRequest] → ServerHelloDone, which must END the flight —
  *   buffered excess data aborts unexpected_message (SSL_R_EXCESS_HANDSHAKE_DATA,
- *   ssl/handshake_client.cc:1232-1238).
+ *   ssl/handshake_client.cc:1220-1225).
  * - client flight: Certificate (ALWAYS when a CertificateRequest arrived —
  *   `ssl_send_tls12_certificate` with no credential writes exactly the
  *   u24-list-length-0 message, ssl/handshake.cc:463-486; omitted entirely
@@ -68,7 +68,7 @@ import {
     type HandshakePhase,
     type ReceivedAlert,
 } from "../errors.js";
-import { validateParsedCertificateChainForPolicy, type Certificate } from "../connection/handshake-messages.js";
+import { validateParsedCertificateChainForPolicy, type Certificate, type ParsedCertificate } from "../connection/handshake-messages.js";
 import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
 import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildRsaClientKeyExchangeMessage, buildTls12FinishedMessage, type Tls12ParsedServerKeyExchange } from "./messages.js";
@@ -774,12 +774,43 @@ const TLS12_RSA_PRE_MASTER_SECRET_LENGTH = 48;
  * `rsaEncryption` and `id-RSASSA-PSS` SPKI carry an RSA public key (RFC 4055
  * §3.1), the same key-type rule the ServerKeyExchange path applies.
  */
-function assertRsaCertificateKey(suiteName: Tls12SupportedCipherSuite, leaf: Certificate): void {
+function assertRsaCertificateKey(suiteName: Tls12SupportedCipherSuite, leaf: ParsedCertificate): void {
     const peerKey = parseSubjectPublicKeyInfo(leaf.subjectPublicKeyInfo);
     if (peerKey.kind !== "rsa" && peerKey.kind !== "rsa-pss") {
         throw new TlsHandshakeError("client_key_exchange", {
             cause: new Error(
                 `suite ${suiteName} requires an RSA certificate to encrypt the pre-master secret (RFC 5246 §7.4.2, §7.4.7.1), but the server certificate key is ${peerKey.kind}`,
+            ),
+        });
+    }
+}
+
+/**
+ * The static-RSA suites also require the certificate's key to be USABLE for
+ * encryption: RFC 5246 §7.4.2 — "RSA public key; the certificate MUST allow
+ * the key to be used for encryption (the keyEncipherment bit MUST be set if
+ * the key usage extension is present)". A certificate WITHOUT a keyUsage
+ * extension is unrestricted (RFC 5280 §4.2.1.3 makes the extension optional).
+ *
+ * BoringSSL enforces exactly this on the same client path:
+ * `do_send_client_key_exchange` computes
+ * `intended_use = (alg_k & SSL_kRSA) ? key_usage_encipherment :
+ * key_usage_digital_signature` and calls
+ * `ssl_cert_check_key_usage(&leaf_cbs, intended_use)`
+ * (ssl/handshake_client.cc:1372-1377), which returns true when the leaf carries
+ * NO keyUsage extension ("No KeyUsage extension found. return true.",
+ * ssl/ssl_cert.cc:421-422) and false when the extension is present without the
+ * requested bit (`SSL_R_KEY_USAGE_BIT_INCORRECT`, ssl/ssl_cert.cc:413-416).
+ * A failure there is `return ssl_hs_error` — no alert, like the other
+ * cryptographic failures of that function — so this package throws the typed
+ * `TlsHandshakeError` at the same phase (`client_key_exchange`), before
+ * `rsaEncryptPkcs1` is called.
+ */
+function assertRsaCertificateKeyUsage(suiteName: Tls12SupportedCipherSuite, leaf: ParsedCertificate): void {
+    if (leaf.keyUsagePresent && !leaf.keyUsageKeyEncipherment) {
+        throw new TlsHandshakeError("client_key_exchange", {
+            cause: new Error(
+                `suite ${suiteName} encrypts the pre-master secret under the certificate key (RFC 5246 §7.4.2, §7.4.7.1), but the leaf certificate carries a keyUsage extension without the keyEncipherment bit (BoringSSL ssl_cert_check_key_usage, ssl/ssl_cert.cc:349/413-416, SSL_R_KEY_USAGE_BIT_INCORRECT)`,
             ),
         });
     }
@@ -981,6 +1012,7 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
         // (ssl/handshake_client.cc:1424-1431), then RSA-encrypts with
         // RSA_PKCS1_PADDING into a u16-length-prefixed vector (:1435-1440).
         assertRsaCertificateKey(suite.name, leaf);
+        assertRsaCertificateKeyUsage(suite.name, leaf);
         const preMaster = new Uint8Array(TLS12_RSA_PRE_MASTER_SECRET_LENGTH);
         preMaster[0] = 0x03;
         preMaster[1] = 0x03;

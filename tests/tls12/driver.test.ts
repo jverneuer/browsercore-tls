@@ -191,6 +191,47 @@ async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(
     return { outcome, sim: sim as Tls12ServerSim, context };
 }
 
+/**
+ * Like {@link drive} but resolves with the error AND the sim, so a rejection
+ * test can assert what the server observed (e.g. that no ClientKeyExchange
+ * reached it).
+ */
+async function driveAllowingError(
+    simOptions: Tls12SimOptions,
+    overrides: DriveOverrides,
+): Promise<{ error: unknown; sim: Tls12ServerSim }> {
+    const transport = new FakeTransport();
+    let sim: Tls12ServerSim | undefined;
+    transport.write = async (data: Uint8Array): Promise<void> => {
+        transport.written.push(data);
+        if (sim === undefined) {
+            const serverRandom = new Uint8Array(32).fill(0x5a);
+            const hello = overrides.cipherSuite === undefined
+                ? serverHelloMessage(serverRandom)
+                : serverHelloMessage(serverRandom, { cipherSuite: overrides.cipherSuite });
+            sim = new Tls12ServerSim(data.subarray(5), hello, serverRandom, simOptions);
+            transport.readQueue.push(handshakeToRecord(hello));
+            for (const recordBytes of sim.initialRecords()) {
+                transport.readQueue.push(recordBytes);
+            }
+            return;
+        }
+        for (const recordBytes of sim.onClientWrite(data)) {
+            transport.readQueue.push(recordBytes);
+        }
+    };
+    const context = makeContext(transport);
+    const error = await runClientHandshake(
+        context,
+        overrides.profile ?? PROFILE,
+        "example.com",
+        overrides.anchors ?? SIM_ANCHORS,
+        (groups) => generateKeyShares(groups, crypto),
+        1_800_000_000,
+    ).catch((e: unknown) => e);
+    return { error, sim: sim as Tls12ServerSim };
+}
+
 describe("TLS 1.2 handshake driver against the independent sim", () => {
     it("drives the full flight; the sim independently verifies the client Finished", async () => {
         const { outcome, sim, context } = await drive({});
@@ -665,5 +706,48 @@ describe("TLS 1.2 static-RSA suites against the independent sim", () => {
         expect(error).toBeInstanceOf(TlsHandshakeError);
         expect((error as TlsHandshakeError).phase).toBe("client_key_exchange");
         expect((error as TlsHandshakeError).message).toContain("RSA certificate");
+    });
+
+    // RFC 5246 §7.4.2: the RSA key exchange needs a certificate that allows
+    // encryption — "the keyEncipherment bit MUST be set if the key usage
+    // extension is present"; a certificate with NO keyUsage is unrestricted.
+    const rsaKeyUsageAnchor = (pair: string): readonly Uint8Array[] => [
+        pemToDer(readFileSync(fileURLToPath(new URL(`../fixtures/certs/${pair}/ca.pem`, import.meta.url)), "utf8")),
+    ];
+
+    it("rejects a leaf whose keyUsage lacks keyEncipherment before anything is encrypted", async () => {
+        const { error, sim } = await driveAllowingError({ pair: "rsa-keyusage-digital-signature-only" }, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            anchors: rsaKeyUsageAnchor("rsa-keyusage-digital-signature-only"),
+        });
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        const handshakeError = error as TlsHandshakeError;
+        expect(handshakeError.phase).toBe("client_key_exchange");
+        expect(handshakeError.message).toContain("keyEncipherment");
+        // Nothing was encrypted: the client never sent a ClientKeyExchange.
+        expect(sim.result().clientMessages.some((message) => message.type === 16)).toBe(false);
+    });
+
+    it("completes with a leaf whose keyUsage asserts keyEncipherment", async () => {
+        const { outcome, sim } = await drive({ pair: "rsa-keyusage-key-encipherment" }, new Uint8Array(32).fill(0x5a), undefined, undefined, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            anchors: rsaKeyUsageAnchor("rsa-keyusage-key-encipherment"),
+        });
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+        expect(sim.result().rsaPreMasterSecretLength).toBe(48);
+    });
+
+    it("completes with a leaf that carries no keyUsage extension (unrestricted)", async () => {
+        const { outcome, sim } = await drive({ pair: "rsa-keyusage-absent" }, new Uint8Array(32).fill(0x5a), undefined, undefined, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            anchors: rsaKeyUsageAnchor("rsa-keyusage-absent"),
+        });
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+        expect(sim.result().rsaPreMasterSecretLength).toBe(48);
     });
 });

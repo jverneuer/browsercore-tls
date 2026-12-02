@@ -256,6 +256,10 @@ describe("certificate-verification modes over TLS 1.2 (loopback node:tls)", () =
         }
     }, 30_000);
 
+    // This leaf is keyEncipherment-ONLY. The TLS 1.2 ECDHE suite used here needs
+    // no keyEncipherment, so it is accepted; the TLS 1.3 digitalSignature rule
+    // is version-scoped off. (A static-RSA suite WOULD reject this leaf for the
+    // missing keyEncipherment — that rule is pinned in driver.test.ts.)
     it("the TLS 1.3-only leaf digitalSignature rule does NOT fire over TLS 1.2: a keyEncipherment-only leaf is accepted in chrome mode", async () => {
         const server = await startTls12Server("no-digitalsignature", "leaf.pem", "leaf-key.pem");
         const transport = await dial(server.port);

@@ -289,6 +289,23 @@ describe("parseTls12ServerHello — cipher suite (illegal_parameter)", () => {
         expect(accepted.cipherSuite).toBe(name);
     });
 
+    it.each([
+        [0x009c, "TLS_RSA_WITH_AES_128_GCM_SHA256"],
+        [0x009d, "TLS_RSA_WITH_AES_256_GCM_SHA384"],
+        [0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA"],
+        [0x0035, "TLS_RSA_WITH_AES_256_CBC_SHA"],
+    ] as const)("rejects the static-RSA suite 0x%s when it was NOT offered", (code, name) => {
+        // The offered list deliberately names a different suite, so the
+        // "supported AND offered" conjunction must fail on the offered side.
+        const thrown = parseThrows(buildServerHello({ cipherSuite: code }), {
+            ...OFFERED,
+            cipherSuites: [ECDHE_RSA_AES128],
+        });
+        expect(thrown).toBeInstanceOf(Tls12IllegalParameterError);
+        expect((thrown as Tls12IllegalParameterError).message).toContain("was not offered");
+        expect((thrown as Tls12IllegalParameterError).message).toContain(name);
+    });
+
     it("rejects a CBC suite this client did NOT offer", () => {
         const thrown = parseThrows(buildServerHello({ cipherSuite: 0xc014 }), {
             ...OFFERED,
