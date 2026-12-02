@@ -160,8 +160,12 @@ connection 0 of the Chrome 158 capture, `tests/fixtures/chrome-158/connection-0.
 carries profile bytes the builder does not parse — BoringSSL's provisional
 `trust_anchors` (0xCA34) is the first user. Each entry is emitted as
 `uint16 type || uint16 length || body` at the position its `type` has in
-`extensionOrder`; the field name is a cross-repo contract (`@browsercore/profiles`
-carries `tls.opaqueExtensions`, `@browsercore/fetch` forwards it). A type absent
+`extensionOrder`; the field names are a cross-repo contract consumed by
+`@browsercore/profiles` >= 0.2.10 (which carries `tls.opaqueExtensions` and
+`tls.greaseSignatureAlgorithms`) and forwarded by `@browsercore/fetch` >= 0.5.3,
+while a caller of `connectTls` can set either field directly — see
+`tests/clienthello-opaque-extensions.test.ts` and
+`tests/clienthello-grease-signature-algorithms.test.ts`. A type absent
 from `extensionOrder`, a type the builder encodes itself (server_name,
 supported_versions, ECH, ALPS, …), or a duplicated type is a typed
 `TlsHandshakeError` (phase `client_hello`) — see
@@ -180,9 +184,10 @@ with another slot only at the random rate. Off, the body is byte-identical to
 uniformly from {144, 176, 208, 240}, the rule BoringSSL's `setup_ech_grease`
 implements (`ssl/encrypted_client_hello.cc:770-771`,
 `32 * random_size(128/32, 224/32) + aead_overhead(aead)`, with
-`aead_overhead` = 16 for AES-128-GCM and ChaCha20-Poly1305). This applies to
-EVERY profile that sends ECH GREASE; there is no per-profile switch — see
-`tests/clienthello-ech-grease-length.test.ts`.
+`aead_overhead` = 16 for AES-128-GCM and ChaCha20-Poly1305). The rule was
+captured on Chrome 158 only — Firefox and Safari were not captured for this
+field — and it applies to EVERY profile that sends ECH GREASE; there is no
+per-profile switch — see `tests/clienthello-ech-grease-length.test.ts`.
 
 ## TLS signature algorithms (`signature_algorithms`)
 
@@ -195,13 +200,16 @@ order the profile gives, and real Chrome 158 leads its list with them — see
 `tests/mldsa-schemes.test.ts` and `tests/clienthello-chrome158-capture.test.ts`.
 
 **ML-DSA verification is NOT implemented.** No `CryptoProvider` in this stack
-has an ML-DSA backend, so a peer that signs with ML-DSA is rejected fail-closed
-with the typed `TlsMlDsaUnsupportedError` (phase `certificate_verify` or
-`server_key_exchange`, carried on `TlsHandshakeError`), which names the scheme
-and the missing backend; the error-to-alert mapping routes it to
-`illegal_parameter` (47). This covers a server certificate whose SPKI is an
-ML-DSA key and a CertificateVerify / TLS 1.2 ServerKeyExchange whose scheme is
-one of the three — see `tests/mldsa-schemes.test.ts`.
+has an ML-DSA backend (`jverneuer/browsercore-crypto#74`): a peer that signs
+with ML-DSA is rejected fail-closed with the typed `TlsMlDsaUnsupportedError`
+(phase `certificate_verify` or `server_key_exchange`, carried on
+`TlsHandshakeError`), which names the scheme and the missing backend, and the
+error-to-alert mapping routes it to `illegal_parameter` (47) — enforced by
+`tests/mldsa-schemes.test.ts` (rejection) and
+`tests/alert-mapping-coverage.test.ts` (alert). This covers a server
+certificate whose SPKI is an ML-DSA key and a CertificateVerify / TLS 1.2
+ServerKeyExchange whose scheme is one of the three (both exercised in
+`tests/mldsa-schemes.test.ts`).
 
 **Key-type rule.** A signature scheme is only compatible with a key of its own
 type, mirroring BoringSSL `ssl_pkey_supports_algorithm`
