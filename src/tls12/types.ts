@@ -65,11 +65,11 @@ export interface Tls12KeyBlock {
 /**
  * Certificate public-key type a TLS 1.2 suite requires: `EC` for the ECDHE_ECDSA
  * suites, `RSA` for the ECDHE_RSA and static-RSA suites — the key-exchange
- * component of the suite name fixes the certificate key type (RFC 4492 §2.1:
+ * component of the suite name fixes the certificate key type (RFC 4492 §2.2:
  * with ECDHE_ECDSA "the server's certificate MUST contain an ECDSA-capable
- * public key"; with ECDHE_RSA an RSA-capable one; for the static-RSA suites
- * RFC 5246 §7.4.7.1 encrypts the pre-master secret with the server
- * certificate's RSA public key).
+ * public key"; RFC 4492 §2.4: with ECDHE_RSA an RSA-capable one; for the
+ * static-RSA suites RFC 5246 §7.4.2 requires an RSA public key usable for
+ * encryption and §7.4.7.1 encrypts the pre-master secret with it).
  */
 export type Tls12CertificateKeyType = "EC" | "RSA";
 

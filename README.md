@@ -794,7 +794,15 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
   64-byte steps with it. The second HMAC costs about 12–20 µs per record for
   1–16 KiB under node:crypto.
 - The RFC 5246 §6.3 key block and the RFC 7627 extended master secret (the
-  `extended_master_secret` echo switches the derivation).
+  `extended_master_secret` echo switches the derivation). The CBC rows derive
+  the key-block client/server write IV bytes even though each record carries
+  an explicit random IV (RFC 5246 §6.2.3.2): BoringSSL models the CBC suites
+  as stateful AEADs whose key material includes a 16-byte implicit IV per
+  direction (`get_key_block_lengths` and `SSL_get_key_block_len`,
+  ssl/t1_enc.cc — "the key length ... will include the MAC key bytes and
+  initial implicit IV"), so deriving the same bytes keeps the key block
+  identical to BoringSSL's. RFC 5246 §6.3 says those IVs "are only generated
+  for implicit nonce techniques"; they are never used on the wire.
 - ServerKeyExchange signatures verified against the certificate key with the
   offered-scheme gate (BoringSSL `tls12_check_peer_sigalg`); SHA-1
   ServerKeyExchange signatures are accepted as a last resort (BoringSSL's

@@ -555,9 +555,18 @@ function requireCbcMacKey(
 
 /**
  * Assemble the CBC union member. Each seal draws its own random record IV
- * (RFC 5246 §6.2.3.2); the key-block write IVs are still derived, because the
- * key block of section 6.3 has those slots, but no record uses them. The open
- * closures read the IV from the wire, so any peer's IV choice is tolerated.
+ * (RFC 5246 §6.2.3.2) and the open closures read the IV from the wire, so no
+ * record uses the key-block write IVs. They are still derived because
+ * BoringSSL models the CBC suites as STATEFUL AEADs whose key material
+ * includes a 16-byte implicit IV per direction: `get_key_block_lengths`
+ * subtracts the MAC-key and implicit-IV lengths from the reported key length
+ * ("the key length ... will include the MAC key bytes and initial implicit
+ * IV") and `SSL_get_key_block_len` returns
+ * `2 * (mac_secret_len + key_len + fixed_iv_len)` (ssl/t1_enc.cc, main
+ * 18d1ab4f). Deriving the same bytes keeps the key block identical to
+ * BoringSSL's. RFC 5246 §6.3 itself says the client_write_IV/server_write_IV
+ * "are only generated for implicit nonce techniques", so the slots are a
+ * compatibility artefact rather than a record-layer input.
  */
 function makeCbcProtection(
     suite: Tls12CbcCipherSuite,

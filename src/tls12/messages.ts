@@ -230,7 +230,8 @@ function wireToSignatureSchemeOrUndefined(wire: number): SignatureScheme | undef
  * An EMPTY list is a typed error here: this parser is the SERVER side of the
  * exchange, and a TLS 1.2 server MUST send a certificate for every suite this
  * package negotiates (the twelve suites carry certificate authentication —
- * RFC 4492 §2.1; BoringSSL's client rejects a server certificate_list that
+ * RFC 4492 §2.2/§2.4 for the ECDHE suites, RFC 5246 §7.4.2 for the
+ * static-RSA suites; BoringSSL's client rejects a server certificate_list that
  * carries no certificate for a certificate-authenticated suite,
  * SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE). The client's OWN Certificate
  * message may legitimately be empty (Chrome sends exactly that when the server

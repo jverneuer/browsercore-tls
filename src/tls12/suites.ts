@@ -63,10 +63,12 @@ import type { Tls12CipherSuiteInfo } from "./types.js";
  * RSA-encrypted pre-master secret (RFC 5246 §7.4.7.1).
  *
  * Certificate key type follows the suite name: ECDHE_ECDSA_* requires an EC
- * certificate, ECDHE_RSA_* an RSA certificate (RFC 4492 §2.1 semantics of the
- * ECDHE_ECDSA/ECDHE_RSA key-exchange distinction), and the static-RSA suites
- * require an RSA certificate because the pre-master secret is encrypted under
- * the server certificate's RSA public key (RFC 5246 §7.4.7.1).
+ * certificate ("the server's certificate MUST contain an ECDSA-capable public
+ * key", RFC 4492 §2.2), ECDHE_RSA_* an RSA certificate ("MUST contain an RSA
+ * public key authorized for signing", RFC 4492 §2.4), and the static-RSA
+ * suites an RSA certificate ("the certificate MUST allow the key to be used
+ * for encryption", RFC 5246 §7.4.2; the pre-master secret is encrypted under
+ * that key, RFC 5246 §7.4.7.1).
  *
  * The `as const satisfies` pair is load-bearing: `satisfies` type-checks every
  * row against {@link Tls12CipherSuiteInfo} while `as const` keeps the suite

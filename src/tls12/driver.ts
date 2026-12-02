@@ -779,7 +779,7 @@ function assertRsaCertificateKey(suiteName: Tls12SupportedCipherSuite, leaf: Cer
     if (peerKey.kind !== "rsa" && peerKey.kind !== "rsa-pss") {
         throw new TlsHandshakeError("client_key_exchange", {
             cause: new Error(
-                `suite ${suiteName} requires an RSA certificate to encrypt the pre-master secret (RFC 5246 §7.4.7.1), but the server certificate key is ${peerKey.kind}`,
+                `suite ${suiteName} requires an RSA certificate to encrypt the pre-master secret (RFC 5246 §7.4.2, §7.4.7.1), but the server certificate key is ${peerKey.kind}`,
             ),
         });
     }
