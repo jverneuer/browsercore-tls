@@ -107,13 +107,17 @@ function errorToAlertDescription(error: TlsErrorType): number {
 // -------------------------------------------------------------------------
 
 describe("generateKeyShares — PQ hybrid groups", () => {
-    it("generates an X25519 key tagged as X25519Kyber768", async () => {
-        const shares = await generateKeyShares(["X25519Kyber768"], crypto);
-        expect(shares).toHaveLength(1);
-        expect(shares[0]!.algorithm).toBe("X25519Kyber768");
-        // X25519 public keys are always 32 bytes (RFC 7748).
-        expect(shares[0]!.publicKey.length).toBe(32);
-        expect(shares[0]!.privateKey.length).toBe(32);
+    it("skips X25519Kyber768 and emits shares for the other groups only", async () => {
+        // A classical-only 32-byte share under the hybrid's group id is
+        // structurally invalid and strict peers reject the ClientHello with
+        // decode_error (tls #127), so the case emits NO share (tls.ts).
+        const shares = await generateKeyShares(["X25519Kyber768", "x25519", "secp256r1"], crypto);
+        expect(shares.map((share) => share.algorithm)).toEqual(["x25519", "secp256r1"]);
+        expect(shares.some((share) => share.algorithm === "X25519Kyber768")).toBe(false);
+        // A profile listing only X25519Kyber768 gets no shares at all; the
+        // caller keeps it in supported_groups, so the fingerprint is unchanged.
+        const only = await generateKeyShares(["X25519Kyber768"], crypto);
+        expect(only).toHaveLength(0);
     });
 
     it("generates a real 1216-byte hybrid share for X25519MLKEM768", async () => {

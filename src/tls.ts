@@ -153,21 +153,17 @@ export function generateKeyShares(groups: readonly string[], provider: CryptoPro
                     });
                     break;
                 }
-                // KNOWN LIMITATION: X25519Kyber768 still advertises a
-                // classical-only share under the hybrid group id (32 bytes
-                // instead of 1216) for fingerprint compatibility. Lenient
-                // servers skip to the next offered group; strict ones reject
-                // the ClientHello. Chrome profiles that need it (chrome-128)
-                // should migrate to X25519MLKEM768.
-                case "X25519Kyber768": {
-                    const kp = provider.x25519GenerateKeyPair();
-                    shares.push({
-                        algorithm: group as KeyPair["algorithm"],
-                        privateKey: kp.secretKey,
-                        publicKey: kp.publicKey,
-                    });
+                // KNOWN LIMITATION: X25519Kyber768 has no backend in
+                // @browsercore/crypto, so like the default case below it emits
+                // NO key share for the group. supported_groups still lists it,
+                // so the fingerprint is unchanged, but a server that selects
+                // the hybrid gets no share and falls back to another group.
+                // (Advertising a classical-only 32-byte share under the
+                // hybrid's group id — the pre-0.6.2 behavior — is structurally
+                // invalid: strict peers reject the ClientHello with
+                // decode_error, tls #127.)
+                case "X25519Kyber768":
                     break;
-                }
                 case "Secp256r1MLKEM768":
                 case "Secp384r1MLKEM1024":
                 case "x25519": {
