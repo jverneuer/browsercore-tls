@@ -16,7 +16,7 @@
  * plaintext `15 03 03 00 02` record may appear.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CryptoProvider } from "@browsercore/contracts";
 import { connectTls } from "../src/tls.js";
 import { TlsConnectionImpl } from "../src/tls.js";
@@ -365,5 +365,115 @@ describe("early handshake fatal alerts (tls#130)", () => {
         expect(error).toBeInstanceOf(Tls12IllegalParameterError);
         expect((error as Tls12IllegalParameterError).message).toContain("0x00ff");
         expect((error as Tls12IllegalParameterError).message).not.toContain("transport write failed");
+    });
+
+    it("6b. no plaintext warning alert once the ClientHello was sent (clientHelloSent = true)", async () => {
+        // Drives a REAL connection PAST the ClientHello with the test-1 sink, so
+        // the plaintext branch is reached with `clientHelloSent = true`; a
+        // WARNING there must still be dropped (never a plaintext close_notify).
+        // This pins the `level === "fatal"` guard: deleting it writes a record.
+        const transport = new ServerHelloTransport(() => [
+            record(ContentType.HANDSHAKE, tls12ServerHelloMessage(SERVER_RANDOM, { cipherSuite: [0x00, 0xff] })),
+        ]);
+        const conn = new TlsConnectionImpl(
+            {
+                transport,
+                crypto,
+                serverName: "example.com",
+                profile: PROFILE,
+                certificateVerification: "none",
+                events: createMockEventProvider(),
+            },
+            crypto,
+        );
+        const failure = await conn.handshake(5_000).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(Tls12IllegalParameterError);
+        expect(conn.clientHelloSent).toBe(true);
+        const writesAfterFailure = transport.written.length;
+        await conn.sendAlert("warning", 0);
+        expect(transport.written.length).toBe(writesAfterFailure);
+    });
+
+    it("2a. the bounded plaintext alert write leaves no timer armed (success)", async () => {
+        vi.useFakeTimers();
+        try {
+            const transport = new ServerHelloTransport(() => [
+                record(ContentType.HANDSHAKE, tls12ServerHelloMessage(SERVER_RANDOM, { cipherSuite: [0x00, 0xff] })),
+            ]);
+            const error = await connectWith(transport);
+            expect(error).toBeInstanceOf(Tls12IllegalParameterError);
+            // Both the 1 s alert timer and the 10 s handshake timer are cleared
+            // once their wrapped promises settle.
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("2b. the bounded plaintext alert write leaves no timer armed (rejecting write)", async () => {
+        vi.useFakeTimers();
+        try {
+            const transport = new FakeTransport();
+            let first = true;
+            transport.write = async (data: Uint8Array): Promise<void> => {
+                transport.written.push(data);
+                if (first) {
+                    first = false;
+                    transport.readQueue.push(
+                        record(ContentType.HANDSHAKE, tls12ServerHelloMessage(SERVER_RANDOM, { cipherSuite: [0x00, 0xff] })),
+                    );
+                    return;
+                }
+                throw new Error("transport write failed");
+            };
+            const error = await connectWith(transport);
+            expect(error).toBeInstanceOf(Tls12IllegalParameterError);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("8. the 1 s bound: a never-resolving alert write rejects with the original error at 1000 ms, not before", async () => {
+        vi.useFakeTimers();
+        try {
+            const transport = new FakeTransport();
+            let first = true;
+            transport.write = async (data: Uint8Array): Promise<void> => {
+                transport.written.push(data);
+                if (first) {
+                    first = false;
+                    transport.readQueue.push(
+                        record(ContentType.HANDSHAKE, tls12ServerHelloMessage(SERVER_RANDOM, { cipherSuite: [0x00, 0xff] })),
+                    );
+                    return;
+                }
+                // The alert record write never settles.
+                await new Promise<void>(() => {});
+            };
+            const pending = connectWith(transport);
+            let settled = false;
+            let outcome: unknown;
+            void pending.then(
+                (error: unknown) => {
+                    settled = true;
+                    outcome = error;
+                },
+                (error: unknown) => {
+                    settled = true;
+                    outcome = error;
+                },
+            );
+            // Flush the ClientHello write / ServerHello read / alert-write
+            // attempt; the 1 s timer is then the only thing pending.
+            await vi.advanceTimersByTimeAsync(0);
+            await vi.advanceTimersByTimeAsync(999);
+            expect(settled).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(settled).toBe(true);
+            expect(outcome).toBeInstanceOf(Tls12IllegalParameterError);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
