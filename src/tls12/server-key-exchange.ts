@@ -46,7 +46,7 @@ export interface VerifyServerKeyExchangeInput {
     readonly ske: Tls12ParsedServerKeyExchange;
     /** The server's leaf certificate (first entry of the Certificate message). */
     readonly serverCertificate: Certificate;
-    /** The negotiated TLS 1.2 ECDHE suite (one of the eight supported). */
+    /** The negotiated TLS 1.2 ECDHE suite (one of the twelve supported). */
     readonly negotiatedSuite: Tls12SupportedCipherSuite;
     /** This client's ClientHello.random (32 bytes). */
     readonly clientRandom: Uint8Array;

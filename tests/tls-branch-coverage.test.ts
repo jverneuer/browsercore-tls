@@ -30,6 +30,9 @@ import {
 import { createTestCryptoProvider, createMockEventProvider } from "./test-helpers.js";
 import { FakeTransport } from "./fake-transport.js";
 import { ContentType } from "../src/record/record.js";
+import { buildClientHello } from "../src/handshake/client-hello.js";
+import { ExtensionType, findExtension, parseExtensions, type TlsExtension } from "../src/extensions/extensions.js";
+import { NAMED_GROUP_CODES } from "../src/iana/index.js";
 import {
     TLS_1_3,
     type ApplicationTrafficSecrets,
@@ -51,6 +54,42 @@ const BASE_PROFILE: ClientHelloConfig = {
     serverName: "example.com",
     grease: true,
 };
+
+/** Parse a built ClientHello's extensions block (the 4-byte header skipped). */
+function clientHelloExtensions(hello: Uint8Array): readonly TlsExtension[] {
+    let o = 4; // handshake header
+    o += 2 + 32; // legacy_version + random
+    const sessionIdLength = hello[o] ?? 0;
+    o += 1 + sessionIdLength;
+    const cipherSuitesLength = ((hello[o] ?? 0) << 8) | (hello[o + 1] ?? 0);
+    o += 2 + cipherSuitesLength;
+    const compressionLength = hello[o] ?? 0;
+    o += 1 + compressionLength;
+    return parseExtensions(hello.subarray(o), "client_hello");
+}
+
+/** supported_groups body: u16 list length then u16 group codes. */
+function readSupportedGroups(data: Uint8Array): number[] {
+    const listLength = ((data[0] ?? 0) << 8) | (data[1] ?? 0);
+    const codes: number[] = [];
+    for (let o = 2; o < 2 + listLength; o += 2) {
+        codes.push(((data[o] ?? 0) << 8) | (data[o + 1] ?? 0));
+    }
+    return codes;
+}
+
+/** ClientHello key_share body: u16 list length then (u16 group, u16 key length, key). */
+function readClientKeyShareGroups(data: Uint8Array): number[] {
+    const listLength = ((data[0] ?? 0) << 8) | (data[1] ?? 0);
+    const groups: number[] = [];
+    let o = 2;
+    while (o < 2 + listLength) {
+        groups.push(((data[o] ?? 0) << 8) | (data[o + 1] ?? 0));
+        const keyLength = ((data[o + 2] ?? 0) << 8) | (data[o + 3] ?? 0);
+        o += 4 + keyLength;
+    }
+    return groups;
+}
 
 /** Private fields the handshake driver would set; exposed here via cast. */
 type Internals = {
@@ -107,13 +146,43 @@ function errorToAlertDescription(error: TlsErrorType): number {
 // -------------------------------------------------------------------------
 
 describe("generateKeyShares — PQ hybrid groups", () => {
-    it("generates an X25519 key tagged as X25519Kyber768", async () => {
-        const shares = await generateKeyShares(["X25519Kyber768"], crypto);
-        expect(shares).toHaveLength(1);
-        expect(shares[0]!.algorithm).toBe("X25519Kyber768");
-        // X25519 public keys are always 32 bytes (RFC 7748).
-        expect(shares[0]!.publicKey.length).toBe(32);
-        expect(shares[0]!.privateKey.length).toBe(32);
+    it("skips X25519Kyber768 and emits shares for the other groups only", async () => {
+        // A classical-only 32-byte share under the hybrid's group id is
+        // structurally invalid and strict peers reject the ClientHello with
+        // decode_error (tls #127), so the case emits NO share (tls.ts).
+        const shares = await generateKeyShares(["X25519Kyber768", "x25519", "secp256r1"], crypto);
+        expect(shares.map((share) => share.algorithm)).toEqual(["x25519", "secp256r1"]);
+        expect(shares.some((share) => share.algorithm === "X25519Kyber768")).toBe(false);
+        // A profile listing only X25519Kyber768 gets no shares at all; the
+        // caller keeps it in supported_groups, so the fingerprint is unchanged.
+        const only = await generateKeyShares(["X25519Kyber768"], crypto);
+        expect(only).toHaveLength(0);
+    });
+
+    it("keeps X25519Kyber768 in supported_groups while sending no key_share entry for it", async () => {
+        // Issue #131: the group stays in the advertised list (fingerprint
+        // unchanged) but generateKeyShares emits no share for it.
+        const shares = await generateKeyShares(["X25519Kyber768", "x25519"], crypto);
+        const profile: ClientHelloConfig = {
+            ...BASE_PROFILE,
+            keyShareGroups: ["X25519Kyber768", "x25519"],
+            extensionOrder: [ExtensionType.SUPPORTED_GROUPS, ExtensionType.KEY_SHARE],
+            grease: false,
+        };
+        const hello = buildClientHello(profile, [...shares], () => 0, crypto);
+        const extensions = clientHelloExtensions(hello);
+        const supportedGroups = findExtension(extensions, ExtensionType.SUPPORTED_GROUPS);
+        const keyShare = findExtension(extensions, ExtensionType.KEY_SHARE);
+        expect(supportedGroups).toBeDefined();
+        expect(keyShare).toBeDefined();
+
+        const groupCodes = readSupportedGroups(supportedGroups!.data);
+        expect(groupCodes).toContain(NAMED_GROUP_CODES["X25519Kyber768"]);
+        expect(groupCodes).toContain(NAMED_GROUP_CODES["x25519"]);
+
+        const shareGroups = readClientKeyShareGroups(keyShare!.data);
+        expect(shareGroups).toContain(NAMED_GROUP_CODES["x25519"]);
+        expect(shareGroups).not.toContain(NAMED_GROUP_CODES["X25519Kyber768"]);
     });
 
     it("generates a real 1216-byte hybrid share for X25519MLKEM768", async () => {

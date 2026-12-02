@@ -43,7 +43,7 @@ export const TLS12_MASTER_SECRET_LENGTH = 48;
  * verify_data length for every TLS 1.2 cipher suite that does not explicitly
  * specify a shorter/longer one — "Any cipher suite which does not explicitly
  * specify verify_data_length has a verify_data_length equal to 12. This
- * includes all existing cipher suites." (RFC 5246 §7.4.9); all eight suites in
+ * includes all existing cipher suites." (RFC 5246 §7.4.9); all twelve suites in
  * scope are such suites.
  */
 export const TLS12_VERIFY_DATA_LENGTH = 12;

@@ -138,7 +138,17 @@ interface DriveHooks {
     readonly afterSessionReady?: (context: HandshakeContext) => void;
 }
 
-async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(32).fill(0x5a), extensions?: Parameters<typeof serverHelloMessage>[1], hooks?: DriveHooks): Promise<DriveResult> {
+/** Optional per-run overrides for {@link drive} (the static-RSA tests select the negotiated suite). */
+interface DriveOverrides {
+    /** The ServerHello cipher-suite wire code (default: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). */
+    readonly cipherSuite?: readonly [number, number];
+    /** The profile (must advertise `cipherSuite` for the ServerHello policy to accept it). */
+    readonly profile?: ClientHelloConfig;
+    /** Trust anchors (default: the sim's RSA-PSS CA). */
+    readonly anchors?: readonly Uint8Array[];
+}
+
+async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(32).fill(0x5a), extensions?: Parameters<typeof serverHelloMessage>[1], hooks?: DriveHooks, overrides: DriveOverrides = {}): Promise<DriveResult> {
     const transport = new FakeTransport();
     let sim: Tls12ServerSim | undefined;
     // The context is constructed after this closure is defined; the holder
@@ -148,7 +158,9 @@ async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(
         transport.written.push(data);
         if (sim === undefined) {
             // First write = the ClientHello record (header + message).
-            const hello = serverHelloMessage(serverRandom, extensions);
+            const hello = overrides.cipherSuite === undefined
+                ? serverHelloMessage(serverRandom, extensions)
+                : serverHelloMessage(serverRandom, { ...extensions, cipherSuite: overrides.cipherSuite });
             sim = new Tls12ServerSim(data.subarray(5), hello, serverRandom, simOptions);
             // The ServerHello record (the version seam reads it first), then
             // the sim's flight.
@@ -170,13 +182,54 @@ async function drive(simOptions: Tls12SimOptions, serverRandom = new Uint8Array(
     contextHolder.context = context;
     const outcome = await runClientHandshake(
         context,
-        PROFILE,
+        overrides.profile ?? PROFILE,
         "example.com",
-        SIM_ANCHORS,
+        overrides.anchors ?? SIM_ANCHORS,
         (groups) => generateKeyShares(groups, crypto),
         1_800_000_000,
     );
     return { outcome, sim: sim as Tls12ServerSim, context };
+}
+
+/**
+ * Like {@link drive} but resolves with the error AND the sim, so a rejection
+ * test can assert what the server observed (e.g. that no ClientKeyExchange
+ * reached it).
+ */
+async function driveAllowingError(
+    simOptions: Tls12SimOptions,
+    overrides: DriveOverrides,
+): Promise<{ error: unknown; sim: Tls12ServerSim }> {
+    const transport = new FakeTransport();
+    let sim: Tls12ServerSim | undefined;
+    transport.write = async (data: Uint8Array): Promise<void> => {
+        transport.written.push(data);
+        if (sim === undefined) {
+            const serverRandom = new Uint8Array(32).fill(0x5a);
+            const hello = overrides.cipherSuite === undefined
+                ? serverHelloMessage(serverRandom)
+                : serverHelloMessage(serverRandom, { cipherSuite: overrides.cipherSuite });
+            sim = new Tls12ServerSim(data.subarray(5), hello, serverRandom, simOptions);
+            transport.readQueue.push(handshakeToRecord(hello));
+            for (const recordBytes of sim.initialRecords()) {
+                transport.readQueue.push(recordBytes);
+            }
+            return;
+        }
+        for (const recordBytes of sim.onClientWrite(data)) {
+            transport.readQueue.push(recordBytes);
+        }
+    };
+    const context = makeContext(transport);
+    const error = await runClientHandshake(
+        context,
+        overrides.profile ?? PROFILE,
+        "example.com",
+        overrides.anchors ?? SIM_ANCHORS,
+        (groups) => generateKeyShares(groups, crypto),
+        1_800_000_000,
+    ).catch((e: unknown) => e);
+    return { error, sim: sim as Tls12ServerSim };
 }
 
 describe("TLS 1.2 handshake driver against the independent sim", () => {
@@ -557,5 +610,144 @@ describe("TLS 1.2 handshake driver against the independent sim", () => {
         const badId = new Uint8Array(4 + 2 + 32 + 1);
         badId[4 + 2 + 32] = 200;
         expect(() => tls12ClientHelloSessionId(badId)).toThrow(/exceeds the message/);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The four static-RSA suites (tls #54 step 2): the independent sim serves each
+// suite with NO ServerKeyExchange and decrypts the ClientKeyExchange's
+// RSA-encrypted pre-master secret with node:crypto, then derives its own key
+// schedule and verifies the client's Finished.
+// ---------------------------------------------------------------------------
+
+describe("TLS 1.2 static-RSA suites against the independent sim", () => {
+    /** A profile that offers exactly one static-RSA suite. */
+    const rsaSuiteProfile = (suite: ClientHelloConfig["cipherSuites"][number]): ClientHelloConfig => ({
+        ...PROFILE,
+        cipherSuites: [suite],
+    });
+
+    const RSA_SUITE_MATRIX = [
+        { suite: "TLS_RSA_WITH_AES_128_GCM_SHA256", code: [0x00, 0x9c] },
+        { suite: "TLS_RSA_WITH_AES_256_GCM_SHA384", code: [0x00, 0x9d] },
+        { suite: "TLS_RSA_WITH_AES_128_CBC_SHA", code: [0x00, 0x2f] },
+        { suite: "TLS_RSA_WITH_AES_256_CBC_SHA", code: [0x00, 0x35] },
+    ] as const;
+
+    it.each(RSA_SUITE_MATRIX)("drives the full flight for $suite; no ServerKeyExchange; the sim verifies the client Finished", async (entry) => {
+        const { outcome, sim } = await drive({}, new Uint8Array(32).fill(0x5a), undefined, undefined, {
+            cipherSuite: entry.code,
+            profile: rsaSuiteProfile(entry.suite),
+        });
+        expect(outcome.kind).toBe("tls12");
+        if (outcome.kind !== "tls12") {
+            return;
+        }
+        expect(outcome.cipherSuite).toBe(entry.suite);
+        // The strongest check: the sim's OWN key schedule (independent PRF,
+        // node:crypto RSA decrypt) verified the client's Finished.
+        expect(sim.result().clientFinishedVerified).toBe(true);
+        // RFC 5246 §7.4.7.1: the decrypted pre-master secret is 48 bytes and
+        // starts with client_version 0x0303.
+        expect(sim.result().rsaPreMasterSecretLength).toBe(48);
+        expect(Array.from(sim.result().rsaPreMasterSecretPrefix)).toEqual([0x03, 0x03]);
+        // RFC 5246 §7.4.3: the server flight carries no ServerKeyExchange.
+        expect(sim.result().serverFlightHandshakeTypes).not.toContain(12);
+        expect(sim.result().serverFlightHandshakeTypes).toContain(11); // Certificate
+        expect(sim.result().serverFlightHandshakeTypes).toContain(14); // ServerHelloDone
+    });
+
+    it("rejects a ServerKeyExchange in a static-RSA flight with unexpected_message", async () => {
+        const error = await drive({ forceServerKeyExchange: true }, new Uint8Array(32).fill(0x5a), undefined, undefined, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+        }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Tls12UnexpectedMessageError);
+        const unexpected = error as Tls12UnexpectedMessageError;
+        expect(unexpected.phase).toBe("server_key_exchange");
+        expect(unexpected.receivedTypeWire).toBe(12);
+    });
+
+    it("a provider without rsaEncryptPkcs1 rejects an RSA ServerHello at once: nothing else is read, nothing else is sent", async () => {
+        const providerWithoutRsa: CryptoProvider = { ...createTestCryptoProvider() };
+        delete providerWithoutRsa.rsaEncryptPkcs1;
+        const transport = new FakeTransport();
+        // Only the ServerHello is ever queued: the flight stops there.
+        transport.write = async (data: Uint8Array): Promise<void> => {
+            transport.written.push(data);
+            transport.readQueue.push(handshakeToRecord(serverHelloMessage(new Uint8Array(32).fill(0x5a), { cipherSuite: [0x00, 0x9c] })));
+        };
+        const context = makeContext(transport);
+        context.crypto = providerWithoutRsa;
+        const error = await runClientHandshake(
+            context,
+            rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            "example.com",
+            SIM_ANCHORS,
+            (groups) => generateKeyShares(groups, providerWithoutRsa),
+            1_800_000_000,
+        ).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        expect((error as TlsHandshakeError).phase).toBe("server_hello");
+        expect((error as TlsHandshakeError).message).toContain("rsaEncryptPkcs1");
+        // The ClientHello is the only client write: no ClientKeyExchange went out.
+        expect(transport.written).toHaveLength(1);
+    });
+
+    it("rejects an ECDSA certificate with a static-RSA suite", async () => {
+        const ecdsaAnchors: readonly Uint8Array[] = [
+            pemToDer(readFileSync(fileURLToPath(new URL("../fixtures/certs/ecdsa-p256/ca.pem", import.meta.url)), "utf8")),
+        ];
+        const error = await drive({ pair: "ecdsa-p256" }, new Uint8Array(32).fill(0x5a), undefined, undefined, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            anchors: ecdsaAnchors,
+        }).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        expect((error as TlsHandshakeError).phase).toBe("client_key_exchange");
+        expect((error as TlsHandshakeError).message).toContain("RSA certificate");
+    });
+
+    // RFC 5246 §7.4.2: the RSA key exchange needs a certificate that allows
+    // encryption — "the keyEncipherment bit MUST be set if the key usage
+    // extension is present"; a certificate with NO keyUsage is unrestricted.
+    const rsaKeyUsageAnchor = (pair: string): readonly Uint8Array[] => [
+        pemToDer(readFileSync(fileURLToPath(new URL(`../fixtures/certs/${pair}/ca.pem`, import.meta.url)), "utf8")),
+    ];
+
+    it("rejects a leaf whose keyUsage lacks keyEncipherment before anything is encrypted", async () => {
+        const { error, sim } = await driveAllowingError({ pair: "rsa-keyusage-digital-signature-only" }, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            anchors: rsaKeyUsageAnchor("rsa-keyusage-digital-signature-only"),
+        });
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        const handshakeError = error as TlsHandshakeError;
+        expect(handshakeError.phase).toBe("client_key_exchange");
+        expect(handshakeError.message).toContain("keyEncipherment");
+        // Nothing was encrypted: the client never sent a ClientKeyExchange.
+        expect(sim.result().clientMessages.some((message) => message.type === 16)).toBe(false);
+    });
+
+    it("completes with a leaf whose keyUsage asserts keyEncipherment", async () => {
+        const { outcome, sim } = await drive({ pair: "rsa-keyusage-key-encipherment" }, new Uint8Array(32).fill(0x5a), undefined, undefined, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            anchors: rsaKeyUsageAnchor("rsa-keyusage-key-encipherment"),
+        });
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+        expect(sim.result().rsaPreMasterSecretLength).toBe(48);
+    });
+
+    it("completes with a leaf that carries no keyUsage extension (unrestricted)", async () => {
+        const { outcome, sim } = await drive({ pair: "rsa-keyusage-absent" }, new Uint8Array(32).fill(0x5a), undefined, undefined, {
+            cipherSuite: [0x00, 0x9c],
+            profile: rsaSuiteProfile("TLS_RSA_WITH_AES_128_GCM_SHA256"),
+            anchors: rsaKeyUsageAnchor("rsa-keyusage-absent"),
+        });
+        expect(outcome.kind).toBe("tls12");
+        expect(sim.result().clientFinishedVerified).toBe(true);
+        expect(sim.result().rsaPreMasterSecretLength).toBe(48);
     });
 });

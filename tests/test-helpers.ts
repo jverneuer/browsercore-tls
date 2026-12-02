@@ -25,6 +25,7 @@ import {
     createPublicKey,
     createVerify,
     verify as nodeVerify,
+    publicEncrypt,
     constants,
 } from "node:crypto";
 import type {
@@ -443,6 +444,13 @@ export function createTestCryptoProvider(
         },
         hmacSha1(key: Uint8Array, data: Uint8Array): Uint8Array {
             return new Uint8Array(createHmac("sha1", key).update(data).digest());
+        },
+        // Static-RSA ClientKeyExchange (RFC 5246 §7.4.7.1): RSA PKCS#1 v1.5
+        // encryption of the 48-byte pre-master secret under the DER SPKI of
+        // the server certificate (contracts 0.2.12 optional primitive).
+        rsaEncryptPkcs1(publicKey: Uint8Array, plaintext: Uint8Array): Uint8Array {
+            const key = createPublicKey({ key: Buffer.from(publicKey), format: "der", type: "spki" });
+            return new Uint8Array(publicEncrypt({ key, padding: constants.RSA_PKCS1_PADDING }, plaintext));
         },
     };
 }

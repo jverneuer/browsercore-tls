@@ -389,10 +389,10 @@ const ORACLE_COMBOS: readonly { readonly seq: bigint; readonly contentType: Cont
 ];
 
 describe("factory", () => {
-    it("rejects a suite outside the six TLS 1.2 ECDHE AEAD suites with TlsError", () => {
+    it("rejects a suite outside the twelve supported TLS 1.2 suites with TlsError", () => {
         const error = expectTypedTlsError(() => {
             createTls12RecordProtection({
-                suite: "TLS_RSA_WITH_AES_128_GCM_SHA256",
+                suite: "TLS_RSA_WITH_AES_128_CBC_SHA256",
                 keys: {
                     client: { key: keyFixture(16, 1), fixedIv: keyFixture(4, 2) },
                     server: { key: keyFixture(16, 3), fixedIv: keyFixture(4, 4) },
@@ -400,7 +400,7 @@ describe("factory", () => {
                 crypto: provider,
             });
         });
-        expect(error.details).toEqual({ suite: "TLS_RSA_WITH_AES_128_GCM_SHA256" });
+        expect(error.details).toEqual({ suite: "TLS_RSA_WITH_AES_128_CBC_SHA256" });
     });
 
     it("rejects a TLS 1.3 suite name with TlsError", () => {

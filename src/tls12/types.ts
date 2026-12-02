@@ -64,12 +64,29 @@ export interface Tls12KeyBlock {
 
 /**
  * Certificate public-key type a TLS 1.2 suite requires: `EC` for the ECDHE_ECDSA
- * suites, `RSA` for the ECDHE_RSA suites — the key-exchange component of the
- * suite name fixes the certificate key type (RFC 4492 §2.1: with ECDHE_ECDSA
- * "the server's certificate MUST contain an ECDSA-capable public key"; with
- * ECDHE_RSA an RSA-capable one).
+ * suites, `RSA` for the ECDHE_RSA and static-RSA suites — the key-exchange
+ * component of the suite name fixes the certificate key type (RFC 4492 §2.2:
+ * with ECDHE_ECDSA "the server's certificate MUST contain an ECDSA-capable
+ * public key"; RFC 4492 §2.4: with ECDHE_RSA an RSA-capable one; for the
+ * static-RSA suites RFC 5246 §7.4.2 requires an RSA public key usable for
+ * encryption and §7.4.7.1 encrypts the pre-master secret with it).
  */
 export type Tls12CertificateKeyType = "EC" | "RSA";
+
+/**
+ * The TLS 1.2 key-exchange method of a suite row: `ECDHE` (ephemeral
+ * Diffie-Hellman, RFC 4492 §5) or `RSA` (static RSA, RFC 5246 §7.4.7.1).
+ *
+ * A discriminator of its own, not inferred from the suite name, because the
+ * handshake driver branches on it: an ECDHE row requires a ServerKeyExchange
+ * (RFC 5246 §7.4.3 leaves it to [TLSECC]; BoringSSL's
+ * `ssl_cipher_requires_server_key_exchange` is true exactly for SSL_kECDHE,
+ * ssl/ssl_cipher.cc:1341-1345), while an RSA row MUST NOT receive one (RFC
+ * 5246 §7.4.3: "It is not legal to send the ServerKeyExchange message for the
+ * following key exchange methods: RSA …") and its ClientKeyExchange carries
+ * the RSA-encrypted pre-master secret instead of an ephemeral point.
+ */
+export type Tls12KeyExchange = "ECDHE" | "RSA";
 
 /**
  * AES-CBC cipher of a TLS 1.2 CBC suite row (RFC 5246 §6.2.3.2): the 16- and
@@ -123,6 +140,8 @@ export interface Tls12AeadCipherSuiteInfo {
     readonly aeadAlgorithm: AeadAlgorithm;
     /** Certificate public-key type the suite requires. */
     readonly certificateKeyType: Tls12CertificateKeyType;
+    /** Key-exchange method: ECDHE carries a ServerKeyExchange; RSA does not. */
+    readonly keyExchange: Tls12KeyExchange;
 }
 
 /**
@@ -153,6 +172,8 @@ export interface Tls12CbcCipherSuiteInfo {
     readonly ivLength: number;
     /** Certificate public-key type the suite requires. */
     readonly certificateKeyType: Tls12CertificateKeyType;
+    /** Key-exchange method: ECDHE carries a ServerKeyExchange; RSA does not. */
+    readonly keyExchange: Tls12KeyExchange;
 }
 
 /**

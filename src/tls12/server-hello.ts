@@ -114,9 +114,9 @@ export interface Tls12ServerHelloOffered {
      * The TLS 1.2 cipher suites this client advertised. BoringSSL rejects a
      * ServerHello cipher outside the client's configured list
      * (ssl/handshake_client.cc:709 `sk_SSL_CIPHER_find(SSL_get_ciphers(ssl),
-     * nullptr, cipher)`); this client's TLS 1.2 offer is the eight supported
-     * suites (a subset — e.g. a profile offering only the two CBC suites —
-     * narrows the acceptance set accordingly).
+     * nullptr, cipher)`); this client's TLS 1.2 offer is the twelve supported
+     * suites (a subset — e.g. a profile offering only the two ECDHE_RSA CBC
+     * suites — narrows the acceptance set accordingly).
      */
     readonly cipherSuites: readonly Tls12SupportedCipherSuite[];
     /** The ALPN protocol names this client advertised (RFC 7301 §3.2). */
@@ -153,7 +153,7 @@ export interface Tls12ServerHelloAccepted {
     readonly random: Uint8Array;
     /** The echoed session_id (RFC 5246 §7.4.1.2, ≤ 32 bytes) — kept for the resumption subset. */
     readonly sessionId: Uint8Array;
-    /** The negotiated suite, guaranteed one of the eight supported TLS 1.2 suites. */
+    /** The negotiated suite, guaranteed one of the twelve supported TLS 1.2 suites. */
     readonly cipherSuite: Tls12SupportedCipherSuite;
     /** Always 0: a non-zero compression method is rejected (RFC 5246 §9, BoringSSL do_read_server_hello). */
     readonly compressionMethod: 0;
@@ -336,7 +336,7 @@ export function parseTls12ServerHello(
     // usable in the negotiated version, and IN THE CLIENT'S OFFERED LIST
     // (`sk_SSL_CIPHER_find(SSL_get_ciphers(ssl), ...)`); every failure is
     // SSL_R_WRONG_CIPHER_RETURNED + SSL_AD_ILLEGAL_PARAMETER. For this client
-    // the "known and usable in TLS 1.2" conjunct is the eight-suite table; the
+    // the "known and usable in TLS 1.2" conjunct is the twelve-suite table; the
     // "offered" conjunct is the caller's list.
     const cipherSuite = resolveCipherSuite(cipherSuiteWire, offered.cipherSuites);
 
@@ -482,7 +482,7 @@ function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 /**
  * Resolve the ServerHello cipher suite to a supported suite name. Both
- * conjuncts — supported by this client (the eight-suite table) and offered by
+ * conjuncts — supported by this client (the twelve-suite table) and offered by
  * this client (the caller's advertised list) — must hold; BoringSSL checks
  * the same pair as one gate with SSL_R_WRONG_CIPHER_RETURNED +
  * SSL_AD_ILLEGAL_PARAMETER (ssl/handshake_client.cc:700-713).

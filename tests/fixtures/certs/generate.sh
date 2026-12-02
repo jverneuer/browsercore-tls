@@ -32,6 +32,10 @@
 #                              checker's tolerated-absent branch against real
 #                              certificates (RFC 5280 §4.2.1.3 makes keyUsage
 #                              optional; openssl verifies the pair)
+#   rsa-keyusage-*/            the three leaf keyUsage shapes of RFC 5246
+#                              §7.4.2 for the TLS 1.2 static-RSA key exchange:
+#                              digital-signature-only (reject), key-encipherment
+#                              (accept), absent (accept) — tests/tls12/driver.test.ts
 #   pathlen-violated/          root with pathlen:0 above a real intermediate
 #                              → path-too-long (openssl must also reject it)
 #   expired-intermediate/      root and leaf valid, intermediate expired
@@ -191,6 +195,31 @@ subjectKeyIdentifier = hash
 NO_KEYUSAGE_CA_EXT="[ v3_ca_no_keyusage ]
 basicConstraints = critical, CA:TRUE
 subjectKeyIdentifier = hash
+"
+
+# TLS 1.2 static-RSA key-usage fixtures (tests/tls12/driver.test.ts): the RSA
+# key exchange encrypts the pre-master secret under the certificate key, so
+# RFC 5246 §7.4.2 requires the certificate to allow encryption — "the
+# keyEncipherment bit MUST be set if the key usage extension is present".
+#   digital-signature-only/  keyUsage present WITHOUT keyEncipherment → reject
+#   key-encipherment/        keyUsage present WITH keyEncipherment → accept
+#   absent/                  NO keyUsage extension (unrestricted) → accept
+RSA_KU_DS_ONLY_EXT="[ v3_leaf_ku_ds_only ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+"
+RSA_KU_ENC_ONLY_EXT="[ v3_leaf_ku_enc_only ]
+basicConstraints = CA:FALSE
+keyUsage = critical, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+"
+RSA_KU_ABSENT_EXT="[ v3_leaf_ku_absent ]
+basicConstraints = CA:FALSE
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
 "
 
 # Root with pathlen:0 — no intermediate may follow it in any valid path.
@@ -362,6 +391,7 @@ write_ext_files() {
     printf '%s' "$NO_KCS_INT_EXT" > "$DIR/.no-kcs-int-ext.cnf"
     printf '%s' "$PATHLEN0_CA_EXT" > "$DIR/.pathlen0-ca-ext.cnf"
     printf '%s' "$NO_KEYUSAGE_CA_EXT" > "$DIR/.no-keyusage-ca-ext.cnf"
+    printf '%s\n%s\n%s\n' "$RSA_KU_DS_ONLY_EXT" "$RSA_KU_ENC_ONLY_EXT" "$RSA_KU_ABSENT_EXT" > "$DIR/.rsa-keyusage-ext.cnf"
 }
 
 # gen_pair <name> <ca-key-args> <ca-sign-digest-args> <leaf-csr-key-args> <leaf-sign-digest-args>
@@ -711,6 +741,60 @@ gen_no_keyusage() {
     fi
     "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1
     echo "generated no-keyusage"
+}
+
+# gen_rsa_keyusage — the three leaf keyUsage shapes the TLS 1.2 static-RSA key
+# exchange distinguishes (RFC 5246 §7.4.2: keyEncipherment MUST be set when the
+# keyUsage extension is present; a certificate without the extension is
+# unrestricted). Each variant gets its own CA so the tests can anchor exactly
+# one chain. openssl verifies all three pairs; the generator additionally pins
+# the keyUsage POLARITY of each leaf so a config mistake cannot silently flip
+# what the tests assert.
+gen_rsa_keyusage() {
+    local names=(digital-signature-only key-encipherment absent)
+    local sections=(v3_leaf_ku_ds_only v3_leaf_ku_enc_only v3_leaf_ku_absent)
+    local i name out
+    for i in 0 1 2; do
+        name="${names[$i]}"
+        out="$DIR/rsa-keyusage-$name"
+        mkdir -p "$out"
+        "$OPENSSL" req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$out/ca-key.pem" -out "$out/ca.pem" \
+            -subj "/CN=rsa-keyusage-$name-root.example" -days "$DAYS" -set_serial $((1130 + i)) \
+            -config "$DIR/.ca-ext.cnf" -extensions v3_ca -sha256 >/dev/null 2>&1
+        "$OPENSSL" req -new -newkey rsa:2048 -nodes \
+            -keyout "$out/leaf-key.pem" -out "$out/leaf.csr" \
+            -subj "$LEAF_SUBJ" >/dev/null 2>&1
+        "$OPENSSL" x509 -req -in "$out/leaf.csr" \
+            -CA "$out/ca.pem" -CAkey "$out/ca-key.pem" -set_serial $((1140 + i)) \
+            -days "$DAYS" -extfile "$DIR/.rsa-keyusage-ext.cnf" -extensions "${sections[$i]}" \
+            -out "$out/leaf.pem" -sha256 >/dev/null 2>&1
+        rm -f "$out/leaf.csr"
+        "$OPENSSL" verify -CAfile "$out/ca.pem" "$out/leaf.pem" >/dev/null 2>&1
+    done
+    # Polarity pins (openssl text is stable for these extensions). Match the
+    # "X509v3 Key Usage:" line exactly — a bare "Key Usage" also matches
+    # "X509v3 Extended Key Usage:".
+    if ! "$OPENSSL" x509 -in "$DIR/rsa-keyusage-digital-signature-only/leaf.pem" -noout -text \
+        | grep -A1 "X509v3 Key Usage:" | grep -q "Digital Signature"; then
+        echo "error: digital-signature-only leaf is missing the extension/bit" >&2
+        exit 1
+    fi
+    if "$OPENSSL" x509 -in "$DIR/rsa-keyusage-digital-signature-only/leaf.pem" -noout -text \
+        | grep -A1 "X509v3 Key Usage:" | grep -q "Key Encipherment"; then
+        echo "error: digital-signature-only leaf unexpectedly has keyEncipherment" >&2
+        exit 1
+    fi
+    if ! "$OPENSSL" x509 -in "$DIR/rsa-keyusage-key-encipherment/leaf.pem" -noout -text \
+        | grep -A1 "X509v3 Key Usage:" | grep -q "Key Encipherment"; then
+        echo "error: key-encipherment leaf is missing the bit" >&2
+        exit 1
+    fi
+    if "$OPENSSL" x509 -in "$DIR/rsa-keyusage-absent/leaf.pem" -noout -text | grep -q "X509v3 Key Usage:"; then
+        echo "error: absent leaf unexpectedly carries a keyUsage extension" >&2
+        exit 1
+    fi
+    echo "generated rsa-keyusage-{digital-signature-only,key-encipherment,absent}"
 }
 
 # gen_pathlen_violated — root with pathlen:0 above a real intermediate: the
@@ -1723,7 +1807,7 @@ main() {
     write_ext_files
     write_policy_ext_files
     write_certmode_ext_files
-    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.no-keyusage-ca-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf" "$DIR/.nc-int.cnf" "$DIR/.nc-leaf.cnf" "$DIR/.certmode-ext.cnf"' EXIT
+    trap 'rm -f "$DIR/.leaf-ext.cnf" "$DIR/.ca-ext.cnf" "$DIR/.chain-int-ext.cnf" "$DIR/.no-ca-int-ext.cnf" "$DIR/.no-kcs-int-ext.cnf" "$DIR/.pathlen0-ca-ext.cnf" "$DIR/.no-keyusage-ca-ext.cnf" "$DIR/.rsa-keyusage-ext.cnf" "$DIR/.policy-ext.cnf" "$DIR/.unknown-crit-int.cnf" "$DIR/.anchor-crit-ca.cnf" "$DIR/.nc-int.cnf" "$DIR/.nc-leaf.cnf" "$DIR/.certmode-ext.cnf"' EXIT
 
     gen_pair rsa-pkcs1-sha256 "rsa:2048" "-sha256" "rsa:2048" "-sha256"
     gen_pair rsa-pkcs1-sha384 "rsa:2048" "-sha384" "rsa:2048" "-sha384"
@@ -1788,6 +1872,7 @@ main() {
     gen_policy_violation no-ca-intermediate "$DIR/.no-ca-int-ext.cnf" v3_no_ca_int
     gen_policy_violation no-keycertsign "$DIR/.no-kcs-int-ext.cnf" v3_no_kcs_int
     gen_no_keyusage
+    gen_rsa_keyusage
     gen_pathlen_violated
     gen_expired_intermediate
     gen_pinned

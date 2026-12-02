@@ -45,6 +45,8 @@ const EXPECTED_AEAD: readonly {
     { name: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", keyLength: 32, fixedIvLength: 4, kind: "gcm" },
     { name: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", keyLength: 32, fixedIvLength: 12, kind: "chacha20-poly1305" },
     { name: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", keyLength: 32, fixedIvLength: 12, kind: "chacha20-poly1305" },
+    { name: "TLS_RSA_WITH_AES_128_GCM_SHA256", keyLength: 16, fixedIvLength: 4, kind: "gcm" },
+    { name: "TLS_RSA_WITH_AES_256_GCM_SHA384", keyLength: 32, fixedIvLength: 4, kind: "gcm" },
 ];
 
 /** Test-side CBC expectation: suite name, key length, record-IV length, MAC-key length, cipher. */
@@ -57,6 +59,8 @@ const EXPECTED_CBC: readonly {
 }[] = [
     { name: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", keyLength: 16, ivLength: 16, macKeyLength: 20, cipher: "AES-128-CBC" },
     { name: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", keyLength: 32, ivLength: 16, macKeyLength: 20, cipher: "AES-256-CBC" },
+    { name: "TLS_RSA_WITH_AES_128_CBC_SHA", keyLength: 16, ivLength: 16, macKeyLength: 20, cipher: "AES-128-CBC" },
+    { name: "TLS_RSA_WITH_AES_256_CBC_SHA", keyLength: 32, ivLength: 16, macKeyLength: 20, cipher: "AES-256-CBC" },
 ];
 
 /** Deterministic key/IV bytes so failures reproduce (no randomness). */
@@ -91,8 +95,8 @@ function cbcKeyMaterialAt(keyLength: number, ivLength: number, macKeyLength: num
 }
 
 describe("the suite table is the single source of truth", () => {
-    it("the table has exactly the eight suites the consumers must agree on", () => {
-        expect(TLS12_SUPPORTED_CIPHER_SUITES.length).toBe(8);
+    it("the table has exactly the twelve suites the consumers must agree on", () => {
+        expect(TLS12_SUPPORTED_CIPHER_SUITES.length).toBe(12);
         for (const entry of EXPECTED_AEAD) {
             expect(TLS12_SUPPORTED_CIPHER_SUITES.some((row) => row.name === entry.name)).toBe(true);
         }
@@ -117,8 +121,9 @@ describe("the suite table is the single source of truth", () => {
     it("the guards reject suites outside the table", () => {
         expect(isTls12AeadCipherSuite("TLS_AES_128_GCM_SHA256")).toBe(false);
         expect(isTls12CbcCipherSuite("TLS_AES_128_GCM_SHA256")).toBe(false);
-        expect(isTls12AeadCipherSuite("TLS_RSA_WITH_AES_128_CBC_SHA")).toBe(false);
-        expect(isTls12CbcCipherSuite("TLS_RSA_WITH_AES_128_CBC_SHA")).toBe(false);
+        // Still out of scope: the AES-CBC-SHA256/384 static-RSA suites.
+        expect(isTls12AeadCipherSuite("TLS_RSA_WITH_AES_128_CBC_SHA256")).toBe(false);
+        expect(isTls12CbcCipherSuite("TLS_RSA_WITH_AES_128_CBC_SHA256")).toBe(false);
         expect(isTls12AeadCipherSuite("TLS_GREASE_RESERVED_0")).toBe(false);
         expect(isTls12CbcCipherSuite("TLS_GREASE_RESERVED_0")).toBe(false);
     });
