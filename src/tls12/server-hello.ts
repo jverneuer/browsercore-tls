@@ -155,7 +155,7 @@ export interface Tls12ServerHelloAccepted {
     readonly sessionId: Uint8Array;
     /** The negotiated suite, guaranteed one of the twelve supported TLS 1.2 suites. */
     readonly cipherSuite: Tls12SupportedCipherSuite;
-    /** Always 0: a non-zero compression method is rejected (RFC 5246 §9, BoringSSL do_read_server_hello). */
+    /** Always 0: a non-zero compression method is rejected (RFC 5246 §7.4.1.3, BoringSSL do_read_server_hello). */
     readonly compressionMethod: 0;
     /**
      * Whether the server echoed the extended_master_secret extension
@@ -347,11 +347,11 @@ export function parseTls12ServerHello(
     assertSessionIdEchoValid(sessionId, offered);
 
     // Compression (ssl/handshake_client.cc:782-787): only the null method
-    // exists (RFC 5246 §9, Appendix A.6); any other value answers
+    // exists (RFC 5246 §7.4.1.3); any other value answers
     // SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM + SSL_AD_ILLEGAL_PARAMETER.
     if (compressionMethod !== COMPRESSION_NULL) {
         throw new Tls12IllegalParameterError(
-            `ServerHello compression_method ${compressionMethod} is not the null method (RFC 5246 §9; BoringSSL SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM)`,
+            `ServerHello compression_method ${compressionMethod} is not the null method (RFC 5246 §7.4.1.3; BoringSSL SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM)`,
         );
     }
 
@@ -627,7 +627,7 @@ function applyExtensionPolicy(
                 break;
             case TLS12_SERVERHELLO_EXTENSION_TYPES.STATUS_REQUEST:
                 // ext_ocsp_parse_serverhello (1058-1082): empty body only; the
-                // echo promises a CertificateStatus (RFC 6961 §2.3.1).
+                // echo promises a CertificateStatus (RFC 6066 §8).
                 assertEmptyExtensionBody(extension, "status_request");
                 ocspExpected = true;
                 break;

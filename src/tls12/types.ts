@@ -118,7 +118,7 @@ export interface Tls12AeadCipherSuiteInfo {
     /** Canonical IANA suite name (a member of the package's CipherSuite union). */
     readonly name: CipherSuite;
     /**
-     * IANA 16-bit suite code (RFC 5289 §5 / RFC 7905 §3).
+     * IANA 16-bit suite code (RFC 5289 §3 / RFC 7905 §2 / RFC 5288 §3).
      *
      * Deliberately a plain `number`, not a branded type: the package has no
      * suite-code brand (types.ts brands only TlsSessionId), and the code is
@@ -130,11 +130,11 @@ export interface Tls12AeadCipherSuiteInfo {
      * src/iana/cipher-suites.ts in tests/tls12/suites.test.ts.
      */
     readonly code: number;
-    /** Hash of the suite's PRF (RFC 5246 §5; RFC 5288 §5 for the SHA-384 suites). */
+    /** Hash of the suite's PRF (RFC 5246 §5; RFC 5288 §3 for the SHA-384 suites). */
     readonly prfHash: HashId;
     /** AEAD encryption key length in octets (RFC 5288 §3 / RFC 7905 §2). */
     readonly keyLength: number;
-    /** Implicit-nonce ("fixed IV") length in octets (RFC 5288 §3 / RFC 7905 §3). */
+    /** Implicit-nonce ("fixed IV") length in octets (RFC 5288 §3 / RFC 7905 §2). */
     readonly fixedIvLength: number;
     /** AEAD algorithm, named exactly as the CryptoProvider expects. */
     readonly aeadAlgorithm: AeadAlgorithm;

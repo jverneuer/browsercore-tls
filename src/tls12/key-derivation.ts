@@ -132,7 +132,7 @@ export function deriveTls12MasterSecret(
  * RFC 5246 §6.2.3.3), while the CBC rows carry `macKeyLength` (20) bytes each.
  * The IV lengths come from the row: the AEAD implicit-nonce ("fixed IV")
  * lengths — 4 bytes for AES-GCM (RFC 5288 §3) and 12 bytes for
- * ChaCha20-Poly1305 (RFC 7905 §3) — or the CBC record-IV length (16, the AES
+ * ChaCha20-Poly1305 (RFC 7905 §2) — or the CBC record-IV length (16, the AES
  * block size, RFC 5246 §6.2.3.2).
  *
  * The six returned fields are DISJOINT subarrays of one underlying key-block

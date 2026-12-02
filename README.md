@@ -640,7 +640,7 @@ BUILDING is byte-exact: a path whose issuer/subject encodings differ for the
 same DN (rare; real CAs copy the DER bytes) fails with `no-issuer` rather than
 being leniently matched (the name-constraint DN matcher, by contrast, is
 BoringSSL's normalized per-attribute comparison, rule 9), and the
-inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.2 is not enforced
+inner/outer AlgorithmIdentifier equality of RFC 5280 §4.1.2.3 is not enforced
 (the TBSCertificate identifier is authoritative).
 
 ## Dependency graph
@@ -893,10 +893,10 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 `runTls12Handshake()` and completes the full RFC 5246 flight through the same
 `connectTls` API:
 
-- The twelve supported suites: the six ECDHE AEAD suites (RFC 5288 §8 /
-  RFC 7905 §4: ECDHE_RSA and ECDHE_ECDSA × AES-128-GCM, AES-256-GCM,
+- The twelve supported suites: the six ECDHE AEAD suites (RFC 5289 §3 /
+  RFC 7905 §2: ECDHE_RSA and ECDHE_ECDSA × AES-128-GCM, AES-256-GCM,
   ChaCha20-Poly1305), the two ECDHE_RSA AES-CBC fallback suites
-  (RFC 4492 §6: 0xC013/0xC014; HMAC-SHA1, RFC 5289 §1), and the four
+  (RFC 4492 §6: 0xC013/0xC014; HMAC-SHA1, RFC 5246 §6.2.3.1), and the four
   static-RSA suites Chrome advertises (RFC 5288 §3: 0x009C/0x009D AES-GCM;
   RFC 5246 Appendix C: 0x002F/0x0035 AES-CBC + HMAC-SHA1). The AES-GCM
   records carry the RFC 5288 §3 nonce and the RFC 5246 §6.2.3.3 additional

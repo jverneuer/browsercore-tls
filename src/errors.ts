@@ -538,7 +538,7 @@ export class Tls12PrfError extends Error {
  * CBC suite was selected that the crypto provider cannot complete.
  *
  * The twelve TLS 1.2 suites this programme accepts are the six ECDHE AEAD
- * suites (RFC 5288 §8, RFC 7905 §4), the two ECDHE_RSA AES-CBC-SHA fallbacks
+ * suites (RFC 5289 §3, RFC 7905 §2), the two ECDHE_RSA AES-CBC-SHA fallbacks
  * (RFC 4492 §6) and the four static-RSA suites Chrome advertises (RFC 5288 §3
  * AES-GCM, RFC 5246 Appendix C AES-CBC). The ECDSA-CBC and 3DES suites and
  * the AES-CBC-SHA256/384 suites stay out of scope, so the lookup fails with
