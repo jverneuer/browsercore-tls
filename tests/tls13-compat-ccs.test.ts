@@ -5,8 +5,12 @@
  * Chrome sends a dummy `change_cipher_spec` record (`14 03 03 00 01 01`)
  * immediately before its second flight — before the second ClientHello after a
  * HelloRetryRequest, or before the encrypted handshake flight on a normal
- * handshake — and, because BoringSSL queues it before the ServerHello is
- * parsed, also before any fatal alert answering a rejected ServerHello.
+ * handshake. It does NOT precede a rejection at the version seam: Chrome
+ * 158.0.8127.91 answers a truncated ServerHello with `15 03 01 00 02 02 32`
+ * alone and an unoffered version with `15 03 01 00 02 02 46` alone; only the TLS
+ * 1.3 rejections after the seam get the CCS first (`14 03 03 00 01 01` then
+ * `15 03 03 00 02 02 2f`). This client matches that — the CCS is written only
+ * after the seam has selected TLS 1.3.
  *
  * Every test drives the real `connectTls` entry point over a scripted
  * in-memory transport (the pattern of tests/early-handshake-alert.test.ts), so
@@ -205,7 +209,8 @@ describe("TLS 1.3 compatibility ChangeCipherSpec (tls#134)", () => {
 
     it("(c) a rejected ServerHello is followed by the CCS then the plaintext fatal illegal_parameter alert (the Chrome bytes)", async () => {
         // Chrome 158 capture (2026-12-02): a ServerHello selecting an unoffered
-        // cipher suite drew `14 03 03 00 01 01` then `15 03 03 00 02 02 2f`.
+        // cipher suite is rejected AFTER the version seam, so it drew
+        // `14 03 03 00 01 01` then `15 03 03 00 02 02 2f`.
         const transport = new ServerHelloTransport(() => [
             record(
                 ContentType.HANDSHAKE,

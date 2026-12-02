@@ -702,10 +702,17 @@ a ChangeCipherSpec for whenever we next send something. This will be before
 the second ClientHello. If we offered early data, this was already done." —
 before `parse_server_hello_tls13` (:202-203); because it is queued before the
 parse, it precedes the second ClientHello after a HelloRetryRequest, the
-encrypted second flight, or a fatal alert (`tests/tls13-compat-ccs.test.ts`
-cases a, b, c). The record is written exactly ONCE — a normal ServerHello
-transitions to `state_read_server_hello` (:244-247) and the real ServerHello
-after an HRR is read by `do_read_server_hello` (:431), which does not queue
+encrypted second flight, or the fatal alert answering a TLS 1.3 rejection
+after the seam (`tests/tls13-compat-ccs.test.ts` cases a, b, c). A ServerHello
+rejected at the seam itself sends the alert with no CCS first — exactly what
+real Chrome 158.0.8127.91 does: a truncated ServerHello draws just
+`15 03 01 00 02 02 32` (fatal decode_error) and an unoffered version just
+`15 03 01 00 02 02 46` (fatal protocol_version), while only a rejection after
+the seam draws `14 03 03 00 01 01` first (an unoffered cipher suite: `14 03 03
+00 01 01` then `15 03 03 00 02 02 2f`). The record is written exactly ONCE — a
+normal ServerHello transitions to `state_read_server_hello` (:244-247) and
+the real ServerHello after an HRR is read by `do_read_server_hello` (:431),
+which does not queue
 again — as the real-headless-Chrome captures confirm: after a HelloRetryRequest
 Chrome sends `14 03 03 00 01 01` then the second ClientHello, with no second
 CCS after the real ServerHello (`tests/tls13-compat-ccs.test.ts` case b). The

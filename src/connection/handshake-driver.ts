@@ -249,8 +249,8 @@ function applyNegotiation(ctx: HandshakeContext): void {
  * handshake flight." This client offers no early data, so the record belongs
  * here — after the first ServerHello/HelloRetryRequest has been READ and before
  * it is parsed, so it precedes whatever the client sends next: the second
- * ClientHello after a HelloRetryRequest, the encrypted second flight, or a
- * fatal alert.
+ * ClientHello after a HelloRetryRequest, the encrypted second flight, or the
+ * fatal alert answering a TLS 1.3 rejection after the seam.
  *
  * BoringSSL queues exactly one record at this position. The TLS 1.3 state
  * machine's first state is `state_read_hello_retry_request` (state 0), so the
@@ -270,7 +270,13 @@ function applyNegotiation(ctx: HandshakeContext): void {
  * plays the role of BoringSSL's `parse_server_version`: it decides TLS 1.3 from
  * supported_versions. The record is written only once that seam has selected
  * TLS 1.3, so a TLS 1.2 negotiation gets no TLS 1.3 CCS — the TLS 1.2 driver
- * sends its own RFC 5246 §7.1 CCS later (src/tls12/driver.ts:1049).
+ * sends its own RFC 5246 §7.1 CCS later (src/tls12/driver.ts:1081). The seam
+ * runs BEFORE this write, so a ServerHello rejected at the seam sends the alert
+ * alone; that matches real Chrome 158.0.8127.91, which answers a truncated
+ * ServerHello with just `15 03 01 00 02 02 32` (fatal decode_error) and an
+ * unoffered version with just `15 03 01 00 02 02 46` (fatal protocol_version).
+ * Only a rejection AFTER the seam draws the CCS first, e.g. an unoffered cipher
+ * suite: `14 03 03 00 01 01` then `15 03 03 00 02 02 2f`.
  *
  * The record is `14 03 03 00 01 01` (RFC 8446 §5, third paragraph: "an
  * unencrypted record of type change_cipher_spec consisting of the single byte
@@ -601,7 +607,9 @@ export async function runClientHandshake(
     // has selected TLS 1.3, BEFORE parseServerHello validates it — mirroring
     // BoringSSL's queue in do_read_hello_retry_request (ssl/tls13_client.cc
     // :192-197) — so it precedes the second ClientHello, the encrypted second
-    // flight, or a fatal alert. See writeCompatibilityChangeCipherSpec.
+    // flight, or the fatal alert answering a TLS 1.3 rejection after the seam.
+    // A ServerHello rejected at the seam itself sends the alert alone, which is
+    // what Chrome does too. See writeCompatibilityChangeCipherSpec.
     await writeCompatibilityChangeCipherSpec(ctx, clientHello);
     ctx.transcript.push(shMessage.whole);
     const firstHello = parseServerHello(shMessage.whole.subarray(4), {
