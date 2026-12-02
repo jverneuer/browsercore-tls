@@ -96,6 +96,7 @@ const OID_RSASSA_PSS = "1.2.840.113549.1.1.10";
 const OID_EC_PUBLIC_KEY = "1.2.840.10045.2.1";
 const OID_ED25519 = "1.3.101.112";
 const OID_SECP256K1 = "1.3.132.0.10";
+const OID_ML_DSA_44 = "2.16.840.1.101.3.4.3.17";
 
 /** SPKI DER of a node:crypto public key. */
 function spkiDer(publicKey: KeyObject): Uint8Array {
@@ -355,6 +356,12 @@ const MATRIX_KEYS = {
     "ec-p384": parseSubjectPublicKeyInfo(spkiDer(p384Pair.publicKey)),
     "ec-p521": parseSubjectPublicKeyInfo(spkiDer(p521Pair.publicKey)),
     ed25519: parseSubjectPublicKeyInfo(ED25519_SPKI),
+    // Hand-built id-ML-DSA-44 SPKI (parameters absent, RFC 9881) with a dummy
+    // 2-byte key body — the parser recognises it as `ml-dsa` without reading
+    // the key (no ML-DSA backend).
+    "ml-dsa": parseSubjectPublicKeyInfo(
+        buildSpki(oid(OID_ML_DSA_44), undefined, new Uint8Array([0x00, 0xaa, 0xbb])),
+    ),
     unsupported: SUPPORTED_SCHEME_SECP256K1_KEY,
 } as const satisfies Record<string, PeerKey>;
 
@@ -375,6 +382,11 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "rsa", scheme: "rsa_pss_rsae_sha256", certificateVerify: true, serverKeyExchange: true, certificate: true },
     { key: "rsa", scheme: "rsa_pss_rsae_sha384", certificateVerify: true, serverKeyExchange: true, certificate: true },
     { key: "rsa", scheme: "rsa_pss_rsae_sha512", certificateVerify: true, serverKeyExchange: true, certificate: true },
+    // ML-DSA is advertised but unverifiable: an mldsa* scheme requires an ML-DSA
+    // key (BoringSSL ssl_pkey_supports_algorithm), so it is false for RSA keys.
+    { key: "rsa", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "rsa", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: true, certificate: true },
     { key: "rsa", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: true, certificate: true },
@@ -389,11 +401,14 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "rsa", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
-    // ---- rsa-pss (id-RSASSA-PSS key: only rsa_pss_pss_* would be legal per
-    // RFC 8446 §4.2.3 and those schemes are not in this package's union) ----
+    // ---- rsa-pss (id-RSASSA-PSS key: rsa_pss_pss_* are not in this package's
+    // union, so no cell is allowed — see the table's rsa-pss row) ----
     { key: "rsa-pss", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa-pss", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa-pss", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "rsa-pss", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa-pss", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa-pss", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "rsa-pss", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -417,6 +432,9 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p256", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p256", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p256", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -430,6 +448,9 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p384", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p384", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p384", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -443,6 +464,9 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ec-p521", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ec-p521", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ec-p521", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -458,10 +482,30 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "ed25519", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ed25519", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "ed25519", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    // ---- ml-dsa (id-ML-DSA-44 key: RECOGNISED but UNVERIFIABLE — no ML-DSA
+    // backend, so every cell is false; draft-ietf-tls-mldsa-06 Table 1) ----
+    { key: "ml-dsa", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "ecdsa_secp521r1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "ecdsa_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "ed25519", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "ml-dsa", scheme: "rsa_pkcs1_sha1", certificateVerify: false, serverKeyExchange: false, certificate: false },
     // ---- unsupported (secp256k1 EC key: no scheme may apply) ----
     { key: "unsupported", scheme: "ecdsa_secp256r1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "unsupported", scheme: "ecdsa_secp384r1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -471,6 +515,9 @@ const MATRIX: readonly MatrixRow[] = [
     { key: "unsupported", scheme: "rsa_pss_rsae_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "unsupported", scheme: "rsa_pss_rsae_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "unsupported", scheme: "rsa_pss_rsae_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "mldsa44", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "mldsa65", certificateVerify: false, serverKeyExchange: false, certificate: false },
+    { key: "unsupported", scheme: "mldsa87", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "unsupported", scheme: "rsa_pkcs1_sha256", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "unsupported", scheme: "rsa_pkcs1_sha384", certificateVerify: false, serverKeyExchange: false, certificate: false },
     { key: "unsupported", scheme: "rsa_pkcs1_sha512", certificateVerify: false, serverKeyExchange: false, certificate: false },
@@ -497,8 +544,8 @@ describe("signatureSchemeAllowedForKey: full matrix (key × scheme × context)",
 
     it("the matrix covers every key kind, every package scheme and all three contexts", () => {
         const schemes = new Set(MATRIX.map((row) => row.scheme));
-        expect(schemes.size).toBe(12);
-        expect(MATRIX.length).toBe(84);
+        expect(schemes.size).toBe(15);
+        expect(MATRIX.length).toBe(120);
     });
 });
 

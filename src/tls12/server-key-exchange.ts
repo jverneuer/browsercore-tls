@@ -24,9 +24,13 @@
  * CryptoProvider (`verifySignature`), never node:crypto directly.
  */
 
-import type { CryptoProvider, SignatureScheme } from "@browsercore/contracts";
+import type { CryptoProvider } from "@browsercore/contracts";
+// The package's OWN SignatureScheme union (src/types.ts) — see the note in
+// connection/handshake-messages.ts.
+import type { SignatureScheme } from "../types.js";
 import type { Certificate } from "../certificates/certificates.js";
 import {
+    isMlDsaScheme,
     parseSubjectPublicKeyInfo,
     peerHandshakeSignatureSchemeAcceptable,
     type PeerKey,
@@ -34,7 +38,7 @@ import {
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12SupportedCipherSuite } from "./suites.js";
 import type { Tls12ServerHelloAccepted } from "./server-hello.js";
 import { serverKeyExchangeSignedData, type Tls12ParsedServerKeyExchange } from "./messages.js";
-import { Tls12BadSignatureError, Tls12WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
+import { Tls12BadSignatureError, Tls12WrongSignatureSchemeError, TlsHandshakeError, TlsMlDsaUnsupportedError } from "../errors.js";
 import { SIGNATURE_SCHEME_CODES } from "../iana/signature-schemes.js";
 import { assertNever } from "../utils.js";
 
@@ -141,6 +145,19 @@ export function verifyServerKeyExchange(input: VerifyServerKeyExchangeInput): vo
         // union IS the registry's recognised subset); `?? 0` is unreachable
         // and only satisfies noUncheckedIndexedAccess.
         const schemeWire = SIGNATURE_SCHEME_CODES[ske.scheme] ?? 0;
+        // ML-DSA is advertised but unverifiable (no ML-DSA backend): the gate
+        // above is what rejects it, and the typed error names the scheme and
+        // the missing backend. See TlsMlDsaUnsupportedError.
+        if (isMlDsaScheme(ske.scheme) || peerKey.kind === "ml-dsa") {
+            throw new TlsMlDsaUnsupportedError(
+                "server_key_exchange",
+                ske.scheme,
+                schemeWire,
+                peerKey.kind === "ml-dsa"
+                    ? "ML-DSA certificate key (id-ML-DSA-44/65/87, draft-ietf-tls-mldsa-06 Table 1)"
+                    : "non-ML-DSA certificate key",
+            );
+        }
         throw new Tls12WrongSignatureSchemeError(
             schemeWire,
             `ServerKeyExchange signature scheme ${ske.scheme} (0x${schemeWire.toString(16).padStart(4, "0")}) is not acceptable for the certificate key in context "server-key-exchange" (not offered by this client, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg)`,
@@ -199,6 +216,8 @@ function describePeerKey(peerKey: PeerKey): string {
             return "an RSA-PSS key";
         case "ed25519":
             return "an Ed25519 key";
+        case "ml-dsa":
+            return `an ML-DSA key (FIPS 204, algorithm OID ${peerKey.oid})`;
         case "unsupported":
             return `a key with unsupported algorithm OID ${peerKey.oid}`;
         /* v8 ignore next 2 -- unreachable: exhaustive over the PeerKey union */

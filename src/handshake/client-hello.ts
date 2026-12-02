@@ -74,6 +74,54 @@ export function generateGreaseValue(random: () => number): number {
 }
 
 /**
+ * The extension types the builder ENCODES ITSELF — the cases of
+ * `encodeExtensionBody`'s switch plus the cookie the HelloRetryRequest path
+ * appends. An opaque extension ({@link ClientHelloConfig.opaqueExtensions})
+ * may not use one of these: the builder would either emit it twice or the
+ * profile would be overriding bytes the builder owns.
+ */
+const BUILDER_ENCODED_EXTENSION_TYPES: ReadonlySet<number> = new Set([
+    ExtensionType.SERVER_NAME,
+    ExtensionType.STATUS_REQUEST,
+    ExtensionType.SUPPORTED_GROUPS,
+    ExtensionType.EC_POINT_FORMATS,
+    ExtensionType.SIGNATURE_ALGORITHMS,
+    ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION,
+    ExtensionType.APPLICATION_SETTINGS,
+    ExtensionType.APPLICATION_SETTINGS_OLD,
+    ExtensionType.ENCRYPTED_CLIENT_HELLO,
+    ExtensionType.SIGNED_CERTIFICATE_TIMESTAMP,
+    ExtensionType.EXTENDED_MASTER_SECRET,
+    ExtensionType.COMPRESS_CERTIFICATE,
+    ExtensionType.SESSION_TICKET,
+    ExtensionType.PRE_SHARED_KEY,
+    ExtensionType.SUPPORTED_VERSIONS,
+    ExtensionType.PSK_KEY_EXCHANGE_MODES,
+    ExtensionType.KEY_SHARE,
+    ExtensionType.PADDING,
+    ExtensionType.RENEGOTIATION_INFO,
+    // Not a switch case but still builder-owned: the HRR cookie is appended
+    // verbatim (RFC 8446 §4.2.2).
+    ExtensionType.COOKIE,
+]);
+
+/**
+ * ECH GREASE payload lengths (bytes) BoringSSL can emit, from
+ * `setup_ech_grease` (ssl/encrypted_client_hello.cc:770-771):
+ *
+ *     const size_t payload_len =
+ *         32 * random_size(128 / 32, 224 / 32) + aead_overhead(aead);
+ *
+ * `random_size(4, 7)` is uniform over {4,5,6,7} (":729-735"), so the first term
+ * is one of {128,160,192,224}; `aead_overhead` is `EVP_AEAD_max_overhead` over
+ * the chosen AEAD (":719-727"), which is 16 for both AES-128-GCM and
+ * ChaCha20-Poly1305, giving exactly {144,176,208,240}. The real Chrome 158
+ * capture's distribution over 39 connections is 9/11/6/13 — the same four
+ * values. BoringSSL's rule is therefore four values, not a continuous range.
+ */
+const ECH_GREASE_PAYLOAD_LENGTHS: readonly number[] = Object.freeze([144, 176, 208, 240]);
+
+/**
  * Length (bytes) of the key-exchange blob we emit for a GREASE key-share entry.
  *
  * Real Chrome sends a 1-byte zero payload — golden chrome-131 key_share opens
@@ -225,7 +273,20 @@ export function buildClientHello(
     cookie?: Uint8Array,
     psk?: PskIdentity,
 ): Uint8Array {
+    // Opaque extensions are validated BEFORE anything is built: a profile that
+    // names a type the builder owns (or one absent from extensionOrder, or one
+    // twice) is a configuration error, not a silently-dropped extension.
+    const opaqueByType = validateOpaqueExtensions(config);
     const sentinels = config.grease ? drawGreaseSentinels(random) : undefined;
+    // OPT-IN per profile (`greaseSignatureAlgorithms`, default false). Drawn
+    // independently of every other GREASE slot — the capture's 39 connections
+    // show it coinciding with another slot only at the random rate. Drawn even
+    // when `grease` is false: the flag is its own switch (RFC 8701 §2: "A
+    // client MAY select one or more GREASE signature algorithm values and
+    // advertise them in the 'signature_algorithms' … extensions, if sent.").
+    const greaseSignatureAlgorithm = config.greaseSignatureAlgorithms === true
+        ? generateGreaseValue(random)
+        : undefined;
 
     const randomBytes = provider.randomBytes(32);
     const sessionId = provider.randomBytes(32);
@@ -270,7 +331,9 @@ export function buildClientHello(
     const pskExtensionBytes = psk === undefined
         ? undefined
         : wrapExtension(ExtensionType.PRE_SHARED_KEY, buildPskExtensionBody(psk));
-    const baseExtensions = buildClientHelloExtensions(config, keyPairs, sentinels, provider, cookie, 0, pskExtensionBytes);
+    const baseExtensions = buildClientHelloExtensions(
+        config, keyPairs, sentinels, provider, random, greaseSignatureAlgorithm, opaqueByType, cookie, 0, pskExtensionBytes,
+    );
 
     // Record padding (RFC 7685 / RFC 8446 §4.1.2): measure the base ClientHello
     // (extensions built with zero padding), then rebuild with the computed
@@ -290,7 +353,8 @@ export function buildClientHello(
         const paddingAmount = computePaddingExtensionBody(probeMessageSize, config);
         if (paddingAmount > 0) {
             finalExtensions = buildClientHelloExtensions(
-                config, keyPairs, sentinels, provider, cookie, paddingAmount, pskExtensionBytes,
+                config, keyPairs, sentinels, provider, random, greaseSignatureAlgorithm, opaqueByType,
+                cookie, paddingAmount, pskExtensionBytes,
             );
         }
     }
@@ -328,11 +392,61 @@ export function buildClientHello(
     return message;
 }
 
+/**
+ * Validate {@link ClientHelloConfig.opaqueExtensions} and return them as a
+ * type → body map for the emission loop.
+ *
+ * Fail loudly (the builder's `client_hello` typed error) on the three profile
+ * mistakes the brief calls out:
+ * - a type that is NOT in `extensionOrder` — the builder emits each opaque
+ *   extension at the position its type has in `extensionOrder`, so a type
+ *   absent from the order has no position and would be silently dropped;
+ * - a type the builder ENCODES ITSELF (the `encodeExtensionBody` switch plus
+ *   the HRR cookie) — emitting both would duplicate the extension and let a
+ *   profile override bytes the builder owns;
+ * - the same type listed twice — RFC 8446 §4.2 forbids duplicate extension
+ *   types, and the emission loop's map would silently keep only the last.
+ */
+function validateOpaqueExtensions(config: ClientHelloConfig): ReadonlyMap<number, Uint8Array> {
+    const opaque = config.opaqueExtensions;
+    if (opaque === undefined) {
+        return new Map();
+    }
+    const byType = new Map<number, Uint8Array>();
+    for (const extension of opaque) {
+        const typeHex = `0x${extension.type.toString(16).padStart(4, "0")}`;
+        if (byType.has(extension.type)) {
+            throw new TlsHandshakeError("client_hello", {
+                cause: new Error(`opaque extension type ${typeHex} is listed twice in opaqueExtensions`),
+            });
+        }
+        if (!config.extensionOrder.includes(extension.type)) {
+            throw new TlsHandshakeError("client_hello", {
+                cause: new Error(
+                    `opaque extension type ${typeHex} is not in extensionOrder — the builder emits opaque extensions at their extensionOrder position, so it would be dropped`,
+                ),
+            });
+        }
+        if (BUILDER_ENCODED_EXTENSION_TYPES.has(extension.type)) {
+            throw new TlsHandshakeError("client_hello", {
+                cause: new Error(
+                    `opaque extension type ${typeHex} is encoded by the builder itself — pass its value through the matching ClientHelloConfig field instead of opaqueExtensions`,
+                ),
+            });
+        }
+        byType.set(extension.type, extension.body);
+    }
+    return byType;
+}
+
 function buildClientHelloExtensions(
     config: ClientHelloConfig,
     keyPairs: readonly KeyPair[],
     sentinels: GreaseSentinels | undefined,
     provider: CryptoProvider,
+    random: () => number,
+    greaseSignatureAlgorithm: number | undefined,
+    opaqueByType: ReadonlyMap<number, Uint8Array>,
     cookie?: Uint8Array,
     paddingAmount = 0,
     pskExtensionBytes?: Uint8Array,
@@ -347,7 +461,16 @@ function buildClientHelloExtensions(
         if (type === ExtensionType.PADDING) {
             paddingInOrder = true;
         }
-        const body = encodeExtensionBody(type, config, keyPairs, sentinels, provider, paddingAmount);
+        // An OPAQUE extension's bytes come from the profile verbatim; the
+        // builder must NOT run its own encoder for that type (validation has
+        // already rejected any type the builder owns). Emitted at the position
+        // `type` has in extensionOrder — the loop's order.
+        const opaqueBody = opaqueByType.get(type);
+        if (opaqueBody !== undefined) {
+            parts.push(wrapExtension(type, opaqueBody));
+            continue;
+        }
+        const body = encodeExtensionBody(type, config, keyPairs, sentinels, provider, paddingAmount, random, greaseSignatureAlgorithm);
         // Unknown extension types return undefined (no encoder). Skip them so
         // they don't bloat the ClientHello. GREASE, padding, SCT, EMS, etc. all
         // legitimately produce zero-length bodies — they must still be emitted.
@@ -409,6 +532,8 @@ function encodeExtensionBody(
     sentinels: GreaseSentinels | undefined,
     provider: CryptoProvider,
     paddingAmount = 0,
+    random: () => number,
+    greaseSignatureAlgorithm?: number,
 ): Uint8Array | undefined {
     switch (type) {
         case ExtensionType.SERVER_NAME:
@@ -441,7 +566,7 @@ function encodeExtensionBody(
         case ExtensionType.EC_POINT_FORMATS:
             return encodeEcPointFormats(config.ecPointFormats);
         case ExtensionType.SIGNATURE_ALGORITHMS:
-            return encodeSignatureAlgorithms(config.signatureAlgorithms);
+            return encodeSignatureAlgorithms(config.signatureAlgorithms, greaseSignatureAlgorithm);
         case ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION:
             // RFC 7301 §3.1: the ALPN extension body is a ProtocolNameList,
             // which carries AT LEAST one ProtocolName — an empty list is
@@ -457,7 +582,7 @@ function encodeExtensionBody(
         case ExtensionType.APPLICATION_SETTINGS_OLD:
             return encodeApplicationSettings(config.alpnProtocols);
         case ExtensionType.ENCRYPTED_CLIENT_HELLO:
-            return encodeEchGrease(provider);
+            return encodeEchGrease(provider, random);
         case ExtensionType.SIGNED_CERTIFICATE_TIMESTAMP:
             return new Uint8Array(0);
         case ExtensionType.EXTENDED_MASTER_SECRET:
@@ -607,10 +732,26 @@ function encodeStatusRequest(): Uint8Array {
  * (Cloudflare/BoringSSL) accept; a spec-shaped body with an empty enc gets
  * the ClientHello rejected with decode_error. JA3/JA4 hash only the extension
  * type code, so the goal here is server acceptance with fresh randomness.
+ *
+ * The PAYLOAD LENGTH is drawn uniformly from {@link ECH_GREASE_PAYLOAD_LENGTHS}
+ * = {144,176,208,240} — BoringSSL `setup_ech_grease`'s rule (see the constant
+ * for the citation), which matches the real Chrome 158 capture's four observed
+ * lengths. It applies to EVERY profile that sends ECH GREASE; there is no
+ * per-profile switch. The draw uses the injected `random` source (like every
+ * other GREASE slot), so tests can pin it and production traffic never depends
+ * on Math.random.
  */
-function encodeEchGrease(provider: CryptoProvider): Uint8Array {
+function encodeEchGrease(provider: CryptoProvider, random: () => number): Uint8Array {
     const enc = provider.randomBytes(32);
-    const payload = provider.randomBytes(176);
+    const lengthIndex = Math.floor(random() * ECH_GREASE_PAYLOAD_LENGTHS.length);
+    const payloadLength = ECH_GREASE_PAYLOAD_LENGTHS[lengthIndex];
+    /* v8 ignore next 3 -- ECH_GREASE_PAYLOAD_LENGTHS.length === 4 is a constant; the guard only satisfies noUncheckedIndexedAccess */
+    if (payloadLength === undefined) {
+        throw new TlsHandshakeError("client_hello", {
+            cause: new Error("encodeEchGrease: unreachable — ECH_GREASE_PAYLOAD_LENGTHS is empty"),
+        });
+    }
+    const payload = provider.randomBytes(payloadLength);
     const body = new Uint8Array(6 + 2 + enc.length + 2 + payload.length);
     body.set([0x00, 0x00, 0x01, 0x00, 0x01], 0);
     const jitter = provider.randomBytes(1)[0];
@@ -764,10 +905,28 @@ function encodeKeyShareClient(
     return out;
 }
 
-function encodeSignatureAlgorithms(algorithms: readonly SignatureScheme[]): Uint8Array {
-    const out = new Uint8Array(2 + algorithms.length * 2);
-    out[0] = ((algorithms.length * 2) >> 8) & 0xff;
-    out[1] = (algorithms.length * 2) & 0xff;
+/**
+ * Encode the `signature_algorithms` body (RFC 8446 §4.2.3).
+ *
+ * When `greaseValue` is supplied (profile opt-in `greaseSignatureAlgorithms`),
+ * a GREASE value heads the list — RFC 8701 §2: "A client MAY select one or more
+ * GREASE signature algorithm values and advertise them in the
+ * 'signature_algorithms' or 'signature_algorithms_cert' extensions, if sent."
+ * BoringSSL does the same whenever its `grease_enabled` is set
+ * (ssl/extensions.cc `ext_sigalgs_add_clienthello`, "Add a fake signature
+ * algorithm. See RFC 8701."). The remaining entries keep the profile's order.
+ */
+function encodeSignatureAlgorithms(algorithms: readonly SignatureScheme[], greaseValue?: number): Uint8Array {
+    const total = greaseValue === undefined ? algorithms.length : algorithms.length + 1;
+    const out = new Uint8Array(2 + total * 2);
+    out[0] = ((total * 2) >> 8) & 0xff;
+    out[1] = (total * 2) & 0xff;
+    let offset = 2;
+    if (greaseValue !== undefined) {
+        out[offset] = (greaseValue >> 8) & 0xff;
+        out[offset + 1] = greaseValue & 0xff;
+        offset += 2;
+    }
     for (let i = 0; i < algorithms.length; i++) {
         const scheme = algorithms[i];
         if (scheme === undefined) {
@@ -776,8 +935,8 @@ function encodeSignatureAlgorithms(algorithms: readonly SignatureScheme[]): Uint
             });
         }
         const wire = signatureSchemeToWire(scheme);
-        out[2 + i * 2] = (wire >> 8) & 0xff;
-        out[2 + i * 2 + 1] = wire & 0xff;
+        out[offset + i * 2] = (wire >> 8) & 0xff;
+        out[offset + i * 2 + 1] = wire & 0xff;
     }
     return out;
 }

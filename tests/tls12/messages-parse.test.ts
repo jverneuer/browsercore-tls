@@ -432,9 +432,11 @@ describe("parseCertificateRequest", () => {
         // and checks only non-empty/even; this client never consults the
         // list (empty Certificate, no CertificateVerify), so unknown pairs
         // are carried, not rejected.
-        const body = buildCertificateRequestBody([1], [0x0708, 0x0909, 0x0905, 0x0810], []);
+        // 0x0904/0x0905/0x0906 are mldsa44/65/87 (draft-ietf-tls-mldsa-06), so
+        // they are RECOGNISED now; 0x0907 is still unassigned and stays raw.
+        const body = buildCertificateRequestBody([1], [0x0708, 0x0909, 0x0907, 0x0810], []);
         const parsed = parseCertificateRequest(body);
-        expect(parsed.signatureSchemeCodes).toEqual([0x0708, 0x0909, 0x0905, 0x0810]);
+        expect(parsed.signatureSchemeCodes).toEqual([0x0708, 0x0909, 0x0907, 0x0810]);
         expect(parsed.signatureSchemes).toEqual([]);
     });
 

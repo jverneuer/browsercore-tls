@@ -1,0 +1,186 @@
+{
+  "source": "~/.zcode/handoff/2026-12-01/captures/chrome-158/tls-clienthello.json :: connections[0].clientHello",
+  "legacyVersion": "0x0303",
+  "cipherSuitesWireOrder": [
+    39578,
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+  ],
+  "compressionMethods": "00",
+  "extensionsLength": 1899,
+  "extensionOrderWire": [
+    "0xeaea",
+    "0x002b",
+    "0x0017",
+    "0xfe0d",
+    "0x000b",
+    "0xff01",
+    "0x000d",
+    "0x0010",
+    "0x44cd",
+    "0x002d",
+    "0x001b",
+    "0x000a",
+    "0x0005",
+    "0x0023",
+    "0x0012",
+    "0x0033",
+    "0xca34",
+    "0x0000",
+    "0xcaca"
+  ],
+  "nonGreaseExtensionOrder": [
+    "0x002b",
+    "0x0017",
+    "0xfe0d",
+    "0x000b",
+    "0xff01",
+    "0x000d",
+    "0x0010",
+    "0x44cd",
+    "0x002d",
+    "0x001b",
+    "0x000a",
+    "0x0005",
+    "0x0023",
+    "0x0012",
+    "0x0033",
+    "0xca34",
+    "0x0000"
+  ],
+  "greaseExtensionOrder": [
+    "0xeaea",
+    "0xcaca"
+  ],
+  "greaseValues": {
+    "cipherSuites": [
+      "0x9a9a"
+    ],
+    "extensions": [
+      "0xeaea",
+      "0xcaca"
+    ],
+    "supportedVersions": [
+      "0x1a1a"
+    ],
+    "supportedGroups": [
+      "0xfafa"
+    ],
+    "keyShare": [
+      "0xfafa"
+    ],
+    "signatureAlgorithms": [
+      "0x8a8a"
+    ]
+  },
+  "extensions": [
+    {
+      "type": 60138,
+      "length": 0,
+      "bodyHex": ""
+    },
+    {
+      "type": 43,
+      "length": 7,
+      "bodyHex": "061a1a03040303"
+    },
+    {
+      "type": 23,
+      "length": 0,
+      "bodyHex": ""
+    },
+    {
+      "type": 65037,
+      "length": 282,
+      "bodyHex": "00000100013e0020a36b17d56642c48db3420a43f43d8fb99cae39089c8bf5dfe9b9ed284921f84c00f0ed26bf1647c48ae78869fec6a5f6e337b290355e8d639ca031c7cd31ac400aaa07ee59ca26b123667e7b9d2ad7381ec9df4fd391b8be517bd16c31d1f49593c882d59bafff48e4451867e60435cc50ffd1dcf8aa26c05c1c9cdfffe8fc7cd409ae9415b283482bc50f366be58239dfc05c26ca0e9d480ae95876b9cae94ad1023c1c9b431e597f48bba353d4d4b4bee0be94e167cf75a34581484d7cc2c2d4062088b8e4f0c608bd9776a70467b7dc244f0d704b8d0819de22f3514f7f56874889c813c88bdf288a32896eb63f8749218fbb709dcd9516c0cba7e99fd1f6d4109bda69455b4628893cbd7dcbef9a95a6"
+    },
+    {
+      "type": 11,
+      "length": 2,
+      "bodyHex": "0100"
+    },
+    {
+      "type": 65281,
+      "length": 1,
+      "bodyHex": "00"
+    },
+    {
+      "type": 13,
+      "length": 26,
+      "bodyHex": "00188a8a09040905090604030804040105030805050108060601"
+    },
+    {
+      "type": 16,
+      "length": 14,
+      "bodyHex": "000c02683208687474702f312e31"
+    },
+    {
+      "type": 17613,
+      "length": 5,
+      "bodyHex": "0003026832"
+    },
+    {
+      "type": 45,
+      "length": 2,
+      "bodyHex": "0101"
+    },
+    {
+      "type": 27,
+      "length": 3,
+      "bodyHex": "020002"
+    },
+    {
+      "type": 10,
+      "length": 12,
+      "bodyHex": "000afafa11ec001d00170018"
+    },
+    {
+      "type": 5,
+      "length": 5,
+      "bodyHex": "0100000000"
+    },
+    {
+      "type": 35,
+      "length": 0,
+      "bodyHex": ""
+    },
+    {
+      "type": 18,
+      "length": 0,
+      "bodyHex": ""
+    },
+    {
+      "type": 51,
+      "length": 1263,
+      "bodyHex": "04edfafa00010011ec04c0c45c28218a0e7302977e9526adbb0ee783afc07a83d0fca8ef8a78aff76e233b247506ced05a6e6ca10c44d00218bb410ee11bc255aa80774574bb864e37a1779b1c8ea85dff25507a9094f5a7c2119b4f33fb1175d7440ae49a452892389067f1b7339dc32319128b81f2458f851659c69d69e62771558846ea0ff3669b627253c9b98aba51c235c34981c81abc86909730524bf81e29dc02eae25cd96838f216547a42720e8236764a301e7c5b9c76bcd63516a1165e72680e97c493dd726f3baa5d97e05a0e315ab0584177249a79e358c5b23de0f765a7d4c788a5515f40757ec3659773abd0f22c9f327e7f3b7b52e7206e5b00c4b03d9d0c204297a169270c3d852e5e3195ef3343dc4a6220b690b0c9152e69c0666477efa254ef7b034d805db844a1bfc61937783bde53655ca439961836f8e41d63db29fa08c2a407cd04f426a735931aa20b247c2782896e0729af01965d89d16b1f201275fc5f9cb780813b8a3a3999cfcc518fd537f49a74aa7830cef52c9e320b19900661da9ef8c70c759a09c09c461903cd8fe2c4d23ba41a70c60646c6217334e98284a68b0760d672d467a815426cbc961a890063aa694fb9c4ade099a860753440baab023398d5bc937a357c0632344213b85fc1923917b608f92f9c4c4edb670b01dab3298c2d82c0bcb18b8f8d5b32c7554dde41578a86b74e0c57d35a27d9704000940f63b1195ea4bf6e30268d76cb217ba034c243c230b908c765a05a6d92a79c2d7aa369492c71a349e222327eec596b6c2f36944510c7312f8146b1b31b68625d54a615d72057c7f23ece3087bb66ac653a2e767a928f986753457d22f4c829072912d82bdd6332dff6cb92300203db0340cca5af1a7305f370d29ca46bba0b1c69819f5b612ff1a2c0e4a70c634a186296c6b320c0e3c9712ab2011679f6e23063dc20fd823cb116b17b6c495548518bd242f1283cb1a51753708f87581376f75cba3a606d2a2dd3200701f69308e9b1e2606168e65230652ad7bbc6d4a71b808984ac64237022a39bba82d6b7024f96a2ab25c05470bc941bb2483c426b0bbe5dfb463964b9fac250acf8c4b99597588c16112c82777788d9820b1c933b3ae6c9dafa7a7e259a2f9477c91652f4390c9044cc0179441353370e2ba74e2b6deba65d737b0f52794524a37a5a723a3a7533a3da382ce5357ed2582690a3ab81aff4e37530938d9d8971681445adf1422f1a6a75bb662c9658a9e29695db76238a8949f62ecfeb8fa2f90ca504c62808af66a9338c76c28078a434f5771cabce5f50b31c223170f944067a8726a3541a8564447c84f263b165e454ec30320b9a59954c10ddcbbda5dcc2ab3373611913592b6875713cb7cc5ae5f570be2c714b85ba449260b8e033da270093794ec21b8e59320695fb43d840c97f82ba90903973cc964db510e104bfbbb36ca0061765133375957a32891e79f66a5f58990b1639f757a68123a47862a85e4a891008c8bca93f5c360fc8646c75a731b5dcc3a8e09b6aa3c331a26492708f48319229ba8d68d14ba88868cc40184d79c538d7702e017725723916174f6eb6b4de2c558475b7f614bf40349fab46cbeadaa895d522575217d4fbbd309c88ab84bbb6b72d7c81e780af75fb997dbe756c74a3237b30bcaec6eb1f916c8abb418c0808e0aa6fd24cf5d331fe4a0b5bd927cdefd1764f001d002039cefd0179627c017d6ed048628b3a30f34d98eb6133f98aabe184bdea716462"
+    },
+    {
+      "type": 51764,
+      "length": 186,
+      "bodyHex": "00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f"
+    },
+    {
+      "type": 0,
+      "length": 14,
+      "bodyHex": "000c0000096c6f63616c686f7374"
+    },
+    {
+      "type": 51914,
+      "length": 1,
+      "bodyHex": "00"
+    }
+  ]
+}
