@@ -256,11 +256,11 @@ function applyNegotiation(ctx: HandshakeContext): void {
  * machine's first state is `state_read_hello_retry_request` (state 0), so the
  * first ServerHello read runs `do_read_hello_retry_request`
  * (ssl/tls13_client.cc:184), which calls
- * `ssl->method->add_change_cipher_spec(ssl)` at :192-197 — "Queue up a
+ * `ssl->method->add_change_cipher_spec(ssl)` at :192-198 — "Queue up a
  * ChangeCipherSpec for whenever we next send something. This will be before
  * the second ClientHello. If we offered early data, this was already done." —
  * BEFORE `parse_server_hello_tls13` (:202-203). A normal ServerHello then
- * transitions to `state_read_server_hello` (:244-247), whose
+ * transitions to `state_read_server_hello` (:245-248), whose
  * `do_read_server_hello` (:431) does NOT queue again; the real ServerHello
  * after an HRR is read by that same function. So the record is sent ONCE, and
  * the Chrome capture of the normal path confirms it precedes the encrypted
@@ -606,7 +606,7 @@ export async function runClientHandshake(
     // first ServerHello/HelloRetryRequest has been read and the version seam
     // has selected TLS 1.3, BEFORE parseServerHello validates it — mirroring
     // BoringSSL's queue in do_read_hello_retry_request (ssl/tls13_client.cc
-    // :192-197) — so it precedes the second ClientHello, the encrypted second
+    // :192-198) — so it precedes the second ClientHello, the encrypted second
     // flight, or the fatal alert answering a TLS 1.3 rejection after the seam.
     // A ServerHello rejected at the seam itself sends the alert alone, which is
     // what Chrome does too. See writeCompatibilityChangeCipherSpec.

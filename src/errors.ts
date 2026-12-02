@@ -936,7 +936,7 @@ export type Tls13ServerHelloFailureReason =
  * SSL_R_SECOND_SERVERHELLO_VERSION_MISMATCH + SSL_AD_ILLEGAL_PARAMETER; the
  * version-support gate (`ssl_supports_version`, ssl/handshake_client.cc
  * :573-576) sends SSL_R_UNSUPPORTED_PROTOCOL + SSL_AD_PROTOCOL_VERSION; and
- * the TLS 1.2 anti-downgrade check (ssl/handshake_client.cc:658-698) sends
+ * the TLS 1.2 anti-downgrade check (ssl/handshake_client.cc:658-675) sends
  * SSL_R_TLS13_DOWNGRADE + SSL_AD_ILLEGAL_PARAMETER.
  *
  * The pre-existing {@link Tls13ServerHelloDecodeError} (truncated grammar) and

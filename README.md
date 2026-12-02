@@ -697,7 +697,7 @@ consisting of the single byte value 0x01") is written in
 ServerHello/HelloRetryRequest has been read and the version seam has selected
 TLS 1.3, BEFORE `parseServerHello` validates it. That mirrors BoringSSL, whose
 first ServerHello read (`do_read_hello_retry_request`, ssl/tls13_client.cc
-:184) queues `ssl->method->add_change_cipher_spec(ssl)` at :192-197 — "Queue up
+:184) queues `ssl->method->add_change_cipher_spec(ssl)` at :192-198 — "Queue up
 a ChangeCipherSpec for whenever we next send something. This will be before
 the second ClientHello. If we offered early data, this was already done." —
 before `parse_server_hello_tls13` (:202-203); because it is queued before the
@@ -710,7 +710,7 @@ real Chrome 158.0.8127.91 does: a truncated ServerHello draws just
 `15 03 01 00 02 02 46` (fatal protocol_version), while only a rejection after
 the seam draws `14 03 03 00 01 01` first (an unoffered cipher suite: `14 03 03
 00 01 01` then `15 03 03 00 02 02 2f`). The record is written exactly ONCE — a
-normal ServerHello transitions to `state_read_server_hello` (:244-247) and
+normal ServerHello transitions to `state_read_server_hello` (:245-248) and
 the real ServerHello after an HRR is read by `do_read_server_hello` (:431),
 which does not queue
 again — as the real-headless-Chrome captures confirm: after a HelloRetryRequest
@@ -733,7 +733,7 @@ BoringSSL function and line that sends it:
 | --- | --- | --- |
 | `cipher-suite-not-offered` | `illegal_parameter` (47) | `SSL_R_WRONG_CIPHER_RETURNED` + `SSL_AD_ILLEGAL_PARAMETER`, `do_read_hello_retry_request` (ssl/tls13_client.cc:208-216); rechecked in `do_read_server_hello` (:452-456) |
 | `version-not-offered` / `unsupported-version` | `protocol_version` (70) | `ssl_supports_version` failure → `SSL_R_UNSUPPORTED_PROTOCOL` + `SSL_AD_PROTOCOL_VERSION` (ssl/handshake_client.cc:573-576) |
-| `downgrade-sentinel` | `illegal_parameter` (47) | `SSL_R_TLS13_DOWNGRADE` + `SSL_AD_ILLEGAL_PARAMETER` (ssl/handshake_client.cc:658-698) |
+| `downgrade-sentinel` | `illegal_parameter` (47) | `SSL_R_TLS13_DOWNGRADE` + `SSL_AD_ILLEGAL_PARAMETER` (ssl/handshake_client.cc:658-675) |
 | `compression-method` | `decode_error` (50) | `parse_server_hello_tls13`'s fixed-legacy-values gate (ssl/tls13_client.cc:125-131) |
 | `missing-supported-versions` | `illegal_parameter` (47) | `SSL_R_SECOND_SERVERHELLO_VERSION_MISMATCH` + `SSL_AD_ILLEGAL_PARAMETER` (ssl/tls13_client.cc:498-507) |
 | `malformed-supported-versions` | `decode_error` (50) | `parse_server_version` CBS read failure → `SSL_R_DECODE_ERROR` + `SSL_AD_DECODE_ERROR` (ssl/handshake_client.cc:229-232) |

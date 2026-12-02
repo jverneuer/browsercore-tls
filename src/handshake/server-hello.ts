@@ -77,7 +77,7 @@ function checkDowngradeSentinel(random: Uint8Array): void {
         constantTimeEqual(tail, DOWNGRADE_SENTINEL_TLS11)
     ) {
         // BoringSSL's anti-downgrade check answers SSL_R_TLS13_DOWNGRADE +
-        // SSL_AD_ILLEGAL_PARAMETER (ssl/handshake_client.cc:658-698).
+        // SSL_AD_ILLEGAL_PARAMETER (ssl/handshake_client.cc:658-675).
         throw new Tls13ServerHelloError(
             "downgrade-sentinel",
             AlertDescription.ILLEGAL_PARAMETER,

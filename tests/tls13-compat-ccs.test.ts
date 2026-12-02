@@ -174,7 +174,7 @@ async function connectWith(
 describe("TLS 1.3 compatibility ChangeCipherSpec (tls#134)", () => {
     it("(a) a valid ServerHello is followed by 14 03 03 00 01 01 then the encrypted second flight", async () => {
         // BoringSSL queues the record in do_read_hello_retry_request
-        // (ssl/tls13_client.cc:192-197), the state that reads the FIRST
+        // (ssl/tls13_client.cc:192-198), the state that reads the FIRST
         // ServerHello; a normal ServerHello then moves to do_read_server_hello
         // without queueing again. The record therefore precedes the client's
         // encrypted second flight.
