@@ -9,9 +9,11 @@
  * them together.
  */
 
-import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
+import type { CryptoProvider, HashId } from "@browsercore/contracts";
 import { MLKEM768_CIPHERTEXT_LENGTH, MLKEM768_SECRET_KEY_LENGTH } from "@browsercore/crypto";
-import type { KeyPair } from "../types.js";
+// The package's OWN SignatureScheme union (src/types.ts) — see the note in
+// connection/handshake-messages.ts.
+import type { KeyPair, SignatureScheme } from "../types.js";
 import type { ServerHello } from "../handshake/handshake.js";
 import { TlsHandshakeError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions, wireToNamedGroup } from "../extensions/extensions.js";

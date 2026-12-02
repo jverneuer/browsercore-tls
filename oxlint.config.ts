@@ -68,7 +68,9 @@ export default defineConfig({
                 "src/tls.ts",
             ],
             rules: {
-                "import/max-dependencies": ["error", 12],
+                // handshake-messages.ts gained the ML-DSA fail-closed import
+                // (certificates/key-algorithms.js) in 0.6.4.
+                "import/max-dependencies": ["error", 13],
             },
         },
         {
@@ -84,7 +86,9 @@ export default defineConfig({
                 "src/tls12/driver.ts",
             ],
             rules: {
-                "import/max-dependencies": ["error", 12],
+                // tls12/driver.ts gained the package SignatureScheme type
+                // (src/types.js) for the ML-DSA offered-schemes field in 0.6.4.
+                "import/max-dependencies": ["error", 13],
             },
         },
     ],

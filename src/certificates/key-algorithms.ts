@@ -31,7 +31,11 @@
  * a new surface the integrating commits have not asked for.
  */
 
-import type { SignatureScheme } from "@browsercore/contracts";
+// The package's OWN SignatureScheme union (src/types.ts) is the vocabulary of
+// the compatibility table below; it is a superset of @browsercore/contracts'
+// duplicate (which lacks the mldsa* schemes until that package is updated; see
+// the report's follow-ups).
+import type { SignatureScheme } from "../types.js";
 import { parseOid, readTlv, type Tlv } from "./der.js";
 import { TlsHandshakeError } from "../errors.js";
 import { assertNever } from "../utils.js";
@@ -98,6 +102,13 @@ export type PeerKey =
     | { readonly kind: "rsa-pss"; readonly modulusBytes: number }
     | { readonly kind: "ec"; readonly curve: PeerEcCurve }
     | { readonly kind: "ed25519" }
+    | /**
+     * An ML-DSA (FIPS 204) public key — a PARSED, recognised key algorithm
+     * (id-ML-DSA-44/65/87) that this package cannot verify because it has no
+     * ML-DSA backend. Kept distinct from `unsupported` so the rejection
+     * message can name ML-DSA explicitly instead of "unknown algorithm".
+     */
+    { readonly kind: "ml-dsa"; readonly oid: string }
     | { readonly kind: "unsupported"; readonly oid: string };
 
 /**
@@ -130,6 +141,7 @@ export type PeerKeyDescriptor =
     | "ec-secp384r1"
     | "ec-secp521r1"
     | "ed25519"
+    | "ml-dsa"
     | "unsupported";
 
 /**
@@ -146,6 +158,8 @@ function peerKeyDescriptorOf(peerKey: PeerKey): PeerKeyDescriptor {
             return `ec-${peerKey.curve}`;
         case "ed25519":
             return "ed25519";
+        case "ml-dsa":
+            return "ml-dsa";
         case "unsupported":
             // Whatever the OID is, the answer is the same: no scheme applies.
             return "unsupported";
@@ -183,11 +197,11 @@ function spkiError(message: string): TlsHandshakeError {
  *   RFC-conforming NULL form is the only one accepted.
  * - id-RSASSA-PSS: "The parameters may be either absent or present when used
  *   as subject public key information" (RFC 4055 §3.1) — absent is accepted;
- *   when present they must be the RSASSA-PSS-params SEQUENCE (RFC 4055 §3.1:
- *   the parameters "MUST employ the RSASSA-PSS-params syntax"); their CONTENT
- *   (hash/MGF/salt) is deliberately not policed here — scheme selection for a
- *   PSS key is settled by the compatibility table (rsa_pss_pss_* are not in
- *   this package's scheme union, so nothing is ever allowed; see the table).
+   *   when present they must be the RSASSA-PSS-params SEQUENCE (RFC 4055 §3.1:
+   *   the parameters "MUST employ the RSASSA-PSS-params syntax"); their CONTENT
+   *   (hash/MGF/salt) is deliberately not policed here — scheme selection for a
+   *   PSS key is settled by the compatibility table (rsa_pss_pss_* are not in
+   *   this package's scheme union, so nothing is ever allowed; see the table).
  * - id-ecPublicKey: ECParameters "MUST always be present" (RFC 5480 §2.1.1),
  *   as a namedCurve OID; "If the elliptic curve domain parameters are not
  *   present, then clients MUST reject the certificate" (RFC 5480 §2.1.1) and
@@ -317,6 +331,12 @@ export function parseSubjectPublicKeyInfo(spki: Uint8Array): PeerKey {
             return { kind: "ed25519" };
         }
         default:
+            // ML-DSA public keys are RECOGNISED (so the rejection can name the
+            // algorithm) but unverifiable — no ML-DSA backend. Their OIDs are
+            // the id-ML-DSA-44/65/87 arcs of draft-ietf-tls-mldsa-06 Table 1.
+            if (isMlDsaPublicKeyOid(algorithmOid)) {
+                return { kind: "ml-dsa", oid: algorithmOid };
+            }
             // Any other algorithm OID: valid DER, no schemes apply.
             return { kind: "unsupported", oid: algorithmOid };
     }
@@ -484,17 +504,33 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
     },
     "rsa-pss": {
         // A key whose SPKI OID is id-RSASSA-PSS is a PSS-RESTRICTED RSA key.
-        // RFC 8446 §4.2.3: "RSASSA-PSS algorithms with public key OID
-        // RSASSA-PSS ... If the public key is carried in an X.509 certificate,
-        // it MUST use the RSASSA-PSS OID [RFC5756]" — i.e. such a key signs
-        // ONLY the rsa_pss_pss_* schemes (using rsa_pss_rsae_* on it would
-        // violate the same clause in the other direction). rsa_pss_pss_* are
-        // NOT members of this package's SignatureScheme union, so NO scheme in
-        // this union is ever allowed for a rsa-pss key — this row is empty BY
-        // CONSTRUCTION, and that stated gap is the honest representation of
-        // the rule. (BoringSSL's main-branch kSignatureAlgorithms table likewise
-        // defines no rsa_pss_pss_* entries, so its libssl also accepts no
-        // scheme for a PSS-only key.)
+        // RFC 8446 §4.2.3 defines the two PSS families by KEY OID: the
+        // "RSASSA-PSS PSS algorithms" sentence says "If the public key is
+        // carried in an X.509 certificate, it MUST use the RSASSA-PSS OID
+        // [RFC5756]", while the "RSASSA-PSS RSAE algorithms" sentence says the
+        // key "MUST use the rsaEncryption OID [RFC5280]". The rsa_pss_pss_*
+        // schemes are OUT OF SCOPE for this package (no capture uses them and
+        // the coordinator's correction removed them), so NO scheme in this
+        // union is ever allowed for a rsa-pss key — this row is empty BY
+        // CONSTRUCTION, exactly as BoringSSL main's kSignatureAlgorithms table
+        // defines no rsa_pss_pss_* entries either (ssl/ssl_privkey.cc:60-120),
+        // so its libssl also accepts no scheme for a PSS-only key.
+        "certificate-verify": [],
+        "server-key-exchange": [],
+        certificate: [],
+    },
+    "ml-dsa": {
+        // An ML-DSA (FIPS 204) key, identified by the id-ML-DSA-44/65/87
+        // SubjectPublicKeyInfo OIDs (2.16.840.1.101.3.4.3.17/.18/.19 —
+        // draft-ietf-tls-mldsa-06 Table 1). This package ADVERTISES the three
+        // mldsa44/65/87 SignatureSchemes for fingerprint parity with Chrome
+        // 158, but has NO ML-DSA backend, so no signature scheme can be
+        // verified with such a key: every cell is empty and the peer-facing
+        // verification paths throw the typed TlsMlDsaUnsupportedError. The
+        // schemes are likewise absent from every OTHER row (an mldsa* scheme
+        // requires an ML-DSA key — BoringSSL ssl_pkey_supports_algorithm,
+        // ssl/ssl_privkey.cc:145-149, `EVP_PKEY_id(pkey) != alg->pkey_type`,
+        // with the ML_DSA rows naming EVP_PKEY_ML_DSA_44/65/87).
         "certificate-verify": [],
         "server-key-exchange": [],
         certificate: [],
@@ -625,9 +661,8 @@ export const SIGNATURE_SCHEME_COMPATIBILITY: Readonly<
     },
 };
 
-/** The RSASSA-PSS schemes in the package's union (the rsa_pss_rsae_* family —
- * rsa_pss_pss_* is not a member; see the rsa-pss table row). BoringSSL's size
- * gate below applies to every `is_rsa_pss` algorithm. */
+/** The RSASSA-PSS schemes in the package's union (the rsa_pss_rsae_* family).
+ * BoringSSL's size gate below applies to every `is_rsa_pss` algorithm. */
 type RsaPssScheme = "rsa_pss_rsae_sha256" | "rsa_pss_rsae_sha384" | "rsa_pss_rsae_sha512";
 
 function isRsaPssScheme(scheme: SignatureScheme): scheme is RsaPssScheme {
@@ -646,6 +681,31 @@ function rsaPssDigestLength(scheme: RsaPssScheme): number {
         /* v8 ignore next 2 -- unreachable: exhaustive over the 3-member RsaPssScheme union */
         default: return assertNever(scheme);
     }
+}
+
+/**
+ * The three ML-DSA SignatureSchemes this package can ADVERTISE but not
+ * VERIFY (no ML-DSA backend). draft-ietf-tls-mldsa-06 §3 Table 1 maps them to
+ * id-ML-DSA-44/65/87; BoringSSL main include/openssl/ssl.h defines
+ * SSL_SIGN_ML_DSA_44/65/87 = 0x0904/0x0905/0x0906.
+ */
+const ML_DSA_SCHEMES: ReadonlySet<SignatureScheme> = new Set(["mldsa44", "mldsa65", "mldsa87"]);
+
+/** Is `scheme` one of the advertised-but-unverifiable ML-DSA schemes? */
+export function isMlDsaScheme(scheme: SignatureScheme): boolean {
+    return ML_DSA_SCHEMES.has(scheme);
+}
+
+/** The id-ML-DSA-44/65/87 SubjectPublicKeyInfo OIDs (draft-ietf-tls-mldsa-06 Table 1). */
+const ML_DSA_PUBLIC_KEY_OIDS: ReadonlySet<string> = new Set([
+    "2.16.840.1.101.3.4.3.17", // id-ML-DSA-44
+    "2.16.840.1.101.3.4.3.18", // id-ML-DSA-65
+    "2.16.840.1.101.3.4.3.19", // id-ML-DSA-87
+]);
+
+/** Is `oid` one of the ML-DSA public-key OIDs? */
+export function isMlDsaPublicKeyOid(oid: string): boolean {
+    return ML_DSA_PUBLIC_KEY_OIDS.has(oid);
 }
 
 /**

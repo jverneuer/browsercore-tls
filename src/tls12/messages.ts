@@ -207,6 +207,9 @@ function wireToSignatureSchemeOrUndefined(wire: number): SignatureScheme | undef
         case 0x0804: return "rsa_pss_rsae_sha256";
         case 0x0805: return "rsa_pss_rsae_sha384";
         case 0x0806: return "rsa_pss_rsae_sha512";
+        case 0x0904: return "mldsa44";
+        case 0x0905: return "mldsa65";
+        case 0x0906: return "mldsa87";
         case 0x0401: return "rsa_pkcs1_sha256";
         case 0x0501: return "rsa_pkcs1_sha384";
         case 0x0601: return "rsa_pkcs1_sha512";

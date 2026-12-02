@@ -19,10 +19,8 @@ import type {
     ApplicationTrafficSecrets,
     Certificate,
     CipherSuite,
-    ClientHelloConfig,
     CryptoProvider,
     HashId,
-    SignatureScheme,
     TlsResumptionTicket,
     TrafficSecrets,
 } from "@browsercore/contracts";
@@ -35,7 +33,10 @@ import {
     type HandshakePhase as TimeoutPhase,
     type ReceivedAlert,
 } from "../errors.js";
-import type { KeyPair, PskIdentity } from "../types.js";
+// The package's OWN ClientHelloConfig / SignatureScheme (src/types.ts) — the
+// driver builds the ClientHello with them and its scheme vocabulary is a
+// superset of @browsercore/contracts' duplicate (which lacks the mldsa* schemes).
+import type { ClientHelloConfig, KeyPair, PskIdentity, SignatureScheme } from "../types.js";
 
 import {
     advanceHandshake,

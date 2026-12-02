@@ -181,23 +181,11 @@ const toHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 describe("no-PSK ClientHello is byte-identical to the origin/main encoder", () => {
     // Captured on pristine origin/main (ff0a7cc) with the same deterministic
     // provider, config, key pairs, and random source as below.
+    // 0.6.4: the ECH GREASE payload length is drawn from {144,176,208,240}
+    // (random()=0.0 → index 0 → 144), so the ECH body is 186 bytes (was 218) and
+    // the padding extension compensates to keep the message at 512.
     const GOLDEN_HEX =
-        "010001fc03039ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b" +
-        "6085aacff419209ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf116" +
-        "3b6085aacff41900200a0a130113021303c02bc02fc02cc030cca9cca8c013c0" +
-        "14009c009d002f0035010001930a0a000000000010000e00000b6578616d706c" +
-        "652e636f6d00170000000a000600040a0a001d000b0002010000230000fe0d00" +
-        "da00000100019e00209ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7cc" +
-        "f1163b6085aacff41900b09ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82" +
-        "a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22" +
-        "476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2" +
-        "e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d62" +
-        "87acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02" +
-        "274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90010000e00" +
-        "0c02683208687474702f312e31000d0008000604030804040144cd0005000302" +
-        "683200120000002d00020101002b0007060a0a030403030033002b00290a0a00" +
-        "0100001d00205e43684d72577c61466b50755a7f64496e53785d42674c71567b" +
-        "60456a4f74590015001100000000000000000000000000000000001a1a000100";
+        "010001fc03039ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff419209ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff41900200a0a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f0035010001930a0a000000000010000e00000b6578616d706c652e636f6d00170000000a000600040a0a001d000b0002010000230000fe0d00ba00000100019e00209ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff41900909ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24490010000e000c02683208687474702f312e31000d0008000604030804040144cd0005000302683200120000002d00020101002b0007060a0a030403030033002b00290a0a000100001d00205e43684d72577c61466b50755a7f64496e53785d42674c71567b60456a4f745900150031000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001a1a000100";
 
     it("reproduces the captured 512-byte golden message exactly", () => {
         const hello = buildClientHello(goldenConfig(), goldenKeyPairs(), () => 0.0, deterministicProvider());
@@ -364,10 +352,16 @@ describe("record padding accounts for the PSK extension", () => {
         const withPsk = buildClientHello(goldenConfig(), goldenKeyPairs(), () => 0.0, deterministicProvider(), undefined, pskIdentity());
         const withoutPsk = buildClientHello(goldenConfig(), goldenKeyPairs(), () => 0.0, deterministicProvider());
         expect(withoutPsk).toHaveLength(512);
-        // Natural resumed length: the 512-byte padded base without the padding
-        // body (491) + the 71-byte pre_shared_key extension (4 + 67 — the
-        // 24-byte ticket makes the extension body 67).
-        expect(withPsk).toHaveLength(491 + 71);
+        // Natural resumed length: the 512-byte padded base minus its PADDING
+        // extension (header + body), plus the pre_shared_key extension (4 + 67 —
+        // the 24-byte ticket makes the extension body 67). Derived rather than
+        // hard-coded so the ECH GREASE payload length (0.6.4) does not matter.
+        const withoutPskPadding = parseExtensions(extractExtensionsBlock(withoutPsk))
+            .find((e) => e.type === ExtensionType.PADDING)!;
+        const naturalBase = withoutPsk.length - (4 + withoutPskPadding.data.length);
+        const pskExt = parseExtensions(extractExtensionsBlock(withPsk))
+            .find((e) => e.type === ExtensionType.PRE_SHARED_KEY)!;
+        expect(withPsk).toHaveLength(naturalBase + 4 + pskExt.data.length);
         expect(parseExtensions(extractExtensionsBlock(withPsk)).some((e) => e.type === ExtensionType.PADDING)).toBe(false);
     });
 });

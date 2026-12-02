@@ -9,10 +9,15 @@
  * record layer and the handshake state machine.
  */
 
-import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
+import type { CryptoProvider, HashId } from "@browsercore/contracts";
 import type { Transport } from "@browsercore/transport";
-import type { TrafficSecrets } from "../types.js";
-import { AlertDescription, Tls13CertificateVerifyDecodeError, Tls13WrongSignatureSchemeError, TlsCertificateError, TlsHandshakeError, TlsHandshakeFramingError, type HandshakePhase } from "../errors.js";
+// The package's OWN SignatureScheme union (src/types.ts) is the scheme
+// vocabulary of the ClientHello builder and the compatibility table — it is a
+// superset of @browsercore/contracts' duplicate (which lacks the mldsa* schemes
+// until that package is updated; see the report's follow-ups).
+import type { SignatureScheme, TrafficSecrets } from "../types.js";
+import { AlertDescription, Tls13CertificateVerifyDecodeError, Tls13WrongSignatureSchemeError, TlsCertificateError, TlsHandshakeError, TlsHandshakeFramingError, TlsMlDsaUnsupportedError, type HandshakePhase } from "../errors.js";
+import { isMlDsaScheme, parseSubjectPublicKeyInfo } from "../certificates/key-algorithms.js";
 import { ExtensionType, findExtension, parseExtensions } from "../extensions/extensions.js";
 import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord } from "../record/record.js";
@@ -631,6 +636,9 @@ function wireToSignatureSchemeName(wire: number): SignatureScheme | undefined {
         case 0x0804: return "rsa_pss_rsae_sha256";
         case 0x0805: return "rsa_pss_rsae_sha384";
         case 0x0806: return "rsa_pss_rsae_sha512";
+        case 0x0904: return "mldsa44";
+        case 0x0905: return "mldsa65";
+        case 0x0906: return "mldsa87";
         case 0x0401: return "rsa_pkcs1_sha256";
         case 0x0501: return "rsa_pkcs1_sha384";
         case 0x0601: return "rsa_pkcs1_sha512";
@@ -809,6 +817,23 @@ export function verifyCertificateVerify(
     // modulus-size floor. Without this gate a server could sign
     // CertificateVerify with a scheme its certificate key cannot lawfully use.
     if (!certificateVerifySchemeAcceptable(leafSpki, scheme, offeredSchemes)) {
+        // ML-DSA is ADVERTISED for fingerprint parity but UNVERIFIABLE (no
+        // ML-DSA backend). The gate above is what rejects it — an mldsa* scheme
+        // matches no row for a non-ML-DSA key, and an ML-DSA key matches no row
+        // at all (BoringSSL ssl_pkey_supports_algorithm: EVP_PKEY_id must equal
+        // the algorithm's pkey_type) — and the typed error names the scheme and
+        // the missing backend instead of the generic wrong-signature-type text.
+        const peerKey = parseSubjectPublicKeyInfo(leafSpki);
+        if (isMlDsaScheme(scheme) || peerKey.kind === "ml-dsa") {
+            throw new TlsMlDsaUnsupportedError(
+                "certificate_verify",
+                scheme,
+                schemeWire,
+                peerKey.kind === "ml-dsa"
+                    ? "ML-DSA certificate key (id-ML-DSA-44/65/87, draft-ietf-tls-mldsa-06 Table 1)"
+                    : "non-ML-DSA certificate key",
+            );
+        }
         throw new Tls13WrongSignatureSchemeError(
             schemeWire,
             `CertificateVerify signature scheme ${scheme} (0x${schemeWire.toString(16).padStart(4, "0")}) is not acceptable for the certificate key in context "certificate-verify" (not offered by this client, or inconsistent with the key — BoringSSL SSL_R_WRONG_SIGNATURE_TYPE, tls12_check_peer_sigalg via tls13_process_certificate_verify)`,
