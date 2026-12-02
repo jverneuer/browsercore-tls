@@ -31,7 +31,7 @@ import {
     peerHandshakeSignatureSchemeAcceptable,
     type PeerKey,
 } from "../certificates/key-algorithms.js";
-import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
+import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12SupportedCipherSuite } from "./suites.js";
 import type { Tls12ServerHelloAccepted } from "./server-hello.js";
 import { serverKeyExchangeSignedData, type Tls12ParsedServerKeyExchange } from "./messages.js";
 import { Tls12BadSignatureError, Tls12WrongSignatureSchemeError, TlsHandshakeError } from "../errors.js";
@@ -46,8 +46,8 @@ export interface VerifyServerKeyExchangeInput {
     readonly ske: Tls12ParsedServerKeyExchange;
     /** The server's leaf certificate (first entry of the Certificate message). */
     readonly serverCertificate: Certificate;
-    /** The negotiated TLS 1.2 ECDHE AEAD suite (one of the six supported). */
-    readonly negotiatedSuite: Tls12AeadCipherSuite;
+    /** The negotiated TLS 1.2 ECDHE suite (one of the eight supported). */
+    readonly negotiatedSuite: Tls12SupportedCipherSuite;
     /** This client's ClientHello.random (32 bytes). */
     readonly clientRandom: Uint8Array;
     /** The server's ServerHello.random (32 bytes). */
@@ -79,7 +79,7 @@ export interface VerifyServerKeyExchangeInput {
  *     set is then enforced by check (b)'s compatibility table, as in
  *     BoringSSL where the suite choice and the scheme check are separate
  *     gates. An Ed25519 certificate matches NEITHER suite family in TLS 1.2
- *     ECDHE — the six in-scope suites are ECDHE_ECDSA/ECDHE_RSA only.
+ *     ECDHE — the in-scope suites are ECDHE_ECDSA/ECDHE_RSA only.
  *
  * (b) SCHEME ACCEPTABILITY — the SKE's SignatureAndHashAlgorithm must pass
  *     `peerHandshakeSignatureSchemeAcceptable` for context
@@ -105,9 +105,10 @@ export function verifyServerKeyExchange(input: VerifyServerKeyExchangeInput): vo
 
     // (a) Suite/certificate key-type match.
     const suiteRow = TLS12_SUPPORTED_CIPHER_SUITES.find((suite) => suite.name === negotiatedSuite);
-    /* v8 ignore next 4 -- negotiatedSuite is the Tls12AeadCipherSuite union
-       DERIVED from that table, so every member is a table row by construction;
-       noUncheckedIndexedAccess/find cannot express that to the compiler. */
+    /* v8 ignore next 4 -- negotiatedSuite is the Tls12SupportedCipherSuite
+       union DERIVED from that table, so every member is a table row by
+       construction; noUncheckedIndexedAccess/find cannot express that to the
+       compiler. */
     if (suiteRow === undefined) {
         throw new TlsHandshakeError("server_key_exchange", {
             cause: new Error(`negotiated suite ${negotiatedSuite} is not in the supported suite table`),
@@ -170,7 +171,7 @@ export function verifyServerKeyExchange(input: VerifyServerKeyExchangeInput): vo
  * scheme set enforced later by the compatibility table, mirroring BoringSSL
  * where the suite-to-key-type gate (EVP_PKEY_RSA vs EVP_PKEY_EC) and the
  * per-scheme check (ssl_pkey_supports_algorithm) are distinct steps. An
- * Ed25519 or unsupported key matches neither suite family (the six in-scope
+ * Ed25519 or unsupported key matches neither suite family (the in-scope
  * suites are ECDHE_ECDSA/ECDHE_RSA only — RFC 4492 §2.2/§2.4).
  */
 function suiteMatchesCertificateKey(requiredKeyType: "EC" | "RSA", peerKey: PeerKey): boolean {

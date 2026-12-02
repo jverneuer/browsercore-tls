@@ -24,7 +24,7 @@ import { hashLengthFor } from "../crypto/keySchedule.js";
  * (RFC 5246 §4.3 defines the vector mechanism with arbitrary ceilings; the
  * 2^16-1 ceilings come from the specific uint16 `<0..2^16-1>` length fields
  * scattered through the protocol), so material beyond that could never be
- * represented in a handshake structure. The six TLS 1.2 AEAD suites in scope
+ * represented in a handshake structure. The eight TLS 1.2 suites in scope
  * need at most 88 bytes.
  */
 const MAX_PRF_OUTPUT_BYTES = 0xffff;

@@ -1061,7 +1061,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // SSL_R_UNEXPECTED_MESSAGE → SSL_AD_UNEXPECTED_MESSAGE (a
                 // required ServerKeyExchange that never arrives,
                 // ssl/handshake_client.cc do_read_server_key_exchange:1073-1081
-                // — the six ECDHE AEAD suites this client offers all require
+                // — the eight ECDHE suites this client offers all require
                 // one, ssl/ssl_cipher.cc ssl_cipher_requires_server_key_exchange
                 // — and wrong-type / excess flight messages via
                 // ssl_check_message_type and the ServerHelloDone excess check).

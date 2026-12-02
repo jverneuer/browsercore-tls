@@ -24,6 +24,7 @@
 import {
     createCipheriv,
     createDecipheriv,
+    createHmac,
 } from "node:crypto";
 import type {
     CipherChaCha20Poly1305,
@@ -32,10 +33,11 @@ import type {
     DecipherGCM,
 } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import type { CryptoProvider } from "@browsercore/contracts";
 import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection } from "../../src/tls12/record-protection.js";
 import type { Tls12KeyMaterial, Tls12RecordProtection } from "../../src/tls12/record-types.js";
 import { ContentType } from "../../src/record/record.js";
-import { Tls12ProtocolVersionError, Tls12RecordOverflowError, TlsDecryptError, TlsError } from "../../src/errors.js";
+import { Tls12ProtocolVersionError, Tls12RecordOverflowError, Tls12UnsupportedSuiteError, TlsDecryptError, TlsError } from "../../src/errors.js";
 import { createTestCryptoProvider } from "../test-helpers.js";
 
 const provider = createTestCryptoProvider();
@@ -986,5 +988,276 @@ describe("incoming record header guards (assertTls12IncomingRecord)", () => {
         })();
         expect(error).toBeInstanceOf(Tls12RecordOverflowError);
         expect((error as Tls12RecordOverflowError).cause?.message).toContain("DATA_LENGTH_TOO_LONG");
+    });
+});
+
+/* -------------------------------------------------------------------------
+ * i. RFC 5246 §6.2.3.2 CBC record protection — the oracle is node:crypto
+ *    (createCipheriv/createDecipheriv with setAutoPadding(false) and
+ *    createHmac("sha1")), independent of the implementation's provider.
+ * ------------------------------------------------------------------------- */
+
+/** The two CBC suites, with the oracle's OpenSSL cipher names. */
+const CBC_SUITES: readonly {
+    readonly name: Parameters<typeof createTls12RecordProtection>[0]["suite"];
+    readonly cipher: "AES-128-CBC" | "AES-256-CBC";
+    readonly opensslCipher: "aes-128-cbc" | "aes-256-cbc";
+    readonly keyLength: number;
+    readonly macKeyLength: number;
+    readonly ivLength: number;
+}[] = [
+    { name: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", cipher: "AES-128-CBC", opensslCipher: "aes-128-cbc", keyLength: 16, macKeyLength: 20, ivLength: 16 },
+    { name: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", cipher: "AES-256-CBC", opensslCipher: "aes-256-cbc", keyLength: 32, macKeyLength: 20, ivLength: 16 },
+];
+
+const CBC_BLOCK_SIZE = 16;
+const CBC_MAC_LENGTH = 20;
+
+/** Oracle MAC: HMAC-SHA1(seq_num || type || 0x0303 || length || fragment). */
+function oracleCbcMac(macKey: Uint8Array, seq: bigint, contentType: ContentType, fragment: Uint8Array): Buffer {
+    return createHmac("sha1", macKey).update(oracleConcat(oracleAad(seq, contentType, fragment.length), fragment)).digest();
+}
+
+/** Oracle padding field: paddingLength + 1 bytes, each the padding length value. */
+function oracleCbcPaddingField(contentPlusMacLength: number): Buffer {
+    const remainder = (contentPlusMacLength + 1) % CBC_BLOCK_SIZE;
+    const paddingLength = remainder === 0 ? CBC_BLOCK_SIZE : CBC_BLOCK_SIZE - remainder;
+    return Buffer.alloc(paddingLength + 1, paddingLength);
+}
+
+/** Oracle CBC seal: IV || AES-CBC(fragment || MAC || padding). */
+function oracleCbcSeal(
+    opensslCipher: "aes-128-cbc" | "aes-256-cbc",
+    key: Uint8Array,
+    iv: Uint8Array,
+    macKey: Uint8Array,
+    seq: bigint,
+    contentType: ContentType,
+    plaintext: Uint8Array,
+): Uint8Array {
+    const mac = oracleCbcMac(macKey, seq, contentType, plaintext);
+    const body = Buffer.concat([Buffer.from(plaintext), mac, oracleCbcPaddingField(plaintext.length + mac.length)]);
+    const cipher = createCipheriv(opensslCipher, key, iv);
+    cipher.setAutoPadding(false);
+    const ciphertext = Buffer.concat([cipher.update(body), cipher.final()]);
+    return oracleConcat(iv, new Uint8Array(ciphertext));
+}
+
+/** Oracle CBC decrypt to the raw body (fragment || MAC || padding). */
+function oracleCbcDecryptBody(
+    opensslCipher: "aes-128-cbc" | "aes-256-cbc",
+    key: Uint8Array,
+    fragment: Uint8Array,
+): Buffer {
+    const iv = fragment.subarray(0, CBC_BLOCK_SIZE);
+    const ciphertext = fragment.subarray(CBC_BLOCK_SIZE);
+    const decipher = createDecipheriv(opensslCipher, key, iv);
+    decipher.setAutoPadding(false);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+/** Oracle CBC open (throws on a padding or MAC failure). */
+function oracleCbcOpen(
+    opensslCipher: "aes-128-cbc" | "aes-256-cbc",
+    key: Uint8Array,
+    macKey: Uint8Array,
+    seq: bigint,
+    contentType: ContentType,
+    fragment: Uint8Array,
+): Uint8Array {
+    const body = oracleCbcDecryptBody(opensslCipher, key, fragment);
+    const paddingLength = body[body.length - 1] as number;
+    const contentLength = body.length - paddingLength - 1 - CBC_MAC_LENGTH;
+    const content = body.subarray(0, contentLength);
+    const mac = body.subarray(contentLength, contentLength + CBC_MAC_LENGTH);
+    if (!mac.equals(oracleCbcMac(macKey, seq, contentType, new Uint8Array(content)))) {
+        throw new Error("oracle CBC MAC mismatch");
+    }
+    return new Uint8Array(content);
+}
+
+interface CbcProtectionFixture {
+    readonly suite: (typeof CBC_SUITES)[number];
+    readonly protection: Tls12RecordProtection;
+    readonly client: { readonly key: Uint8Array; readonly macKey: Uint8Array; readonly iv: Uint8Array };
+    readonly server: { readonly key: Uint8Array; readonly macKey: Uint8Array; readonly iv: Uint8Array };
+}
+
+/** Build a CBC protector with deterministic, oracle-known key material. */
+function makeCbcProtection(suite: (typeof CBC_SUITES)[number]): CbcProtectionFixture {
+    const keys: Tls12KeyMaterial = {
+        client: {
+            key: keyFixture(suite.keyLength, 0x10),
+            fixedIv: keyFixture(suite.ivLength, 0x40),
+            macKey: keyFixture(suite.macKeyLength, 0x60),
+        },
+        server: {
+            key: keyFixture(suite.keyLength, 0x20),
+            fixedIv: keyFixture(suite.ivLength, 0x50),
+            macKey: keyFixture(suite.macKeyLength, 0x70),
+        },
+    };
+    return {
+        suite,
+        protection: createTls12RecordProtection({ suite: suite.name, keys, crypto: provider }),
+        client: { key: keys.client.key, macKey: keys.client.macKey as Uint8Array, iv: keys.client.fixedIv },
+        server: { key: keys.server.key, macKey: keys.server.macKey as Uint8Array, iv: keys.server.fixedIv },
+    };
+}
+
+describe("RFC 5246 CBC record protection", () => {
+    it.each(CBC_SUITES)("$name: seal → open round trip, both directions", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        for (const length of [0, 1, 15, 16, 17, 64, 1_000]) {
+            const plaintext = plaintextFixture(length);
+            const seq = 3n;
+            expect(fixture.protection.openClient(seq, ContentType.APPLICATION_DATA, fixture.protection.sealClient(seq, ContentType.APPLICATION_DATA, plaintext))).toEqual(plaintext);
+            expect(fixture.protection.openServer(seq, ContentType.APPLICATION_DATA, fixture.protection.sealServer(seq, ContentType.APPLICATION_DATA, plaintext))).toEqual(plaintext);
+        }
+    });
+
+    it.each(CBC_SUITES)("$name: seal output decrypts with the node:crypto oracle", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        for (const length of [0, 1, 16, 64]) {
+            const plaintext = plaintextFixture(length);
+            const seq = 5n;
+            const fragment = fixture.protection.sealClient(seq, ContentType.APPLICATION_DATA, plaintext);
+            expect(oracleCbcOpen(suite.opensslCipher, fixture.client.key, fixture.client.macKey, seq, ContentType.APPLICATION_DATA, fragment)).toEqual(plaintext);
+        }
+    });
+
+    it.each(CBC_SUITES)("$name: oracle-sealed fragment opens via openServer/openClient", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        const plaintext = plaintextFixture(48);
+        const seq = 7n;
+        // SERVER-written record → openServer with the server write material.
+        const serverFragment = oracleCbcSeal(suite.opensslCipher, fixture.server.key, fixture.server.iv, fixture.server.macKey, seq, ContentType.APPLICATION_DATA, plaintext);
+        expect(fixture.protection.openServer(seq, ContentType.APPLICATION_DATA, serverFragment)).toEqual(plaintext);
+        // CLIENT-written record → openClient with the client write material.
+        const clientFragment = oracleCbcSeal(suite.opensslCipher, fixture.client.key, fixture.client.iv, fixture.client.macKey, seq, ContentType.APPLICATION_DATA, plaintext);
+        expect(fixture.protection.openClient(seq, ContentType.APPLICATION_DATA, clientFragment)).toEqual(plaintext);
+    });
+
+    it.each(CBC_SUITES)("$name: wire structure and the second record's IV", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        const plaintext = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+        const first = fixture.protection.sealClient(0n, ContentType.APPLICATION_DATA, plaintext);
+        const second = fixture.protection.sealClient(1n, ContentType.APPLICATION_DATA, plaintext);
+
+        // Wire structure: IV(16) || ciphertext; ciphertext is a whole number
+        // of blocks and equals plaintext + MAC + padding + padding_length.
+        expect(first.length).toBeGreaterThanOrEqual(16 + 2 * CBC_BLOCK_SIZE);
+        expect(first.slice(0, 16)).toEqual(fixture.client.iv);
+        const firstCiphertext = first.subarray(16);
+        expect(firstCiphertext.length % CBC_BLOCK_SIZE).toBe(0);
+        // The second record's IV is the last ciphertext block of the first.
+        expect(second.slice(0, 16)).toEqual(first.subarray(first.length - 16));
+        // Deterministic: the same two seqs produce the same bytes.
+        const repeat = makeCbcProtection(suite);
+        expect(repeat.protection.sealClient(0n, ContentType.APPLICATION_DATA, plaintext)).toEqual(first);
+        expect(repeat.protection.sealClient(1n, ContentType.APPLICATION_DATA, plaintext)).toEqual(second);
+    });
+
+    it.each(CBC_SUITES)("$name: padding is the RFC 5246 §6.2.3.2 field, whole blocks", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        // Lengths that exercise every padding_length residue, including the
+        // "already block-aligned" case (content+MAC ≡ 0 mod 16 → full block).
+        for (const length of [0, 1, 14, 15, 16, 30, 31, 32, 45, 46, 47]) {
+            const plaintext = plaintextFixture(length);
+            const fragment = fixture.protection.sealClient(0n, ContentType.APPLICATION_DATA, plaintext);
+            const ciphertext = fragment.subarray(16);
+            expect(ciphertext.length % CBC_BLOCK_SIZE).toBe(0);
+            const body = oracleCbcDecryptBody(suite.opensslCipher, fixture.client.key, fragment);
+            // The oracle re-derives the padding field from the length: the
+            // decrypted body must end with that exact field.
+            const expectedPadding = oracleCbcPaddingField(plaintext.length + CBC_MAC_LENGTH);
+            expect(body.subarray(body.length - expectedPadding.length).equals(expectedPadding)).toBe(true);
+        }
+    });
+
+    it.each(CBC_SUITES)("$name: tampered / truncated / misaligned / padding-into-MAC / wrong-MAC all throw TlsDecryptError", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        const fragment = fixture.protection.sealClient(1n, ContentType.APPLICATION_DATA, plaintextFixture(64));
+        const ciphertextByte = 16;
+        const cases: readonly Uint8Array[] = [
+            // tampered ciphertext byte
+            flippedByte(fragment, ciphertextByte),
+            // tampered IV byte (decrypts to garbage → MAC failure)
+            flippedByte(fragment, 0),
+            // truncated below IV + two blocks
+            fragment.subarray(0, 16 + 2 * CBC_BLOCK_SIZE - 1),
+            // ciphertext length not a multiple of 16
+            fragment.subarray(0, fragment.length - 1),
+            // padding reaches into the MAC: force the last byte to 255
+            (() => {
+                const out = Uint8Array.from(fragment);
+                out[out.length - 1] = 255;
+                return out;
+            })(),
+        ];
+        for (const malformed of cases) {
+            expectTypedDecryptError(() => {
+                fixture.protection.openServer(1n, ContentType.APPLICATION_DATA, malformed);
+            });
+        }
+        // wrong MAC: re-open with a protector built from different key material
+        const wrong = makeCbcProtection(suite);
+        expectTypedDecryptError(() => {
+            wrong.protection.openServer(1n, ContentType.APPLICATION_DATA, fragment);
+        });
+        // wrong sequence number changes the MAC input
+        expectTypedDecryptError(() => {
+            fixture.protection.openServer(2n, ContentType.APPLICATION_DATA, fragment);
+        });
+    });
+
+    it.each(CBC_SUITES)("$name: ciphertext above 2^14 + 2048 → TlsDecryptError", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        // IV(16) + 18 448 ciphertext: a multiple of the 16-byte block, above
+        // the RFC 5246 §6.2.1 TLSCiphertext cap of 18 432.
+        const oversized = new Uint8Array(16 + 18_448);
+        expectTypedDecryptError(() => {
+            fixture.protection.openServer(0n, ContentType.APPLICATION_DATA, oversized);
+        });
+    });
+
+    it.each(CBC_SUITES)("$name: opened plaintext above 2^14 → TlsDecryptError", (suite) => {
+        const fixture = makeCbcProtection(suite);
+        // A validly sealed 16 385-byte record: the ciphertext fits the
+        // 2^14 + 2048 envelope, the opened plaintext does not fit 2^14.
+        const plaintext = plaintextFixture(16_385);
+        const fragment = oracleCbcSeal(
+            suite.opensslCipher,
+            fixture.server.key,
+            fixture.server.iv,
+            fixture.server.macKey,
+            0n,
+            ContentType.APPLICATION_DATA,
+            plaintext,
+        );
+        expectTypedDecryptError(() => {
+            fixture.protection.openServer(0n, ContentType.APPLICATION_DATA, fragment);
+        });
+    });
+
+    it("a provider without the three CBC primitives fails with Tls12UnsupportedSuiteError (0xc014)", () => {
+        const providerWithoutCbc: CryptoProvider = { ...createTestCryptoProvider() };
+        delete providerWithoutCbc.aesCbcEncrypt;
+        delete providerWithoutCbc.aesCbcDecrypt;
+        delete providerWithoutCbc.hmacSha1;
+        const suite = CBC_SUITES[1] as (typeof CBC_SUITES)[number];
+        const fixture = makeCbcProtection(suite);
+        const keys: Tls12KeyMaterial = {
+            client: { key: fixture.client.key, fixedIv: fixture.client.iv, macKey: fixture.client.macKey },
+            server: { key: fixture.server.key, fixedIv: fixture.server.iv, macKey: fixture.server.macKey },
+        };
+        let caught: unknown;
+        try {
+            createTls12RecordProtection({ suite: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", keys, crypto: providerWithoutCbc });
+        } catch (e) {
+            caught = e;
+        }
+        expect(caught).toBeInstanceOf(Tls12UnsupportedSuiteError);
+        expect((caught as Tls12UnsupportedSuiteError).code).toBe(0xc014);
     });
 });

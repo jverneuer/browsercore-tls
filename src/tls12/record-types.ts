@@ -1,6 +1,6 @@
 /**
- * Types and wire constants for TLS 1.2 AEAD record protection (RFC 5246 §6.2.3.3,
- * RFC 5288, RFC 7905).
+ * Types and wire constants for TLS 1.2 record protection (RFC 5246
+ * §6.2.3.1–§6.2.3.3, RFC 5288, RFC 7905).
  *
  * WHY this file exists: the TLS 1.2 record-protection layer needs wire-format
  * constants and typed shapes, separate from the TLS 1.3 shapes in
@@ -11,11 +11,12 @@
  * building block: it is intentionally NOT re-exported from the package barrel
  * yet (the integrating commit owns that wiring and documentation).
  *
- * The suite vocabulary (the {@link Tls12AeadCipherSuite} union and the
- * membership guard) is DERIVED from the one cipher-suite table in
+ * The suite vocabulary (the {@link Tls12AeadCipherSuite} /
+ * {@link Tls12CbcCipherSuite} / {@link Tls12SupportedCipherSuite} unions and
+ * the membership guards) is DERIVED from the one cipher-suite table in
  * `./suites.js` — this module deliberately does not define its own copy of the
- * six-suite list, so key derivation and record protection cannot disagree
- * about which suites exist or what lengths they use.
+ * suite list, so key derivation and record protection cannot disagree about
+ * which suites exist or what lengths they use.
  *
  * Sequence numbers are `bigint` by necessity: TLS sequence numbers are uint64
  * (RFC 5246 §6.1) while JS `number` loses integer precision above 2^53, so a
@@ -27,9 +28,10 @@
  */
 
 import type { CryptoProvider } from "@browsercore/contracts";
-import type { AeadAlgorithm, CipherSuite } from "../types.js";
+import type { CipherSuite } from "../types.js";
 import type { ContentType } from "../record/record.js";
-import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
+import type { Tls12CbcCipher } from "./types.js";
+import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite, type Tls12CbcCipherSuite, type Tls12SupportedCipherSuite } from "./suites.js";
 
 /**
  * Type guard: is a negotiated suite one of the six TLS 1.2 ECDHE AEAD suites
@@ -37,29 +39,55 @@ import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suit
  * `./suites.js` (RFC 5288 §2, RFC 7905 §2), NOT a local list — one source of
  * truth for both the key-derivation and record-protection consumers.
  *
- * Used by the factory to fail closed on anything else (TLS 1.3 suites, CBC,
- * RSA-GCM, GREASE). Non-ECDHE and CBC suites (including RSA-key-exchange GCM)
- * are out of scope: this client never negotiates them, and the factory rejects
- * them with a typed error so an integrating record layer cannot silently
- * protect records under a suite this module does not implement correctly.
+ * AEAD-ONLY by design: the CBC suites are supported too, but they dispatch to
+ * a different record-protection member, so callers that specifically need the
+ * AEAD subset (the connection layer's offer filter, the TLS 1.3 seam) use this
+ * guard and {@link isTls12CbcCipherSuite} / {@link isTls12SupportedCipherSuite}
+ * for the rest.
  */
 export function isTls12AeadCipherSuite(suite: CipherSuite): suite is Tls12AeadCipherSuite {
+    return TLS12_SUPPORTED_CIPHER_SUITES.some((row) => row.kind === "AEAD" && row.name === suite);
+}
+
+/**
+ * Type guard: is a negotiated suite one of the two TLS 1.2 ECDHE_RSA AES-CBC
+ * fallback suites (RFC 4492 §5)? Membership is tested against the single suite
+ * table in `./suites.js`, NOT a local list.
+ */
+export function isTls12CbcCipherSuite(suite: CipherSuite): suite is Tls12CbcCipherSuite {
+    return TLS12_SUPPORTED_CIPHER_SUITES.some((row) => row.kind === "CBC" && row.name === suite);
+}
+
+/**
+ * Type guard: is a negotiated suite one this client accepts — AEAD or CBC?
+ * This is the offer filter the connection layer applies before advertising the
+ * TLS 1.2 suites, so a server-selected CBC suite is still "offered".
+ */
+export function isTls12SupportedCipherSuite(suite: CipherSuite): suite is Tls12SupportedCipherSuite {
     return TLS12_SUPPORTED_CIPHER_SUITES.some((row) => row.name === suite);
 }
 
-/** Per-direction TLS 1.2 AEAD key material (RFC 5246 §6.3 write keys). */
+/** Per-direction TLS 1.2 key material (RFC 5246 §6.3 write keys). */
 export interface Tls12DirectionKeyMaterial {
     /**
-     * AEAD encryption key: 16 bytes for the AES-128 suites, 32 bytes for the
+     * Encryption key: 16 bytes for the AES-128 suites, 32 bytes for the
      * AES-256 and ChaCha20-Poly1305 suites (RFC 5288 §2, RFC 7905 §2).
      */
     readonly key: Uint8Array;
     /**
      * Fixed IV: 4 bytes for the RFC 5288 AES-GCM suites (the "implicit" nonce
-     * part) or 12 bytes for RFC 7905 ChaCha20-Poly1305 (the "write_iv" of the
-     * XOR construction).
+     * part), 12 bytes for RFC 7905 ChaCha20-Poly1305 (the "write_iv" of the
+     * XOR construction), or 16 bytes for the CBC suites (the key-block record
+     * IV, RFC 5246 §6.2.3.2).
      */
     readonly fixedIv: Uint8Array;
+    /**
+     * MAC key for the CBC suites (RFC 5246 §6.3 client_write_MAC_key /
+     * server_write_MAC_key, 20 bytes for HMAC-SHA1). Absent for AEAD suites,
+     * whose key block leaves the MAC slots empty ("Unused values are empty",
+     * RFC 5246 §6.3); the CBC factory requires it and validates its length.
+     */
+    readonly macKey?: Uint8Array;
 }
 
 /**
@@ -86,8 +114,8 @@ export interface Tls12RecordProtectionOptions {
     /**
      * The negotiated suite. Typed as the full {@link CipherSuite} union because
      * negotiation code carries the broad type; anything outside
-     * {@link Tls12AeadCipherSuite} is rejected at construction with a typed
-     * error rather than mis-encrypting later.
+     * {@link Tls12SupportedCipherSuite} is rejected at construction with a
+     * typed error rather than mis-encrypting later.
      */
     readonly suite: CipherSuite;
     /** Both directions' key material (see {@link Tls12KeyMaterial}). */
@@ -120,9 +148,7 @@ export interface Tls12RecordProtectionOptions {
  */
 interface Tls12RecordProtectionBase {
     /** The negotiated suite, echoed for observability/debugging. */
-    readonly suite: Tls12AeadCipherSuite;
-    /** AEAD primitive this member dispatches to in the CryptoProvider. */
-    readonly algorithm: AeadAlgorithm;
+    readonly suite: Tls12SupportedCipherSuite;
     /** Encrypt one client→server record body (the client endpoint's send). */
     sealClient(seq: bigint, contentType: ContentType, plaintext: Uint8Array): Uint8Array;
     /** Decrypt one server→client record body (the client endpoint's receive). */
@@ -137,12 +163,14 @@ interface Tls12RecordProtectionBase {
  * A TLS 1.2 record protector for one negotiated suite, both directions.
  *
  * Discriminated union on `kind` — the RFC 5288 AES-GCM suites share one
- * fragment layout (explicit nonce prefix) while RFC 7905 ChaCha20-Poly1305 has
- * none, and exhaustive switches force callers to handle both layouts.
+ * fragment layout (explicit nonce prefix), RFC 7905 ChaCha20-Poly1305 has none,
+ * and the RFC 5246 §6.2.3.2 CBC suites use MAC-then-encrypt with a 16-byte
+ * record IV prefix. Exhaustive switches force callers to handle every layout.
  */
 export type Tls12RecordProtection =
-    | (Tls12RecordProtectionBase & { readonly kind: "gcm" })
-    | (Tls12RecordProtectionBase & { readonly kind: "chacha20-poly1305" });
+    | (Tls12RecordProtectionBase & { readonly kind: "gcm"; readonly algorithm: "AES-128-GCM" | "AES-256-GCM" })
+    | (Tls12RecordProtectionBase & { readonly kind: "chacha20-poly1305"; readonly algorithm: "CHACHA20-POLY1305" })
+    | (Tls12RecordProtectionBase & { readonly kind: "cbc"; readonly algorithm: Tls12CbcCipher });
 
 /**
  * RFC 5288 §3: the nonce is the concatenation of the 4-byte fixed (implicit)
@@ -158,8 +186,9 @@ export const TLS12_GCM_EXPLICIT_NONCE_LENGTH = 8 as const;
 export const TLS12_CHACHA20_IV_LENGTH = 12 as const;
 
 /**
- * Authentication tag length for all six suites: 16 octets for the GCM tag
- * (RFC 5288 §3) and the 16-octet Poly1305 tag (RFC 7905 §2).
+ * Authentication tag length for all six AEAD suites: 16 octets for the GCM tag
+ * (RFC 5288 §3) and the 16-octet Poly1305 tag (RFC 7905 §2). The CBC suites
+ * have no tag (their MAC is TLS12_CBC_MAC_LENGTH).
  */
 export const TLS12_AEAD_TAG_LENGTH = 16 as const;
 
@@ -179,3 +208,32 @@ export const TLS12_RECORD_VERSION = 0x0303 as const;
  * RFC 5288 §3 and RFC 7905 §2 (identical layout).
  */
 export const TLS12_AAD_LENGTH = 13 as const;
+
+/**
+ * RFC 5246 §6.2.3.2: the CBC block length is the cipher's block size; AES is
+ * 16 octets for both the 128- and 256-bit key sizes.
+ */
+export const TLS12_CBC_BLOCK_SIZE = 16 as const;
+
+/**
+ * RFC 5246 §6.2.3.2: `record_iv_length` equals `block_size`, and the IV is
+ * carried as the first field of the GenericBlockCipher fragment.
+ */
+export const TLS12_CBC_IV_LENGTH = 16 as const;
+
+/**
+ * RFC 5246 §6.2.3.1: HMAC-SHA1 output is 20 octets, the CBC suites' MAC length.
+ */
+export const TLS12_CBC_MAC_LENGTH = 20 as const;
+
+/**
+ * RFC 5246 §6.2.1: TLSCiphertext.fragment is capped at 2^14 + 2048 octets
+ * (the CBC ciphertext — record IV + content + MAC + padding — must fit).
+ */
+export const TLS12_CBC_MAX_CIPHERTEXT_LENGTH = 18_432 as const;
+
+/**
+ * RFC 5246 §6.2.1: TLSCompressed.fragment is capped at 2^14 octets; the opened
+ * CBC plaintext (content) must satisfy the same bound.
+ */
+export const TLS12_CBC_MAX_PLAINTEXT_LENGTH = 16_384 as const;

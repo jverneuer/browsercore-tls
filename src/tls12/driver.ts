@@ -2,7 +2,7 @@
  * TLS 1.2 handshake driver: drives the server's second flight and the client's
  * reply over an established transport, turning the src/tls12 building blocks
  * (ServerHello policy, message parsers, ECDHE key agreement, PRF key
- * derivation, AEAD record protection) into a completed handshake.
+ * derivation, record protection) into a completed handshake.
  *
  * The flight order is BoringSSL's client state machine
  * (ssl/handshake_client.cc), replayed message by message:
@@ -68,15 +68,15 @@ import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../cer
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
 import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage } from "./messages.js";
 import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection, type Tls12RecordProtection } from "./record-protection.js";
-import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
+import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite, type Tls12CbcCipherSuite, type Tls12SupportedCipherSuite } from "./suites.js";
 import { verifyServerKeyExchange, type Tls12ServerHelloAccepted } from "./server-key-exchange.js";
 
 // Re-exports: the version seam + suite vocabulary the connection layer
 // consumes alongside this driver, routed through ONE tls12 import.
 export { parseTls12ServerHello } from "./server-hello.js";
-export { isTls12AeadCipherSuite } from "./record-types.js";
+export { isTls12AeadCipherSuite, isTls12CbcCipherSuite, isTls12SupportedCipherSuite } from "./record-types.js";
 export { assertTls12IncomingRecord, assertTls12OpenedPlaintext } from "./record-protection.js";
-export type { Tls12AeadCipherSuite };
+export type { Tls12AeadCipherSuite, Tls12CbcCipherSuite, Tls12SupportedCipherSuite };
 import { deriveTls12KeyBlock, deriveTls12MasterSecret, tls12FinishedVerifyData } from "./key-derivation.js";
 import { generateTls12KeyShare, tls12PreMasterSecret } from "./key-agreement.js";
 
@@ -101,9 +101,9 @@ export interface Tls12HandshakeMessage {
 }
 
 /**
- * Post-handshake TLS 1.2 record state: the AEAD protector for both directions
- * plus each direction's 64-bit record sequence counter (RFC 5246 §6.1 —
- * `bigint`, see record-types.ts). Counters start at zero at the
+ * Post-handshake TLS 1.2 record state: the record protector for both
+ * directions plus each direction's 64-bit record sequence counter (RFC 5246
+ * §6.1 — `bigint`, see record-types.ts). Counters start at zero at the
  * ChangeCipherSpec state change; ChangeCipherSpec records themselves are
  * unprotected and do not consume sequence numbers.
  */
@@ -189,8 +189,8 @@ export interface Tls12HandshakeOutcome {
     readonly peerCertificate: Certificate;
     /** The negotiated ALPN protocol, echoed from the ServerHello policy. */
     readonly alpn: string | undefined;
-    /** The negotiated suite (one of the six supported ECDHE AEAD suites). */
-    readonly cipherSuite: Tls12AeadCipherSuite;
+    /** The negotiated suite (one of the eight supported TLS 1.2 suites). */
+    readonly cipherSuite: Tls12SupportedCipherSuite;
 }
 
 /**
@@ -650,11 +650,11 @@ async function readProtectedRecord(
     try {
         plaintext = session.protection.openServer(session.serverReadSeq, record.type, record.fragment);
     } catch (cause) {
-        // BoringSSL answers EVERY AEAD Open failure — tag mismatch (tampering)
-        // or a replayed/out-of-order sequence (the sequence feeds the nonce and
-        // the AAD) — with bad_record_mac and tears the connection down
-        // (ssl/tls_record.cc:188-192); decrypt_error is reserved for
-        // handshake-cryptographic failures.
+        // BoringSSL answers EVERY record Open failure — an AEAD tag mismatch
+        // (tampering), a CBC padding or MAC failure, or a replayed/out-of-order
+        // sequence (the sequence feeds the nonce/AAD) — with bad_record_mac and
+        // tears the connection down (ssl/tls_record.cc:188-192); decrypt_error
+        // is reserved for handshake-cryptographic failures.
         throw new Tls12BadRecordMacError(
             "finished",
             "TLS 1.2 record authentication failed (tampered ciphertext, replayed or out-of-order record — BoringSSL SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC, ssl/tls_record.cc:188-192)",
@@ -913,8 +913,10 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
         protection: createTls12RecordProtection({
             suite: suite.name,
             keys: {
-                client: { key: keyBlock.clientWriteKey, fixedIv: keyBlock.clientWriteIv },
-                server: { key: keyBlock.serverWriteKey, fixedIv: keyBlock.serverWriteIv },
+                // The MAC keys ride along for the CBC suites (20 bytes each);
+                // the AEAD suites ignore them (their key-block slots are empty).
+                client: { key: keyBlock.clientWriteKey, fixedIv: keyBlock.clientWriteIv, macKey: keyBlock.clientWriteMacKey },
+                server: { key: keyBlock.serverWriteKey, fixedIv: keyBlock.serverWriteIv, macKey: keyBlock.serverWriteMacKey },
             },
             crypto,
         }),

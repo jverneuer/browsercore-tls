@@ -752,10 +752,13 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 `runTls12Handshake()` and completes the full RFC 5246 flight through the same
 `connectTls` API:
 
-- The six ECDHE AEAD suites (RFC 5288 §8 / RFC 7905 §4: ECDHE_RSA and
-  ECDHE_ECDSA × AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), the AES-GCM
-  records with the RFC 5288 §3 nonce and the RFC 5246 §6.2.3.3 additional
-  data, ChaCha20-Poly1305 records per RFC 7905 §2.
+- The eight supported suites: the six ECDHE AEAD suites (RFC 5288 §8 /
+  RFC 7905 §4: ECDHE_RSA and ECDHE_ECDSA × AES-128-GCM, AES-256-GCM,
+  ChaCha20-Poly1305) plus the two ECDHE_RSA AES-CBC fallback suites
+  (RFC 4492 §5: 0xC013/0xC014). The AES-GCM records carry the RFC 5288 §3
+  nonce and the RFC 5246 §6.2.3.3 additional data, ChaCha20-Poly1305 records
+  follow RFC 7905 §2, and the CBC records use HMAC-SHA1 (RFC 5246 §6.2.3.1)
+  with the RFC 5246 §6.2.3.2 padding and record IV.
 - The RFC 5246 §6.3 key block and the RFC 7627 extended master secret (the
   `extended_master_secret` echo switches the derivation).
 - ServerKeyExchange signatures verified against the certificate key with the
@@ -794,7 +797,8 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 
 Where it stops (tracked in #59): no TLS 1.2 session resumption (session
 tickets are parsed and discarded), no client certificates, no static-RSA /
-DHE / CBC suites, no renegotiation (a post-handshake HelloRequest is answered
+DHE suites and none of the other CBC suites (0xC027/0xC028, the ECDSA and
+3DES CBC suites), no renegotiation (a post-handshake HelloRequest is answered
 fatal no_renegotiation, ssl_lib.cc:773-797), no record splitting for CBC.
 
 ## Resumed handshake (PSK + DHE)

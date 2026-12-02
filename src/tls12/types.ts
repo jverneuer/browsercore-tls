@@ -72,14 +72,32 @@ export interface Tls12KeyBlock {
 export type Tls12CertificateKeyType = "EC" | "RSA";
 
 /**
- * One row of the supported TLS 1.2 cipher-suite table (see suites.ts): the
- * per-suite key-derivation parameters the PRF and key-block derivation need.
+ * AES-CBC cipher of a TLS 1.2 CBC suite row (RFC 5246 §6.2.3.2): the 16- and
+ * 32-byte key sizes select AES-128-CBC / AES-256-CBC, named exactly as the
+ * CryptoProvider's `aesCbcEncrypt`/`aesCbcDecrypt` select the key size.
+ */
+export type Tls12CbcCipher = "AES-128-CBC" | "AES-256-CBC";
+
+/**
+ * MAC algorithm of a TLS 1.2 CBC suite row: HMAC-SHA1 (RFC 5246 §6.2.3.1,
+ * "HMAC-SHA1" in the suite name), 20 bytes. A type of its own rather than a
+ * `HashId`: `HashId` selects the HKDF/PRF hash everywhere else, where SHA-1
+ * is forbidden (see the CryptoProvider `hmacSha1` doc).
+ */
+export type Tls12CbcMacAlgorithm = "HMAC-SHA1";
+
+/**
+ * One AEAD row of the supported TLS 1.2 cipher-suite table (see suites.ts):
+ * the per-suite key-derivation parameters the PRF and key-block derivation
+ * need, plus the AEAD algorithm the record-protection layer dispatches to.
  *
  * `aeadAlgorithm` reuses the package-wide {@link AeadAlgorithm} names, which
  * are the names the CryptoProvider AEAD helpers are selected by — one
  * definition, no duplicate vocabulary.
  */
-export interface Tls12CipherSuiteInfo {
+export interface Tls12AeadCipherSuiteInfo {
+    /** Discriminator: AEAD record protection (RFC 5246 §6.2.3.3). */
+    readonly kind: "AEAD";
     /** Canonical IANA suite name (a member of the package's CipherSuite union). */
     readonly name: CipherSuite;
     /**
@@ -106,3 +124,41 @@ export interface Tls12CipherSuiteInfo {
     /** Certificate public-key type the suite requires. */
     readonly certificateKeyType: Tls12CertificateKeyType;
 }
+
+/**
+ * One CBC row of the supported TLS 1.2 cipher-suite table (see suites.ts):
+ * MAC-then-encrypt record protection per RFC 5246 §6.2.3.1/§6.2.3.2. The
+ * AEAD-only fields (`aeadAlgorithm`, `fixedIvLength`) are absent here — a CBC
+ * row carries the block-cipher name, the MAC algorithm and the MAC-key /
+ * record-IV lengths instead.
+ */
+export interface Tls12CbcCipherSuiteInfo {
+    /** Discriminator: MAC-then-encrypt CBC record protection (RFC 5246 §6.2.3.2). */
+    readonly kind: "CBC";
+    /** Canonical IANA suite name (a member of the package's CipherSuite union). */
+    readonly name: CipherSuite;
+    /** IANA 16-bit suite code (RFC 4492 §5, Table 5). */
+    readonly code: number;
+    /** Hash of the suite's PRF (RFC 5246 §5: SHA-256 for every suite that does not say otherwise). */
+    readonly prfHash: HashId;
+    /** Block cipher, named for the CryptoProvider CBC helpers. */
+    readonly cipher: Tls12CbcCipher;
+    /** MAC algorithm (RFC 5246 §6.2.3.1). */
+    readonly macAlgorithm: Tls12CbcMacAlgorithm;
+    /** MAC-key length in octets: 20 for HMAC-SHA1 (RFC 5246 §6.2.3.1, §6.3). */
+    readonly macKeyLength: number;
+    /** Encryption-key length in octets (16 for AES-128, 32 for AES-256). */
+    readonly keyLength: number;
+    /** Record IV length in octets: the AES block size, 16 (RFC 5246 §6.2.3.2). */
+    readonly ivLength: number;
+    /** Certificate public-key type the suite requires. */
+    readonly certificateKeyType: Tls12CertificateKeyType;
+}
+
+/**
+ * One row of the supported TLS 1.2 cipher-suite table, AEAD or CBC. The
+ * discriminated union keeps the two parameter sets disjoint: a CBC row cannot
+ * name an AEAD algorithm, an AEAD row cannot name a MAC key length, and the
+ * consumers switch on `kind` exhaustively.
+ */
+export type Tls12CipherSuiteInfo = Tls12AeadCipherSuiteInfo | Tls12CbcCipherSuiteInfo;

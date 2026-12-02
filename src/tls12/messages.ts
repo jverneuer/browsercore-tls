@@ -229,7 +229,7 @@ function wireToSignatureSchemeOrUndefined(wire: number): SignatureScheme | undef
  *
  * An EMPTY list is a typed error here: this parser is the SERVER side of the
  * exchange, and a TLS 1.2 server MUST send a certificate for every suite this
- * package negotiates (the six ECDHE suites carry certificate authentication —
+ * package negotiates (the eight ECDHE suites carry certificate authentication —
  * RFC 4492 §2.1; BoringSSL's client rejects a server certificate_list that
  * carries no certificate for a certificate-authenticated suite,
  * SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE). The client's OWN Certificate
@@ -386,7 +386,7 @@ function resolveNamedGroup(wire: number): Tls12EcdheGroup {
 }
 
 /**
- * Parse a TLS 1.2 ServerKeyExchange body for the six ECDHE suites (RFC 4492
+ * Parse a TLS 1.2 ServerKeyExchange body for the eight ECDHE suites (RFC 4492
  * §5.4):
  *
  * ```
@@ -668,7 +668,7 @@ export function parseTls12NewSessionTicket(body: Uint8Array): Tls12ParsedNewSess
  * {@link TLS12_VERIFY_DATA_LENGTH} (12) bytes (RFC 5246 §7.4.9: "Any cipher
  * suite which does not explicitly specify verify_data_length has a
  * verify_data_length equal to 12. This includes all existing cipher suites" —
- * all six suites in scope are such suites). Any other length is a typed error,
+ * all eight suites in scope are such suites). Any other length is a typed error,
  * including the 11- and 13-byte truncation/extension cases.
  */
 export function parseTls12Finished(body: Uint8Array): Uint8Array {

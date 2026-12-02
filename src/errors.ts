@@ -1014,7 +1014,7 @@ export class Tls12RecordOverflowError extends TlsHandshakeError {
  *
  * - a REQUIRED ServerKeyExchange that never arrives —
  *   `ssl_cipher_requires_server_key_exchange` is true exactly for the ECDHE
- *   suites (ssl/ssl_cipher.cc:1157-1161), so for this client's six ECDHE AEAD
+ *   suites (ssl/ssl_cipher.cc:1157-1161), so for this client's eight ECDHE
  *   suites a flight that moves on without one aborts:
  *   ```
  *   if (msg.type != SSL3_MT_SERVER_KEY_EXCHANGE) {
