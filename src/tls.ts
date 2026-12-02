@@ -100,6 +100,14 @@ import { SessionCache, parseNewSessionTicket, type ResumptionTicket } from "./se
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 
 /**
+ * Bound on the best-effort plaintext alert write (see {@link TlsConnectionImpl.sendAlert}).
+ * The record is 7 bytes, so a healthy transport write completes in
+ * microseconds: 1 s is far above any legitimate latency yet still caps the
+ * delay a dead-but-unclosed socket can add to an already-failed handshake.
+ */
+const ALERT_WRITE_TIMEOUT_MS = 1_000;
+
+/**
  * Establish a TLS 1.3 connection over the given transport.
  *
  * Performs the full TLS 1.3 handshake, derives traffic secrets, and returns a
@@ -290,6 +298,16 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * them. Undefined for the whole TLS 1.3 flow and until then.
      */
     public tls12Session: Tls12SessionState | undefined;
+    /**
+     * True once the ClientHello record has been written to the transport —
+     * i.e. a peer exists that could receive an alert. Set by the handshake
+     * driver immediately after the ClientHello (and ClientHello_2 after an
+     * HRR) is sent. A fatal alert is written in clear only past this point:
+     * a failure BEFORE it (the TLS 1.2-only profile check, key-share
+     * generation, a ClientHello write error) has no peer to tell, so nothing
+     * is written.
+     */
+    public clientHelloSent = false;
     /** Optional debug trace callback, set from TlsOptions.onDebug. */
     public onDebug: ((msg: string) => void) | undefined;
 
@@ -901,12 +919,31 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
     /**
      * Send a TLS alert (RFC 8446 §6) to the peer.
      *
-     * Best-effort: if the traffic keys are not yet derived (early handshake
-     * failure), or the transport write fails, the alert is silently dropped.
-     * The caller's error-handling path (transport close) is the fallback.
+     * Best-effort: a failing or slow transport write never masks the original
+     * error — the plaintext write is bounded by {@link ALERT_WRITE_TIMEOUT_MS}
+     * and every failure is swallowed here; the caller's error-handling path
+     * (transport close) is the fallback.
      *
-     * During the handshake, the alert is sent under the client handshake traffic
-     * key; after the handshake, under the client application traffic key.
+     * Before record protection is active on the write side (TLS 1.3 before the
+     * client handshake traffic keys are derived; TLS 1.2 before the client
+     * ChangeCipherSpec is sent), a FATAL alert is written as ONE plaintext
+     * record `15 03 03 00 02 02 <description>` — RFC 8446 §5.2 fixes
+     * legacy_record_version at 0x0303, and BoringSSL's write cipher state is
+     * still the null cipher at every ServerHello rejection (the seal key is
+     * installed only at `tls13_set_traffic_key(..., evp_aead_seal, ...)`,
+     * ssl/tls13_client.cc:644, after the ServerHello checks), so
+     * `tls_seal_record`/`do_seal_record` emit the record in clear
+     * (ssl/tls_record.cc:411, :266). This happens only once
+     * {@link clientHelloSent} is true — a failure before the ClientHello (the
+     * profile check, key-share generation, a ClientHello write error) has no
+     * peer to tell, so nothing is written. WARNING alerts are NEVER written in
+     * clear: a plaintext `close_notify` would be a wire-visible divergence, so
+     * they stay dropped until protection is active.
+     *
+     * After protection is active, behaviour is unchanged: TLS 1.2 alerts are
+     * protected records under the client write keys (RFC 5246 §6.2.1), TLS 1.3
+     * handshake alerts under the client handshake traffic key and application
+     * alerts under the client application traffic key.
      */
     public async sendAlert(level: AlertLevel, description: number): Promise<void> {
         try {
@@ -921,7 +958,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 } else {
                     // Before it, BoringSSL has no write keys and alerts go out
                     // as plaintext records.
-                    await writeRecord(this.transport, ContentType.ALERT, alertBody, 0x0303);
+                    await withTimeout(ALERT_WRITE_TIMEOUT_MS, async () => {
+                        await writeRecord(this.transport, ContentType.ALERT, alertBody, 0x0303);
+                    }, this.clock);
                 }
                 return;
             }
@@ -937,7 +976,9 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                     this.onDebug,
                 );
                 this.clientHsSeq++;
-            } else if (this.state.state === "open") {
+                return;
+            }
+            if (this.state.state === "open") {
                 await this.enqueueWrite(async () => {
                     await writeEncryptedRecord(
                         this.transport,
@@ -951,9 +992,18 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                     );
                     this.clientAppSeq++;
                 });
+                return;
             }
-            // If neither condition holds (e.g. connecting state, before keys
-            // derived), we cannot encrypt — skip silently. Best-effort by design.
+            // No record protection on the write side yet (TLS 1.3 before the
+            // client handshake traffic keys; TLS 1.2 before the client
+            // ChangeCipherSpec). A FATAL alert goes out in clear BEFORE the
+            // transport is closed; a warning is dropped (never a plaintext
+            // warning record). Only once the ClientHello reached the peer.
+            if (level === "fatal" && this.clientHelloSent) {
+                await withTimeout(ALERT_WRITE_TIMEOUT_MS, async () => {
+                    await writeRecord(this.transport, ContentType.ALERT, alertBody, 0x0303);
+                }, this.clock);
+            }
         } catch {
             // Never let an alert-sending failure mask the original error.
         }

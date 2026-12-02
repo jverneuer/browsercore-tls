@@ -143,6 +143,15 @@ export interface HandshakeContext {
     serverHsSeq: number;
     /** True once the handshake traffic secrets have been derived (sendAlert gate). */
     hsTrafficReady: boolean;
+    /**
+     * True once the ClientHello record has been written — a peer exists that
+     * could receive an alert. Set by the driver right after the ClientHello
+     * (and ClientHello_2 after an HRR). {@link sendAlert} writes a fatal alert
+     * in clear only past this point (and only while no record protection is
+     * active on the write side). Optional so the contracts
+     * {@link TlsHandshakeContext} (which does not carry it) stays assignable.
+     */
+    clientHelloSent?: boolean | undefined;
     /** Set when the server negotiates ALPN in EncryptedExtensions. */
     alpnProtocol?: string | undefined;
     /**
@@ -209,10 +218,15 @@ export interface HandshakeContext {
      */
     onDebug: ((msg: string) => void) | undefined;
     /**
-     * Send a TLS alert (RFC 8446 §6) to the peer. Best-effort: if the traffic
-     * keys are not yet derived (early handshake failure) or the transport write
-     * fails, the alert is silently dropped. The connection's error-cleanup path
-     * (transport close) is the fallback.
+     * Send a TLS alert (RFC 8446 §6) to the peer. Best-effort: a failing or
+     * slow transport write never masks the original error. While no record
+     * protection is active on the write side (TLS 1.3 before the client
+     * handshake traffic keys; TLS 1.2 before the client ChangeCipherSpec) a
+     * FATAL alert is written as ONE plaintext record (RFC 8446 §5.2
+     * legacy_record_version 0x0303) — but only once {@link clientHelloSent} is
+     * true; warnings are dropped. Once protection is active the alert is
+     * sealed under the client write/handshake/application traffic key. The
+     * connection's error-cleanup path (transport close) is the fallback.
      */
     sendAlert(level: AlertLevel, description: number): Promise<void>;
 }
@@ -469,6 +483,9 @@ export async function runClientHandshake(
     // (including ClientHello_2 after an HRR) stays at the 0x0303 default per
     // RFC 8446 §5.1.
     await writeRecord(ctx.transport, ContentType.HANDSHAKE, clientHello, CLIENT_HELLO_RECORD_VERSION);
+    // The ClientHello reached the transport: a peer exists, so a later fatal
+    // alert may be written in clear while no record protection is active.
+    ctx.clientHelloSent = true;
     ctx.onDebug?.(`phase: client_hello — ClientHello sent (${clientHello.length} bytes)`);
 
     // 3. Read the ServerHello (still plaintext) and validate the negotiation.
@@ -583,6 +600,7 @@ export async function runClientHandshake(
             : buildOfferedClientHello(ctx.crypto, profile, effectiveKeyPairs, greaseRandom, offering.identity, offering.psk, hrr.cookie, rewrittenTranscript);
         ctx.transcript.push(clientHello2);
         await writeRecord(ctx.transport, ContentType.HANDSHAKE, clientHello2);
+        ctx.clientHelloSent = true;
         ctx.onDebug?.(`phase: server_hello — ClientHello_2 sent after HRR (${clientHello2.length} bytes)`);
 
         // Read the *real* ServerHello. The same reassembly buffer continues the
