@@ -65,14 +65,16 @@ describe("ECH GREASE (ext 65037)", () => {
         const exts = await build();
         const body = exts.get(ExtensionType.ENCRYPTED_CLIENT_HELLO);
         expect(body).toBeDefined();
-        // Exact wire shape observed from real Chrome 131 (218B total):
-        // 00 00 01 00 01 <rand> | 0020 <32B enc> | 00B0 <176B payload>
-        expect(body!.length).toBe(218);
+        // Shape: 00 00 01 00 01 <rand> | 0020 <32B enc> | <2B len> <payload>.
+        // The payload length is drawn from {144,176,208,240} (BoringSSL
+        // setup_ech_grease, encrypted_client_hello.cc:770-771); random()=0.0
+        // draws index 0 → 144, so the body is 42 + 144 = 186 bytes.
         expect([...body!.subarray(0, 5)]).toEqual([0x00, 0x00, 0x01, 0x00, 0x01]);
         expect(body![6]).toBe(0x00); // enc length: 32
         expect(body![7]).toBe(0x20);
-        expect(body![40]).toBe(0x00); // payload length: 176
-        expect(body![41]).toBe(176);
+        const payloadLength = (body![40]! << 8) | body![41]!;
+        expect([144, 176, 208, 240]).toContain(payloadLength);
+        expect(body!.length).toBe(42 + payloadLength);
         // Randomness: two builds never share the enc or jitter bytes.
         const again = await build();
         expect(Buffer.from(again.get(65037)!.subarray(5, 40))).not.toEqual(

@@ -62,6 +62,7 @@ import {
     TlsHandshakeError,
     TlsHandshakeFramingError,
     TlsLeafKeyUsageError,
+    TlsMlDsaUnsupportedError,
     TlsOptionsError,
     TlsPskSelectionError,
     TlsError,
@@ -1137,6 +1138,7 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 || cause instanceof Tls12BadEcdhePointError
                 || cause instanceof Tls12WrongSignatureSchemeError
                 || cause instanceof Tls13WrongSignatureSchemeError
+                || cause instanceof TlsMlDsaUnsupportedError
             ) {
                 // SSL_R_TLS13_DOWNGRADE / SSL_R_WRONG_CIPHER_RETURNED /
                 // SSL_R_UNSUPPORTED_COMPRESSION_ALGORITHM /

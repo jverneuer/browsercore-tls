@@ -106,6 +106,9 @@ export type SignatureScheme =
     | "rsa_pss_rsae_sha256"
     | "rsa_pss_rsae_sha384"
     | "rsa_pss_rsae_sha512"
+    | "mldsa44"
+    | "mldsa65"
+    | "mldsa87"
     | "rsa_pkcs1_sha256"
     | "rsa_pkcs1_sha384"
     | "rsa_pkcs1_sha512"
@@ -180,6 +183,36 @@ export interface ClientHelloConfig {
      * group. Real Chrome sets this; real Firefox does not.
      */
     readonly grease: boolean;
+    /**
+     * OPT-IN (default false; cross-repo contract name — `@browsercore/profiles`
+     * carries `tls.greaseSignatureAlgorithms`). When true, the
+     * `signature_algorithms` list on the wire STARTS with a GREASE value drawn
+     * independently of every other GREASE slot (RFC 8701 §2: "A client MAY
+     * select one or more GREASE signature algorithm values and advertise them
+     * in the 'signature_algorithms' or 'signature_algorithms_cert' extensions,
+     * if sent."). Real Chrome 158 does this in every captured ClientHello
+     * (0x8a8a/0x9a9a/0x0a0a/… across 39 connections, coinciding with the other
+     * slots only at the random rate). Existing profiles leave it false and
+     * keep their exact ClientHello; BoringSSL ties the same GREASE to its
+     * single `grease_enabled` flag (ssl/extensions.cc
+     * `ext_sigalgs_add_clienthello`, "Add a fake signature algorithm. See RFC
+     * 8701."), while this package exposes it per profile so older profiles do
+     * not change.
+     */
+    readonly greaseSignatureAlgorithms?: boolean;
+    /**
+     * OPAQUE extensions taken verbatim from the profile (cross-repo contract
+     * name — `@browsercore/profiles` carries
+     * `tls.opaqueExtensions: { type, body: string }[]` (body hex-encoded) and
+     * `@browsercore/fetch` forwards it). Each entry is emitted as
+     * `uint16 type || uint16 length || body` at the position its `type` has in
+     * {@link extensionOrder}; the bytes are NOT parsed (e.g. BoringSSL's
+     * provisional `trust_anchors`, 0xCA34, whose 186-byte body comes from the
+     * profile). An entry whose type is absent from {@link extensionOrder}, whose
+     * type the builder encodes itself (server_name, supported_versions, ECH,
+     * ALPS, …), or that duplicates another entry is a typed config error.
+     */
+    readonly opaqueExtensions?: readonly { readonly type: number; readonly body: Uint8Array }[];
     /**
      * EC point formats offered in the `ec_point_formats` extension (wire byte
      * values). Defaults to `[0x00]` (uncompressed) when omitted. Real browsers

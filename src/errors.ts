@@ -953,6 +953,46 @@ export class Tls13WrongSignatureSchemeError extends TlsHandshakeError {
 }
 
 /**
+ * A peer used ML-DSA (FIPS 204) — a signature scheme this package ADVERTISES
+ * (mldsa44/65/87, for fingerprint parity with Chrome 158) but cannot VERIFY,
+ * because no CryptoProvider in this stack has an ML-DSA backend.
+ *
+ * Thrown at the two HANDSHAKE verification entry points, fail-closed, before
+ * any provider call:
+ * - a TLS 1.3 CertificateVerify whose scheme is mldsa44/65/87, or whose
+ *   end-entity certificate SPKI is an ML-DSA key
+ *   (id-ML-DSA-44/65/87 = 2.16.840.1.101.3.4.3.17/.18/.19 —
+ *   draft-ietf-tls-mldsa-06 Table 1);
+ * - a TLS 1.2 ServerKeyExchange in the same two situations.
+ *
+ * WHY illegal_parameter (47): BoringSSL's `ssl_pkey_supports_algorithm`
+ * (ssl/ssl_privkey.cc:145-149) makes an ML-DSA scheme require an ML-DSA key
+ * (`EVP_PKEY_id(pkey) != alg->pkey_type` → false) and an ML-DSA key match only
+ * the ML_DSA rows; a peer whose scheme/key pair this client cannot verify fails
+ * that gate, and `tls12_check_peer_sigalg` (ssl/extensions.cc:352-363) answers
+ * with SSL_R_WRONG_SIGNATURE_TYPE + SSL_AD_ILLEGAL_PARAMETER. The class
+ * identity routes the alert by TYPE (see src/tls.ts `errorToAlertDescription`).
+ *
+ * `scheme` is the peer's scheme NAME (e.g. "mldsa44") so the message names it;
+ * `schemeWire` is its 16-bit code. A subclass of {@link TlsHandshakeError};
+ * `phase` names the message that carried the signature.
+ */
+export class TlsMlDsaUnsupportedError extends TlsHandshakeError {
+    /** The ML-DSA scheme name the peer used (e.g. "mldsa44"). */
+    public readonly scheme: string;
+    /** The rejected 16-bit signature scheme wire code. */
+    public readonly schemeWire: number;
+
+    constructor(phase: HandshakePhase, scheme: string, schemeWire: number, keyKind: string) {
+        const detail = `ML-DSA signature scheme ${scheme} (0x${schemeWire.toString(16).padStart(4, "0")}) cannot be verified: this stack has no ML-DSA backend (FIPS 204), and the peer's ${keyKind} is not verifiable with it`;
+        super(phase, { cause: new Error(detail) });
+        this.name = "TlsMlDsaUnsupportedError";
+        this.scheme = scheme;
+        this.schemeWire = schemeWire;
+    }
+}
+
+/**
  * A TLS 1.2 record failed AEAD authentication — an authentication-tag
  * mismatch (tampered ciphertext), a replayed or out-of-order record (the
  * sequence number feeds the nonce and the AAD, so a record replayed against a

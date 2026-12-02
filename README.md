@@ -113,7 +113,7 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `CloseReason` | discriminated union | Why a TLS connection closed |
 | `ProtocolVersion` | discriminated union | `TLS 1.2` / `TLS 1.3` with wire codes |
 | `CipherSuite` | string-literal union | Offered + negotiated cipher suites (AEAD + hash); TLS 1.3 negotiates one of the four AEAD suites |
-| `ClientHelloConfig` | interface | ClientHello configuration. Browser profiles (e.g. from `@browsercore/profiles`) translate into this shape |
+| `ClientHelloConfig` | interface | ClientHello configuration. Browser profiles (e.g. from `@browsercore/profiles`) translate into this shape. 0.6.4 adds `opaqueExtensions` (profile bytes emitted verbatim at their `extensionOrder` position) and `greaseSignatureAlgorithms` (opt-in GREASE head of `signature_algorithms`) — see [ClientHello profile surface](#clienthello-profile-surface) |
 | `PskIdentity` | interface | Wire-ready PSK identity consumed by `buildClientHello`'s optional `psk` parameter: verbatim ticket bytes, `obfuscatedTicketAge` (u32), the resumption PSK (binder input, never on the wire), and the TICKET suite's hash (sizes the binder). Emitted as the `pre_shared_key` extension, always the LAST ClientHello extension, after the trailing GREASE (RFC 8446 §4.2.11) |
 | `TlsResumptionTicket` | interface (re-export) | The canonical contracts record for one NewSessionTicket (ticket bytes, resumption PSK, `ticketAgeAdd`, issuing `cipherSuite`, `receivedAt`, server `lifetimeSeconds`, `maxEarlyDataSize`): the shape `TlsOptions.resumptionTicket` consumes and `getResumptionTicket` returns; `ResumptionTicket` is the same record under its historical local name |
 | `TlsPskSelectionError` | class | The ServerHello's `pre_shared_key` selection violated an acceptance rule; carries the typed `reason` and the RFC 8446 §6 `alert` BoringSSL sends for that rule (extends `TlsHandshakeError`, phase `"server_hello"`) |
@@ -123,6 +123,7 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `TlsHandshakeError` | class | Handshake failure at a specific phase; when the failure was a received alert record, `receivedAlert` carries the structured level/description/RFC name (see `ReceivedAlert`) |
 | `TlsOptionsError` | class | Contradictory or unsatisfiable `TlsOptions` (e.g. an explicit mode without anchors, `"chrome"` with a policy override, double anchors), thrown at option resolution, before any transport I/O |
 | `TlsCertificateError` | class | Certificate validation failure with a typed `reason` (extends `TlsHandshakeError`, phase `"certificate"`) |
+| `TlsMlDsaUnsupportedError` | class | A peer used an ML-DSA scheme (`mldsa44/65/87`) this stack advertises but cannot verify (no ML-DSA backend); carries `scheme` + `schemeWire`, phase `"certificate_verify"` or `"server_key_exchange"`, routes to `illegal_parameter` (extends `TlsHandshakeError`) — see [TLS signature algorithms](#tls-signature-algorithms-signature_algorithms) |
 | `TlsMalformedExtensionError` | class | A known extension whose VALUE is structurally malformed; carries `extensionOid` (extends `TlsHandshakeError`, phase `"certificate"`) |
 | `ensureTlsError()` | function | Narrow a caught error to a typed `TlsError`, wrapping foreign errors |
 | `CertificateFailureReason` | string-literal union | Why certificate validation failed: `no-anchors`, `no-issuer`, `bad-signature`, `expired`, `not-yet-valid`, `not-a-ca`, `missing-key-cert-sign`, `path-too-long`, `unsupported-critical-extension`, `missing-server-auth-eku`, `name-constraint-violation`, `hostname-mismatch`, `weak-signature`, `weak-key`, `missing-digital-signature`, `self-signed`, `untrusted-root` |
@@ -144,6 +145,79 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `hkdfExpandLabel()` / `deriveHandshakeSecrets()` / `deriveHandshakeTrafficSecrets()` / `deriveApplicationSecrets()` | functions | TLS 1.3 key schedule primitives (RFC 8446 §7.1) |
 | `Clock` | interface (re-export) | Canonical time source from `@browsercore/contracts`, injected via `TlsOptions.clock` |
 | `systemClock` | const | Default `Clock` over the plain JS globals (`Date.now`, `performance.now`, `setTimeout`) |
+
+## ClientHello profile surface
+
+`ClientHelloConfig` (src/types.ts) is what a `@browsercore/profiles` browser
+profile translates into; the builder (`buildClientHello`,
+src/handshake/client-hello.ts) is the only place that knows the ClientHello wire
+layout. Three profile fields were added in 0.6.4 to send what real Chrome 158
+sends (`tests/clienthello-chrome158-capture.test.ts` builds a ClientHello from
+the chrome-140 profile plus these fields and compares it field by field with
+connection 0 of the Chrome 158 capture, `tests/fixtures/chrome-158/connection-0.json`).
+
+**Opaque extensions.** `opaqueExtensions?: { type: number; body: Uint8Array }[]`
+carries profile bytes the builder does not parse — BoringSSL's provisional
+`trust_anchors` (0xCA34) is the first user. Each entry is emitted as
+`uint16 type || uint16 length || body` at the position its `type` has in
+`extensionOrder`; the field names are a cross-repo contract consumed by
+`@browsercore/profiles` >= 0.2.10 (which carries `tls.opaqueExtensions` and
+`tls.greaseSignatureAlgorithms`) and forwarded by `@browsercore/fetch` >= 0.5.3,
+while a caller of `connectTls` can set either field directly — see
+`tests/clienthello-opaque-extensions.test.ts` and
+`tests/clienthello-grease-signature-algorithms.test.ts`. A type absent
+from `extensionOrder`, a type the builder encodes itself (server_name,
+supported_versions, ECH, ALPS, …), or a duplicated type is a typed
+`TlsHandshakeError` (phase `client_hello`) — see
+`tests/clienthello-opaque-extensions.test.ts`.
+
+**GREASE in `signature_algorithms` (opt-in).** `greaseSignatureAlgorithms?: boolean`
+(default false) prepends a GREASE value to the `signature_algorithms` list, per
+RFC 8701 §2 ("A client MAY select one or more GREASE signature algorithm values
+and advertise them in the 'signature_algorithms' or
+'signature_algorithms_cert' extensions, if sent."). The value is drawn
+independently of every other GREASE slot; the real Chrome 158 capture coincides
+with another slot only at the random rate. Off, the body is byte-identical to
+0.6.3 — see `tests/clienthello-grease-signature-algorithms.test.ts`.
+
+**ECH GREASE payload length.** `encodeEchGrease` draws the payload length
+uniformly from {144, 176, 208, 240}, the rule BoringSSL's `setup_ech_grease`
+implements (`ssl/encrypted_client_hello.cc:770-771`,
+`32 * random_size(128/32, 224/32) + aead_overhead(aead)`, with
+`aead_overhead` = 16 for AES-128-GCM and ChaCha20-Poly1305). The rule was
+captured on Chrome 158 only — Firefox and Safari were not captured for this
+field — and it applies to EVERY profile that sends ECH GREASE; there is no
+per-profile switch — see `tests/clienthello-ech-grease-length.test.ts`.
+
+## TLS signature algorithms (`signature_algorithms`)
+
+The offered list (`ClientHelloConfig.signatureAlgorithms`) accepts
+`mldsa44` (0x0904), `mldsa65` (0x0905) and `mldsa87` (0x0906) — the ML-DSA
+(FIPS 204) SignatureSchemes of `draft-ietf-tls-mldsa-06` §3 Table 1 (mapped to
+id-ML-DSA-44/65/87, 2.16.840.1.101.3.4.3.17/.18/.19) and of BoringSSL main
+`include/openssl/ssl.h` (`SSL_SIGN_ML_DSA_44/65/87`). They are encoded in the
+order the profile gives, and real Chrome 158 leads its list with them — see
+`tests/mldsa-schemes.test.ts` and `tests/clienthello-chrome158-capture.test.ts`.
+
+**ML-DSA verification is NOT implemented.** No `CryptoProvider` in this stack
+has an ML-DSA backend (`jverneuer/browsercore-crypto#74`): a peer that signs
+with ML-DSA is rejected fail-closed with the typed `TlsMlDsaUnsupportedError`
+(phase `certificate_verify` or `server_key_exchange`, carried on
+`TlsHandshakeError`), which names the scheme and the missing backend, and the
+error-to-alert mapping routes it to `illegal_parameter` (47) — enforced by
+`tests/mldsa-schemes.test.ts` (rejection) and
+`tests/alert-mapping-coverage.test.ts` (alert). This covers a server
+certificate whose SPKI is an ML-DSA key and a CertificateVerify / TLS 1.2
+ServerKeyExchange whose scheme is one of the three (both exercised in
+`tests/mldsa-schemes.test.ts`).
+
+**Key-type rule.** A signature scheme is only compatible with a key of its own
+type, mirroring BoringSSL `ssl_pkey_supports_algorithm`
+(ssl/ssl_privkey.cc:145-149, `EVP_PKEY_id(pkey) != alg->pkey_type`): an ML-DSA
+scheme requires an ML-DSA key, and an `id-RSASSA-PSS` (PSS-restricted) key
+signs none of this package's schemes (BoringSSL's table has no `rsa_pss_pss_*`
+rows either). The full key × scheme × context matrix is written out
+independently in `tests/certificate-key-algorithms.test.ts`.
 
 ## Certificate signature algorithms
 

@@ -54,7 +54,10 @@
  * never node:crypto, never the transport's internals.
  */
 
-import type { CryptoProvider, HashId, SignatureScheme } from "@browsercore/contracts";
+import type { CryptoProvider, HashId } from "@browsercore/contracts";
+// The package's OWN SignatureScheme union (src/types.ts) — see the note in
+// connection/handshake-messages.ts.
+import type { SignatureScheme } from "../types.js";
 import {
     ALERT_DESCRIPTION_NAMES,
     AlertDescription,
