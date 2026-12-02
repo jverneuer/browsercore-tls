@@ -12,7 +12,7 @@
  */
 
 import type { CipherSuite, ProtocolVersion } from "../types.js";
-import { AlertDescription, Tls13ServerHelloDecodeError, Tls13ServerHelloLegacyVersionError, TlsHandshakeError, TlsPskSelectionError } from "../errors.js";
+import { AlertDescription, Tls13ServerHelloDecodeError, Tls13ServerHelloError, Tls13ServerHelloLegacyVersionError, TlsPskSelectionError } from "../errors.js";
 import { ExtensionType, findExtension, parseExtensions, type TlsExtension } from "../extensions/extensions.js";
 import { assertCipherSuiteOffered, assertVersionSupported } from "../crypto/keySchedule.js";
 import { constantTimeEqual } from "../utils.js";
@@ -76,13 +76,15 @@ function checkDowngradeSentinel(random: Uint8Array): void {
         constantTimeEqual(tail, DOWNGRADE_SENTINEL_TLS12) ||
         constantTimeEqual(tail, DOWNGRADE_SENTINEL_TLS11)
     ) {
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error(
-                "ServerHello.random contains a downgrade sentinel — the server is " +
-                "attempting to negotiate TLS 1.2 or below in a TLS 1.3 handshake " +
-                "(RFC 8446 §4.1.3 requires the client to abort with illegal_parameter)",
-            ),
-        });
+        // BoringSSL's anti-downgrade check answers SSL_R_TLS13_DOWNGRADE +
+        // SSL_AD_ILLEGAL_PARAMETER (ssl/handshake_client.cc:658-675).
+        throw new Tls13ServerHelloError(
+            "downgrade-sentinel",
+            AlertDescription.ILLEGAL_PARAMETER,
+            "ServerHello.random contains a downgrade sentinel — the server is " +
+            "attempting to negotiate TLS 1.2 or below in a TLS 1.3 handshake " +
+            "(RFC 8446 §4.1.3 requires the client to abort with illegal_parameter)",
+        );
     }
 }
 
@@ -101,18 +103,23 @@ function wireToCipherSuite(wire: number): CipherSuite {
             // Common TLS 1.2 cipher suites (IANA). The client only speaks TLS 1.3,
             // so a server negotiating any of these is a protocol downgrade — surface
             // a clear, actionable error instead of the cryptic "unsupported" message.
+            // BoringSSL's cipher gate rejects both an unknown value and a suite
+            // outside its TLS 1.3 list with SSL_R_WRONG_CIPHER_RETURNED +
+            // SSL_AD_ILLEGAL_PARAMETER (ssl/tls13_client.cc:208-216).
             if (TLS12_CIPHER_SUITES.has(wire)) {
-                throw new TlsHandshakeError("server_hello", {
-                    cause: new Error(
-                        `server negotiated TLS 1.2 cipher suite 0x${wire.toString(16)} ` +
-                        `— the client only speaks TLS 1.3. ` +
-                        `Use a server that supports TLS 1.3.`,
-                    ),
-                });
+                throw new Tls13ServerHelloError(
+                    "cipher-suite-not-offered",
+                    AlertDescription.ILLEGAL_PARAMETER,
+                    `server negotiated TLS 1.2 cipher suite 0x${wire.toString(16)} ` +
+                    `— the client only speaks TLS 1.3. ` +
+                    `Use a server that supports TLS 1.3.`,
+                );
             }
-            throw new TlsHandshakeError("server_hello", {
-                cause: new Error(`unsupported cipher suite wire value: 0x${wire.toString(16)}`),
-            });
+            throw new Tls13ServerHelloError(
+                "cipher-suite-not-offered",
+                AlertDescription.ILLEGAL_PARAMETER,
+                `unsupported cipher suite wire value: 0x${wire.toString(16)}`,
+            );
     }
 }
 
@@ -126,9 +133,14 @@ function selectVersion(wire: number, offered: readonly ProtocolVersion[]): Proto
             return version;
         }
     }
-    throw new TlsHandshakeError("server_hello", {
-        cause: new Error(`server negotiated version we did not offer: 0x${wire.toString(16)}`),
-    });
+    // A version the client did not offer is the SSL_R_UNSUPPORTED_PROTOCOL
+    // outcome: BoringSSL answers ssl_supports_version failure with
+    // SSL_AD_PROTOCOL_VERSION (ssl/handshake_client.cc:573-576).
+    throw new Tls13ServerHelloError(
+        "version-not-offered",
+        AlertDescription.PROTOCOL_VERSION,
+        `server negotiated version we did not offer: 0x${wire.toString(16)}`,
+    );
 }
 
 /**
@@ -196,9 +208,15 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
     const cipherSuite = wireToCipherSuite(cipherSuiteWire);
     const compressionMethod = readByte();
     if (compressionMethod !== 0x00) {
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error(`unsupported compression method: ${compressionMethod}`),
-        });
+        // The TLS 1.3 re-parse groups compression_method with the other
+        // RFC-fixed legacy values and answers a violation with
+        // SSL_R_DECODE_ERROR + SSL_AD_DECODE_ERROR
+        // (parse_server_hello_tls13, ssl/tls13_client.cc:125-131).
+        throw new Tls13ServerHelloError(
+            "compression-method",
+            AlertDescription.DECODE_ERROR,
+            `unsupported compression method: ${compressionMethod}`,
+        );
     }
 
     // The server MUST negotiate a cipher suite we offered.
@@ -238,21 +256,34 @@ export function parseServerHello(buf: Uint8Array, offered: ServerHelloValidation
 function negotiateVersion(extensions: readonly TlsExtension[], offered: readonly ProtocolVersion[]): ProtocolVersion {
     const sv = findExtension(extensions, ExtensionType.SUPPORTED_VERSIONS);
     if (sv === undefined) {
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error("ServerHello missing required supported_versions extension"),
-        });
+        // BoringSSL's supported_versions recheck treats an absent extension as
+        // SSL_R_SECOND_SERVERHELLO_VERSION_MISMATCH + SSL_AD_ILLEGAL_PARAMETER
+        // (ssl/tls13_client.cc:498-507).
+        throw new Tls13ServerHelloError(
+            "missing-supported-versions",
+            AlertDescription.ILLEGAL_PARAMETER,
+            "ServerHello missing required supported_versions extension",
+        );
     }
     if (sv.data.length !== 2) {
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error(`supported_versions extension has unexpected length ${sv.data.length}`),
-        });
+        // A supported_versions body that is not exactly one uint16 is a
+        // malformed extension: BoringSSL's parse_server_version answers the
+        // CBS read failure with SSL_R_DECODE_ERROR + SSL_AD_DECODE_ERROR
+        // (ssl/handshake_client.cc:229-232).
+        throw new Tls13ServerHelloError(
+            "malformed-supported-versions",
+            AlertDescription.DECODE_ERROR,
+            `supported_versions extension has unexpected length ${sv.data.length}`,
+        );
     }
     const hi = sv.data[0];
     const lo = sv.data[1];
     if (hi === undefined || lo === undefined) {
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error(`supported_versions extension data truncated`),
-        });
+        throw new Tls13ServerHelloError(
+            "malformed-supported-versions",
+            AlertDescription.DECODE_ERROR,
+            `supported_versions extension data truncated`,
+        );
     }
     const wire = (hi << 8) | lo;
     const selected = selectVersion(wire, offered);

@@ -26,7 +26,7 @@ import type {
     ProtocolVersion,
     TrafficSecrets,
 } from "../types.js";
-import { TlsHandshakeError, TlsKeyScheduleError } from "../errors.js";
+import { AlertDescription, Tls13ServerHelloError, TlsKeyScheduleError } from "../errors.js";
 import { assertNever } from "../utils.js";
 
 /**
@@ -413,24 +413,37 @@ export function updateTrafficSecrets(
     return { traffic: deriveTrafficSecrets(nextSecret, cipherSuite, hash, provider), secret: nextSecret };
 }
 
-/** Validate that the server selected a cipher suite we actually offered. */
+/**
+ * Validate that the server selected a cipher suite we actually offered.
+ * BoringSSL's cipher gate answers this with SSL_R_WRONG_CIPHER_RETURNED +
+ * SSL_AD_ILLEGAL_PARAMETER (ssl/tls13_client.cc:208-216), so the typed
+ * TLS 1.3 ServerHello error carries that alert.
+ */
 export function assertCipherSuiteOffered(selected: CipherSuite, offered: readonly CipherSuite[]): void {
     if (!offered.includes(selected)) {
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error(`server selected unoffered cipher suite: ${selected}`),
-        });
+        throw new Tls13ServerHelloError(
+            "cipher-suite-not-offered",
+            AlertDescription.ILLEGAL_PARAMETER,
+            `server selected unoffered cipher suite: ${selected}`,
+        );
     }
 }
 
 /** Protocol versions we are willing to negotiate. */
 const SUPPORTED_VERSIONS = new Set<ProtocolVersion["name"]>(["TLS 1.2", "TLS 1.3"]);
 
-/** Validate that the server negotiated a version we support. */
+/**
+ * Validate that the server negotiated a version we support. BoringSSL's
+ * `ssl_supports_version` failure answers SSL_R_UNSUPPORTED_PROTOCOL +
+ * SSL_AD_PROTOCOL_VERSION (ssl/handshake_client.cc:573-576).
+ */
 export function assertVersionSupported(selected: ProtocolVersion): void {
     if (!SUPPORTED_VERSIONS.has(selected.name)) {
-        throw new TlsHandshakeError("server_hello", {
-            cause: new Error(`unsupported protocol version: ${selected.name}`),
-        });
+        throw new Tls13ServerHelloError(
+            "unsupported-version",
+            AlertDescription.PROTOCOL_VERSION,
+            `unsupported protocol version: ${selected.name}`,
+        );
     }
 }
 

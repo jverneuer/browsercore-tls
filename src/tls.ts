@@ -56,6 +56,7 @@ import {
     Tls12WrongSignatureSchemeError,
     Tls13CertificateVerifyDecodeError,
     Tls13ServerHelloDecodeError,
+    Tls13ServerHelloError,
     Tls13ServerHelloLegacyVersionError,
     Tls13WrongSignatureSchemeError,
     TlsDecryptError,
@@ -1152,6 +1153,18 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                 // alert verbatim, ssl/tls13_both.cc:353-356)
                 // → SSL_AD_ILLEGAL_PARAMETER.
                 return AlertDescription.ILLEGAL_PARAMETER;
+            }
+            if (cause instanceof Tls13ServerHelloError) {
+                // The TLS 1.3 ServerHello policy gates carry their own
+                // BoringSSL alert per violation (cipher suite →
+                // illegal_parameter 47; version outside the supported set →
+                // protocol_version 70; downgrade sentinel → illegal_parameter
+                // 47; the TLS 1.3 re-parse's fixed values and a malformed
+                // supported_versions body → decode_error 50). Routed by CLASS
+                // before the legacy substring fallback so the message text
+                // (which may contain "illegal"/"downgrade") never overrides
+                // the per-violation alert.
+                return cause.alert;
             }
             // Legacy substring markers: the TLS 1.3 downgrade sentinel and the
             // untyped illegal-parameter messages keep their historical

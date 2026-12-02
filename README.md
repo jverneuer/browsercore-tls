@@ -118,6 +118,8 @@ is `@browsercore/crypto`'s job, which keeps the crypto backend replaceable.
 | `TlsResumptionTicket` | interface (re-export) | The canonical contracts record for one NewSessionTicket (ticket bytes, resumption PSK, `ticketAgeAdd`, issuing `cipherSuite`, `receivedAt`, server `lifetimeSeconds`, `maxEarlyDataSize`): the shape `TlsOptions.resumptionTicket` consumes and `getResumptionTicket` returns; `ResumptionTicket` is the same record under its historical local name |
 | `TlsPskSelectionError` | class | The ServerHello's `pre_shared_key` selection violated an acceptance rule; carries the typed `reason` and the RFC 8446 §6 `alert` BoringSSL sends for that rule (extends `TlsHandshakeError`, phase `"server_hello"`) |
 | `PskSelectionFailureReason` | string-literal union | `unsolicited`, `duplicate`, `malformed`, `unknown-identity`, `missing-key-share`, `prf-hash-mismatch` |
+| `Tls13ServerHelloError` | class | A TLS 1.3 ServerHello policy violation (unoffered cipher suite, unoffered/unsupported version, downgrade sentinel, non-null compression, missing/malformed `supported_versions`); carries the typed `reason` and the RFC 8446 §6 `alert` BoringSSL sends for that violation (extends `TlsHandshakeError`, phase `"server_hello"`), so the teardown forwards the wire truth instead of `handshake_failure` (40). Enforced by `tests/tls13-serverhello-alerts.test.ts` |
+| `Tls13ServerHelloFailureReason` | string-literal union | `cipher-suite-not-offered`, `version-not-offered`, `unsupported-version`, `downgrade-sentinel`, `compression-method`, `missing-supported-versions`, `malformed-supported-versions` |
 | `TlsUnexpectedMessageError` | class | A handshake message the negotiated flight shape forbids (e.g. a Certificate in a resumed handshake); `expected`/`received` names and the `unexpected_message` alert (extends `TlsHandshakeError`) |
 | `TlsError` | class | Base typed error |
 | `TlsHandshakeError` | class | Handshake failure at a specific phase; when the failure was a received alert record, `receivedAlert` carries the structured level/description/RFC name (see `ReceivedAlert`) |
@@ -751,6 +753,71 @@ before Finished; servers that do not acknowledge it get the two-record flight
 unchanged. An ack without a ClientHello offer (or an ack in both codepoints)
 aborts with fatal `unsupported_extension`, and an ack without a matching h2
 ALPN aborts with fatal `illegal_parameter`.
+
+### Compatibility ChangeCipherSpec (RFC 8446 Appendix D.4)
+
+The ClientHello always carries a 32-byte `legacy_session_id`, i.e. it claims
+compatibility mode (RFC 8446 §4.1.2: "In compatibility mode (see Appendix D.4),
+this field MUST be non-empty"), so the client sends the dummy
+`change_cipher_spec` record Appendix D.4 pairs with it: "If not offering early
+data, the client sends a dummy change_cipher_spec record (see the third
+paragraph of Section 5) immediately before its second flight. This may either
+be before its second ClientHello or before its encrypted handshake flight."
+This client offers no early data, so the record (`14 03 03 00 01 01`,
+RFC 8446 §5 third paragraph: "an unencrypted record of type change_cipher_spec
+consisting of the single byte value 0x01") is written in
+`runClientHandshake` (`src/connection/handshake-driver.ts`,
+`writeCompatibilityChangeCipherSpec`) as soon as the first
+ServerHello/HelloRetryRequest has been read and the version seam has selected
+TLS 1.3, BEFORE `parseServerHello` validates it. That mirrors BoringSSL, whose
+first ServerHello read (`do_read_hello_retry_request`, ssl/tls13_client.cc
+:184) queues `ssl->method->add_change_cipher_spec(ssl)` at :192-198 — "Queue up
+a ChangeCipherSpec for whenever we next send something. This will be before
+the second ClientHello. If we offered early data, this was already done." —
+before `parse_server_hello_tls13` (:202-203); because it is queued before the
+parse, it precedes the second ClientHello after a HelloRetryRequest, the
+encrypted second flight, or the fatal alert answering a TLS 1.3 rejection
+after the seam (`tests/tls13-compat-ccs.test.ts` cases a, b, c). A ServerHello
+rejected at the seam itself sends the alert with no CCS first — exactly what
+real Chrome 158.0.8127.91 does: a truncated ServerHello draws just
+`15 03 01 00 02 02 32` (fatal decode_error) and an unoffered version just
+`15 03 01 00 02 02 46` (fatal protocol_version), while only a rejection after
+the seam draws `14 03 03 00 01 01` first (an unoffered cipher suite: `14 03 03
+00 01 01` then `15 03 03 00 02 02 2f`). The record is written exactly ONCE — a
+normal ServerHello transitions to `state_read_server_hello` (:245-248) and
+the real ServerHello after an HRR is read by `do_read_server_hello` (:431),
+which does not queue
+again — as the real-headless-Chrome captures confirm: after a HelloRetryRequest
+Chrome sends `14 03 03 00 01 01` then the second ClientHello, with no second
+CCS after the real ServerHello (`tests/tls13-compat-ccs.test.ts` case b). The
+record is not encrypted, so it consumes no AEAD sequence number and leaves
+`clientHsSeq` unchanged; the loopback `node:tls` TLS 1.3 server in
+`tests/tls13-compat-ccs.test.ts` case (e) completes the handshake and echoes
+data, which would fail if the record consumed a sequence number.
+
+### TLS 1.3 ServerHello alerts
+
+A rejected TLS 1.3 ServerHello is the typed `Tls13ServerHelloError` carrying
+the RFC 8446 §6 alert BoringSSL sends for that violation, so the teardown
+forwards the wire truth instead of the phase default `handshake_failure` (40)
+(`tests/tls13-serverhello-alerts.test.ts`). The mapping, each row cited to the
+BoringSSL function and line that sends it:
+
+| violation (`reason`) | alert | BoringSSL |
+| --- | --- | --- |
+| `cipher-suite-not-offered` | `illegal_parameter` (47) | `SSL_R_WRONG_CIPHER_RETURNED` + `SSL_AD_ILLEGAL_PARAMETER`, `do_read_hello_retry_request` (ssl/tls13_client.cc:208-216); rechecked in `do_read_server_hello` (:452-456) |
+| `version-not-offered` / `unsupported-version` | `protocol_version` (70) | `ssl_supports_version` failure → `SSL_R_UNSUPPORTED_PROTOCOL` + `SSL_AD_PROTOCOL_VERSION` (ssl/handshake_client.cc:573-576) |
+| `downgrade-sentinel` | `illegal_parameter` (47) | `SSL_R_TLS13_DOWNGRADE` + `SSL_AD_ILLEGAL_PARAMETER` (ssl/handshake_client.cc:658-675) |
+| `compression-method` | `decode_error` (50) | `parse_server_hello_tls13`'s fixed-legacy-values gate (ssl/tls13_client.cc:125-131) |
+| `missing-supported-versions` | `illegal_parameter` (47) | `SSL_R_SECOND_SERVERHELLO_VERSION_MISMATCH` + `SSL_AD_ILLEGAL_PARAMETER` (ssl/tls13_client.cc:498-507) |
+| `malformed-supported-versions` | `decode_error` (50) | `parse_server_version` CBS read failure → `SSL_R_DECODE_ERROR` + `SSL_AD_DECODE_ERROR` (ssl/handshake_client.cc:229-232) |
+
+The pre-existing `Tls13ServerHelloDecodeError` (truncated grammar) and
+`Tls13ServerHelloLegacyVersionError` (legacy_version != 0x0303) keep their
+informative names and also map to `decode_error` (50)
+(`tests/tls13-serverhello-alerts.test.ts`). The wire alert bytes are asserted
+in the same file: unoffered cipher suite → `… 02 2f`, unoffered version →
+`… 02 46`, truncated ServerHello → `… 02 32`.
 
 ## Time: the canonical Clock
 

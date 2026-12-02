@@ -267,12 +267,12 @@ describe("early handshake fatal alerts (tls#130)", () => {
 
     it("4. TLS 1.3 ServerHello rejection before any client flight → plaintext alert (Chrome capture: 15 03 03 00 02 02 2f)", async () => {
         // The capture sink answered with supported_versions 0x0304 and a cipher
-        // suite the client did not offer; Chrome 158 replied with the plaintext
-        // record `15 03 03 00 02 02 2f` (fatal illegal_parameter) after a CCS.
-        // This client's pre-existing mapping for the TLS 1.3 unoffered-cipher
-        // error is handshake_failure (40) — errorToAlertDescription is unchanged
-        // (tls#130 scope) — so the description differs while the record shape,
-        // version and plaintext-ness match the capture.
+        // suite the client did not offer; Chrome 158 replied with the compatibility
+        // ChangeCipherSpec `14 03 03 00 01 01` then the plaintext record
+        // `15 03 03 00 02 02 2f` (fatal illegal_parameter). tls#134 typed the
+        // TLS 1.3 ServerHello policy errors, so the description now matches the
+        // capture (0x2f) instead of handshake_failure (0x28), and tls#134's
+        // ChangeCipherSpec precedes the alert.
         const transport = new ServerHelloTransport(() => [
             record(
                 ContentType.HANDSHAKE,
@@ -285,8 +285,11 @@ describe("early handshake fatal alerts (tls#130)", () => {
         const error = await connectWith(transport);
         expect(error).toBeInstanceOf(TlsHandshakeError);
         expect((error as TlsHandshakeError).phase).toBe("server_hello");
-        expect(transport.written).toHaveLength(2);
-        expect(Array.from(writeAt(transport, 1))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x28]);
+        expect(transport.written).toHaveLength(3);
+        // The compatibility ChangeCipherSpec is queued before the ServerHello is
+        // parsed, so it precedes the alert (RFC 8446 Appendix D.4).
+        expect(Array.from(writeAt(transport, 1))).toEqual([0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        expect(Array.from(writeAt(transport, 2))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x2f]);
     });
 
     it("4b. unsolicited TLS 1.3 pre_shared_key → plaintext fatal unsupported_extension (110)", async () => {
@@ -307,8 +310,10 @@ describe("early handshake fatal alerts (tls#130)", () => {
         const error = await connectWith(transport);
         expect(error).toBeInstanceOf(TlsPskSelectionError);
         expect((error as TlsPskSelectionError).alert).toBe(110);
-        expect(transport.written).toHaveLength(2);
-        expect(Array.from(writeAt(transport, 1))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x6e]);
+        // ClientHello, compatibility ChangeCipherSpec (tls#134), plaintext alert.
+        expect(transport.written).toHaveLength(3);
+        expect(Array.from(writeAt(transport, 1))).toEqual([0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        expect(Array.from(writeAt(transport, 2))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x6e]);
     });
 
     it("5a. TLS 1.2 failure AFTER the client ChangeCipherSpec → no plaintext alert", async () => {
