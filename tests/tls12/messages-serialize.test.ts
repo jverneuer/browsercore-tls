@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage, parseServerHelloDone } from "../../src/tls12/messages.js";
+import { buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildRsaClientKeyExchangeMessage, buildTls12FinishedMessage, parseServerHelloDone } from "../../src/tls12/messages.js";
 import { TlsHandshakeError } from "../../src/errors.js";
 import { TLS12_VERIFY_DATA_LENGTH } from "../../src/tls12/key-derivation.js";
 import { pattern } from "./tls12-vectors.js";
@@ -98,6 +98,54 @@ describe("buildClientKeyExchangeMessage", () => {
 function buildClientKeyExchangeOrThrow(point: Uint8Array): unknown {
     try {
         buildClientKeyExchangeMessage(point);
+        return undefined;
+    } catch (error) {
+        return error;
+    }
+}
+
+describe("buildRsaClientKeyExchangeMessage", () => {
+    it("emits the exact bytes: type 16, uint24 body length 2+N, uint16 N, ciphertext", () => {
+        const ciphertext = pattern(256, 0x5a); // a 2048-bit RSA ciphertext
+        const expected = new Uint8Array([16, 0, 1, 2, 1, 0, ...Array.from(ciphertext)]);
+        expect(Array.from(buildRsaClientKeyExchangeMessage(ciphertext))).toEqual(Array.from(expected));
+    });
+
+    it("round-trips through a TEST-SIDE parser: u16 length prefixes the ciphertext", () => {
+        const ciphertext = pattern(256, 0x3c);
+        const message = buildRsaClientKeyExchangeMessage(ciphertext);
+        expect(message[0]).toBe(16);
+        const bodyLength = ((message[1] ?? 0) << 16) | ((message[2] ?? 0) << 8) | (message[3] ?? 0);
+        const length = ((message[4] ?? 0) << 8) | (message[5] ?? 0);
+        expect(bodyLength).toBe(2 + ciphertext.length);
+        expect(length).toBe(ciphertext.length);
+        expect(message.subarray(6)).toEqual(ciphertext);
+        expect(message.length).toBe(4 + 2 + ciphertext.length);
+    });
+
+    it("rejects an empty ciphertext (RFC 5246 §7.4.7.1 EncryptedPreMasterSecret)", () => {
+        const error = buildRsaClientKeyExchangeOrThrow(new Uint8Array(0));
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        expect((error as TlsHandshakeError).phase).toBe("client_key_exchange");
+        expect((error as TlsHandshakeError).message).toContain("1..65535");
+    });
+
+    it("rejects a 65536-byte ciphertext (the uint16 length cannot express it)", () => {
+        const error = buildRsaClientKeyExchangeOrThrow(pattern(65_536, 0x77));
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        expect((error as TlsHandshakeError).phase).toBe("client_key_exchange");
+    });
+
+    it("accepts exactly 65535 bytes (the uint16 boundary)", () => {
+        const message = buildRsaClientKeyExchangeMessage(pattern(65_535, 0x11));
+        expect(message.length).toBe(4 + 2 + 65_535);
+    });
+});
+
+/** Run the RSA builder and return the thrown value (or undefined). */
+function buildRsaClientKeyExchangeOrThrow(ciphertext: Uint8Array): unknown {
+    try {
+        buildRsaClientKeyExchangeMessage(ciphertext);
         return undefined;
     } catch (error) {
         return error;

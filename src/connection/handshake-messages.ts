@@ -18,7 +18,7 @@ import { hkdfExpandLabel, hashLengthFor } from "../crypto/keySchedule.js";
 import { ContentType, decryptRecord, type encryptRecord } from "../record/record.js";
 import { parseCertificateDetails, rejectedAlgorithmMessage, verifyChain, type Certificate, type CertificateChain, type ParsedCertificate, type TrustAnchor } from "../certificates/certificates.js";
 
-export type { Certificate };
+export type { Certificate, ParsedCertificate };
 import { validateHostnameChrome } from "../certificates/hostname.js";
 import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { certificateVerifySchemeAcceptable, transcriptHash } from "./key-exchange.js";
