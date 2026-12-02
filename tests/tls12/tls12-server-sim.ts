@@ -3,29 +3,86 @@
  * harness.
  *
  * Deliberately shares NO TLS code with src/: the PRF runs through
- * reference-prf.ts (its no-shared-code oracle), the AEAD records are sealed
- * and opened with node:ciphers directly, the ECDHE key exchange and the
- * ServerKeyExchange signature use node:crypto primitives, and the handshake
+ * reference-prf.ts (its no-shared-code oracle), the AEAD and CBC records are
+ * sealed and opened with node:ciphers/node:crypto directly, the ECDHE key
+ * exchange, the ServerKeyExchange signature and the static-RSA
+ * ClientKeyExchange decryption use node:crypto primitives, and the handshake
  * messages are hand-built byte arrays. The harness therefore cross-checks the
  * driver's transcript hash, key schedule and record protection against an
  * independently written implementation: if the driver derived the master
  * secret (or assembled the signed data) wrongly, its Finished would fail to
  * verify HERE.
  *
- * Only the x25519 + ECDHE_RSA (AES-128-GCM, SHA-256 PRF) shape is implemented
- * — the shape the driver tests exercise; the full six-suite matrix is covered
- * by the loopback node:tls tests.
+ * Two key-exchange shapes are implemented: ECDHE_RSA (x25519, PSS-signed
+ * ServerKeyExchange) and the static-RSA suites (no ServerKeyExchange; the
+ * ClientKeyExchange carries the RSA-encrypted pre-master secret, decrypted
+ * here with node:crypto `privateDecrypt`). The per-suite record protection
+ * (AES-128/256-GCM, AES-128/256-CBC + HMAC-SHA1) and PRF hash are selected by
+ * the suite the ServerHello negotiates, read from the ServerHello message
+ * itself. The full twelve-suite matrix is additionally covered by the loopback
+ * node:tls tests.
  */
 
-import { constants, createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, createSign, diffieHellman, generateKeyPairSync } from "node:crypto";
+import { constants, createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, createSign, diffieHellman, generateKeyPairSync, privateDecrypt, randomFillSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pemToDer } from "../../src/certificates/pem.js";
-import { referencePrf } from "./reference-prf.js";
+import { referencePrf, type ReferenceHashName } from "./reference-prf.js";
 
-/** The fixture pair the sim authenticates with. */
+/** The fixture pair the sim authenticates with unless an option says otherwise. */
 export const SIM_PAIR = "rsa-pss-sha384";
 const FIXTURES = new URL("../fixtures/certs/", import.meta.url);
 const readFixture = (pair: string, file: string): string => readFileSync(new URL(`${pair}/${file}`, FIXTURES), "utf8");
+
+// ---------------------------------------------------------------------------
+// The sim's own per-suite expectations (test-side RFC values — deliberately
+// NOT imported from src/tls12/suites.ts, so a wrong src row cannot hide here).
+// ---------------------------------------------------------------------------
+
+/** One suite's key-schedule and record-protection parameters, as RFC 5288 §3 / RFC 5246 Appendix C fix them. */
+interface SimSuiteSpec {
+    /** Canonical suite name (diagnostics only). */
+    readonly name: string;
+    /** PRF hash (RFC 5246 §5: SHA-256 for every pre-TLS-1.2 suite; RFC 5288 §3 for the SHA-384 GCM suites). */
+    readonly prfHash: ReferenceHashName;
+    /** Key-exchange method (drives whether a ServerKeyExchange is sent). */
+    readonly keyExchange: "ECDHE" | "RSA";
+    /** Record protection family. */
+    readonly kind: "gcm" | "cbc";
+    /** Cipher name for node:crypto. */
+    readonly cipher: "aes-128-gcm" | "aes-256-gcm" | "aes-128-cbc" | "aes-256-cbc";
+    /** Encryption-key length in bytes. */
+    readonly keyLength: number;
+    /** Fixed-IV (GCM) / record-IV (CBC) length in bytes. */
+    readonly ivLength: number;
+    /** MAC-key length in bytes: 20 for HMAC-SHA1, 0 for AEAD. */
+    readonly macKeyLength: number;
+}
+
+/** The suites the sim can serve, keyed by IANA wire code (RFC 5288 §3, RFC 4492 §6, RFC 5246 Appendix C). */
+const SIM_SUITE_SPECS: Readonly<Record<number, SimSuiteSpec>> = {
+    0xc02f: { name: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", prfHash: "sha256", keyExchange: "ECDHE", kind: "gcm", cipher: "aes-128-gcm", keyLength: 16, ivLength: 4, macKeyLength: 0 },
+    0xc013: { name: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", prfHash: "sha256", keyExchange: "ECDHE", kind: "cbc", cipher: "aes-128-cbc", keyLength: 16, ivLength: 16, macKeyLength: 20 },
+    0xc014: { name: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", prfHash: "sha256", keyExchange: "ECDHE", kind: "cbc", cipher: "aes-256-cbc", keyLength: 32, ivLength: 16, macKeyLength: 20 },
+    0x009c: { name: "TLS_RSA_WITH_AES_128_GCM_SHA256", prfHash: "sha256", keyExchange: "RSA", kind: "gcm", cipher: "aes-128-gcm", keyLength: 16, ivLength: 4, macKeyLength: 0 },
+    0x009d: { name: "TLS_RSA_WITH_AES_256_GCM_SHA384", prfHash: "sha384", keyExchange: "RSA", kind: "gcm", cipher: "aes-256-gcm", keyLength: 32, ivLength: 4, macKeyLength: 0 },
+    0x002f: { name: "TLS_RSA_WITH_AES_128_CBC_SHA", prfHash: "sha256", keyExchange: "RSA", kind: "cbc", cipher: "aes-128-cbc", keyLength: 16, ivLength: 16, macKeyLength: 20 },
+    0x0035: { name: "TLS_RSA_WITH_AES_256_CBC_SHA", prfHash: "sha256", keyExchange: "RSA", kind: "cbc", cipher: "aes-256-cbc", keyLength: 32, ivLength: 16, macKeyLength: 20 },
+};
+
+/** Read the negotiated cipher-suite wire code out of a ServerHello MESSAGE (header included). */
+function serverHelloCipherCode(serverHelloMessage: Uint8Array): number {
+    const sessionIdLength = serverHelloMessage[4 + 2 + 32];
+    if (sessionIdLength === undefined) {
+        throw new Error("sim: ServerHello truncated before legacy_session_id");
+    }
+    const offset = 4 + 2 + 32 + 1 + sessionIdLength;
+    const hi = serverHelloMessage[offset];
+    const lo = serverHelloMessage[offset + 1];
+    if (hi === undefined || lo === undefined) {
+        throw new Error("sim: ServerHello truncated before the cipher suite");
+    }
+    return (hi << 8) | lo;
+}
 
 /** Handshake message types (RFC 5246 §7.4). */
 const HS_CLIENT_HELLO = 1;
@@ -89,19 +146,25 @@ function concatBytes(...chunks: readonly Uint8Array[]): Uint8Array {
     return out;
 }
 
-/** SHA-256 over the concatenation (the transcript hash for the SHA-256 PRF suite). */
-function transcriptHash(transcript: readonly Uint8Array[]): Uint8Array {
-    return new Uint8Array(createHash("sha256").update(concatBytes(...transcript)).digest());
+/** The transcript hash for the suite's PRF hash (RFC 5246 §7.4.9). */
+function transcriptHash(transcript: readonly Uint8Array[], hashName: ReferenceHashName = "sha256"): Uint8Array {
+    return new Uint8Array(createHash(hashName).update(concatBytes(...transcript)).digest());
 }
 
-/** TLS 1.2 AEAD (AES-128-GCM) seal with the RFC 5288 §3 nonce/AAD layout. */
-function sealGcm(key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType: number, plaintext: Uint8Array): Uint8Array {
-    const explicit = new Uint8Array(8);
+/** The 8-byte big-endian sequence number (RFC 5288 §3 nonce_explicit / AAD seq_num). */
+function seqBytes(seq: bigint): Uint8Array {
+    const out = new Uint8Array(8);
     let remaining = seq;
     for (let i = 7; i >= 0; i--) {
-        explicit[i] = Number(remaining & 0xffn);
+        out[i] = Number(remaining & 0xffn);
         remaining >>= 8n;
     }
+    return out;
+}
+
+/** TLS 1.2 AEAD seal with the RFC 5288 §3 nonce/AAD layout (AES-128/256-GCM). */
+function sealGcm(cipher: "aes-128-gcm" | "aes-256-gcm", key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType: number, plaintext: Uint8Array): Uint8Array {
+    const explicit = seqBytes(seq);
     const nonce = concatBytes(fixedIv, explicit);
     const aad = new Uint8Array(13);
     aad.set(explicit, 0);
@@ -111,17 +174,16 @@ function sealGcm(key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType:
     const length = plaintext.length;
     aad[11] = (length >> 8) & 0xff;
     aad[12] = length & 0xff;
-    const cipher = createCipheriv("aes-128-gcm", key, Buffer.from(nonce));
-    cipher.setAAD(Buffer.from(aad));
-    const encrypted = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()]);
-    return new Uint8Array(concatBytes(explicit, new Uint8Array(encrypted), new Uint8Array(cipher.getAuthTag())));
+    const aead = createCipheriv(cipher, key, Buffer.from(nonce));
+    aead.setAAD(Buffer.from(aad));
+    const encrypted = Buffer.concat([aead.update(Buffer.from(plaintext)), aead.final()]);
+    return new Uint8Array(concatBytes(explicit, new Uint8Array(encrypted), new Uint8Array(aead.getAuthTag())));
 }
 
-/** TLS 1.2 AEAD (AES-128-GCM) open — the mirror of {@link sealGcm} (the
- * explicit nonce is read FROM the fragment, like BoringSSL's Open path; the
- * local sequence only feeds the AAD's first 8 bytes, which the explicit bytes
- * below are — kept for signature symmetry with sealGcm). */
-function openGcm(key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType: number, fragment: Uint8Array): Uint8Array {
+/** TLS 1.2 AEAD open — the mirror of {@link sealGcm} (the explicit nonce is
+ * read FROM the fragment, like BoringSSL's Open path; the local sequence only
+ * feeds the AAD's first 8 bytes). */
+function openGcm(cipher: "aes-128-gcm" | "aes-256-gcm", key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType: number, fragment: Uint8Array): Uint8Array {
     void seq;
     const explicit = fragment.subarray(0, 8);
     const nonce = concatBytes(fixedIv, explicit);
@@ -135,26 +197,109 @@ function openGcm(key: Uint8Array, fixedIv: Uint8Array, seq: bigint, contentType:
     const length = ciphertext.length;
     aad[11] = (length >> 8) & 0xff;
     aad[12] = length & 0xff;
-    const decipher = createDecipheriv("aes-128-gcm", key, Buffer.from(nonce));
+    const decipher = createDecipheriv(cipher, key, Buffer.from(nonce));
     decipher.setAAD(Buffer.from(aad));
     decipher.setAuthTag(Buffer.from(tag));
     return new Uint8Array(Buffer.concat([decipher.update(Buffer.from(ciphertext)), decipher.final()]));
 }
 
-/** RFC 5246 §6.3 key block for the AES-128-GCM suite (4-byte fixed IVs, SHA-256 PRF). */
-function keyBlock(masterSecret: Uint8Array, serverRandom: Uint8Array, clientRandom: Uint8Array): {
+/** TLS 1.2 CBC MAC input (RFC 5246 §6.2.3.1): seq || type || 0x0303 || length || fragment. */
+function cbcMac(macKey: Uint8Array, seq: bigint, contentType: number, fragment: Uint8Array): Uint8Array {
+    const aad = new Uint8Array(13);
+    aad.set(seqBytes(seq), 0);
+    aad[8] = contentType;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    aad[11] = (fragment.length >> 8) & 0xff;
+    aad[12] = fragment.length & 0xff;
+    return new Uint8Array(createHmac("sha1", macKey).update(Buffer.from(concatBytes(aad, fragment))).digest());
+}
+
+/** TLS 1.2 CBC seal (RFC 5246 §6.2.3.2): MAC-then-encrypt, explicit random IV. */
+function sealCbc(key: Uint8Array, macKey: Uint8Array, seq: bigint, contentType: number, plaintext: Uint8Array): Uint8Array {
+    const mac = cbcMac(macKey, seq, contentType, plaintext);
+    const paddingBytes = 16 - ((plaintext.length + mac.length) % 16);
+    const body = new Uint8Array(plaintext.length + mac.length + paddingBytes);
+    body.set(plaintext, 0);
+    body.set(mac, plaintext.length);
+    body.fill(paddingBytes - 1, plaintext.length + mac.length);
+    const iv = new Uint8Array(16);
+    // The harness's own explicit record-IV source (RFC 5246 §6.2.3.2).
+    randomFillSync(iv);
+    const algorithm = key.length === 16 ? "aes-128-cbc" : "aes-256-cbc";
+    const cipher = createCipheriv(algorithm, key, Buffer.from(iv));
+    cipher.setAutoPadding(false);
+    const encrypted = Buffer.concat([cipher.update(Buffer.from(body)), cipher.final()]);
+    return new Uint8Array(concatBytes(iv, new Uint8Array(encrypted)));
+}
+
+/** TLS 1.2 CBC open — the mirror of {@link sealCbc}. */
+function openCbc(key: Uint8Array, macKey: Uint8Array, seq: bigint, contentType: number, fragment: Uint8Array): Uint8Array {
+    const iv = fragment.subarray(0, 16);
+    const ciphertext = fragment.subarray(16);
+    const algorithm = key.length === 16 ? "aes-128-cbc" : "aes-256-cbc";
+    const decipher = createDecipheriv(algorithm, key, Buffer.from(iv));
+    decipher.setAutoPadding(false);
+    const body = new Uint8Array(Buffer.concat([decipher.update(Buffer.from(ciphertext)), decipher.final()]));
+    const declaredPadding = body[body.length - 1] ?? 0;
+    const contentLength = body.length - 1 - 20 - declaredPadding;
+    const mac = body.subarray(contentLength, contentLength + 20);
+    const expected = cbcMac(macKey, seq, contentType, body.subarray(0, contentLength));
+    if (Buffer.compare(Buffer.from(mac), Buffer.from(expected)) !== 0) {
+        throw new Error("sim: CBC MAC mismatch");
+    }
+    return body.subarray(0, contentLength);
+}
+
+/** One direction's key material, as the sim's own key schedule produces it. */
+interface SimKeyMaterial {
     readonly clientKey: Uint8Array;
     readonly serverKey: Uint8Array;
     readonly clientIv: Uint8Array;
     readonly serverIv: Uint8Array;
-} {
-    const block = referencePrf(masterSecret, "key expansion", concatBytes(serverRandom, clientRandom), 2 * 16 + 2 * 4, "sha256");
-    return {
-        clientKey: block.subarray(0, 16),
-        serverKey: block.subarray(16, 32),
-        clientIv: block.subarray(32, 36),
-        serverIv: block.subarray(36, 40),
-    };
+    readonly clientMacKey: Uint8Array;
+    readonly serverMacKey: Uint8Array;
+}
+
+/** RFC 5246 §6.3 key block for the sim's suite (MAC keys, encryption keys, IVs in order). */
+function keyBlock(spec: SimSuiteSpec, masterSecret: Uint8Array, serverRandom: Uint8Array, clientRandom: Uint8Array): SimKeyMaterial {
+    const macLen = spec.macKeyLength;
+    const block = referencePrf(
+        masterSecret,
+        "key expansion",
+        concatBytes(serverRandom, clientRandom),
+        2 * macLen + 2 * spec.keyLength + 2 * spec.ivLength,
+        spec.prfHash,
+    );
+    const clientMacKey = block.subarray(0, macLen);
+    const serverMacKey = block.subarray(macLen, 2 * macLen);
+    const clientKey = block.subarray(2 * macLen, 2 * macLen + spec.keyLength);
+    const serverKey = block.subarray(2 * macLen + spec.keyLength, 2 * macLen + 2 * spec.keyLength);
+    const clientIv = block.subarray(2 * macLen + 2 * spec.keyLength, 2 * macLen + 2 * spec.keyLength + spec.ivLength);
+    const serverIv = block.subarray(2 * macLen + 2 * spec.keyLength + spec.ivLength);
+    return { clientKey, serverKey, clientIv, serverIv, clientMacKey, serverMacKey };
+}
+
+/** Seal one record with the named direction's material under the suite's protection. */
+function sealRecord(spec: SimSuiteSpec, keys: SimKeyMaterial, direction: "client" | "server", seq: bigint, contentType: number, plaintext: Uint8Array): Uint8Array {
+    const key = direction === "client" ? keys.clientKey : keys.serverKey;
+    const iv = direction === "client" ? keys.clientIv : keys.serverIv;
+    const macKey = direction === "client" ? keys.clientMacKey : keys.serverMacKey;
+    if (spec.kind === "gcm") {
+        return sealGcm(spec.cipher as "aes-128-gcm" | "aes-256-gcm", key, iv, seq, contentType, plaintext);
+    }
+    return sealCbc(key, macKey, seq, contentType, plaintext);
+}
+
+/** Open one record with the named direction's material under the suite's protection. */
+function openRecord(spec: SimSuiteSpec, keys: SimKeyMaterial, direction: "client" | "server", seq: bigint, contentType: number, fragment: Uint8Array): Uint8Array {
+    const key = direction === "client" ? keys.clientKey : keys.serverKey;
+    const iv = direction === "client" ? keys.clientIv : keys.serverIv;
+    const macKey = direction === "client" ? keys.clientMacKey : keys.serverMacKey;
+    if (spec.kind === "gcm") {
+        return openGcm(spec.cipher as "aes-128-gcm" | "aes-256-gcm", key, iv, seq, contentType, fragment);
+    }
+    return openCbc(key, macKey, seq, contentType, fragment);
 }
 
 /** Deterministic LCG for the fragmentation splits. */
@@ -237,6 +382,10 @@ export interface Tls12SimOptions {
     readonly duplicateCcsAtFinished?: boolean;
     /** The record version carried by the sealed server Finished record. */
     readonly finishedRecordVersion?: number;
+    /** The fixture pair to serve (defaults to SIM_PAIR); used by the ECDSA-certificate rejection test. */
+    readonly pair?: string;
+    /** Send a ServerKeyExchange even for an RSA suite (the defect the driver must reject). */
+    readonly forceServerKeyExchange?: boolean;
 }
 
 /** What one sim run observed. */
@@ -251,6 +400,12 @@ export interface Tls12SimResult {
     readonly clientVerifyDataSeen: Uint8Array;
     /** The sim's own expected client Finished verify_data. */
     readonly clientVerifyDataExpected: Uint8Array;
+    /** The RSA ClientKeyExchange pre-master secret length the sim decrypted (RSA suites only; 0 otherwise). */
+    readonly rsaPreMasterSecretLength: number;
+    /** The first two bytes of the decrypted pre-master secret (RSA suites only; empty otherwise). */
+    readonly rsaPreMasterSecretPrefix: Uint8Array;
+    /** The handshake message TYPES in the sim's server flight, in send order (11 Certificate, 12 ServerKeyExchange, …). */
+    readonly serverFlightHandshakeTypes: readonly number[];
 }
 
 /**
@@ -266,17 +421,34 @@ export class Tls12ServerSim {
     private clientFinishedVerified = false;
     private clientVerifyDataSeen: Uint8Array = new Uint8Array(0);
     private clientVerifyDataExpected: Uint8Array = new Uint8Array(0);
+    private rsaPreMasterSecretLength = 0;
+    private rsaPreMasterSecretPrefix: Uint8Array = new Uint8Array(0);
     private readonly simX25519 = generateKeyPairSync("x25519");
     private clientFinishedSeen = false;
     /** The sim's own flight messages (headers included) — part of the transcript hash. */
     private readonly flightTranscript: Uint8Array[] = [];
+    /** The fixture pair this run serves. */
+    private readonly pair: string;
+    /** This run's suite parameters, read from the ServerHello's cipher-suite code. */
+    private readonly suiteSpec: SimSuiteSpec;
+    /** The leaf private key (PEM) — signs the ECDHE ServerKeyExchange, decrypts the RSA ClientKeyExchange. */
+    private readonly leafKeyPem: string;
 
     public constructor(
         private readonly clientHello: Uint8Array,
         private readonly serverHelloMessage: Uint8Array,
         private readonly serverRandom: Uint8Array,
         private readonly options: Tls12SimOptions = {},
-    ) {}
+    ) {
+        this.pair = options.pair ?? SIM_PAIR;
+        const cipherCode = serverHelloCipherCode(serverHelloMessage);
+        const spec = SIM_SUITE_SPECS[cipherCode];
+        if (spec === undefined) {
+            throw new Error(`sim: no suite spec for ServerHello cipher code 0x${cipherCode.toString(16).padStart(4, "0")}`);
+        }
+        this.suiteSpec = spec;
+        this.leafKeyPem = readFixture(this.pair, "leaf-key.pem");
+    }
 
     /** Records to queue before any client write (the server flight). */
     public initialRecords(): readonly Uint8Array[] {
@@ -306,6 +478,9 @@ export class Tls12ServerSim {
             clientFinishedVerified: this.clientFinishedVerified,
             clientVerifyDataSeen: this.clientVerifyDataSeen,
             clientVerifyDataExpected: this.clientVerifyDataExpected,
+            rsaPreMasterSecretLength: this.rsaPreMasterSecretLength,
+            rsaPreMasterSecretPrefix: this.rsaPreMasterSecretPrefix,
+            serverFlightHandshakeTypes: this.flightTranscript.map((message) => message[0] ?? 0),
         };
     }
 
@@ -314,8 +489,8 @@ export class Tls12ServerSim {
     // ------------------------------------------------------------------
 
     private buildFlight(): Uint8Array[] {
-        const leafDer = pemToDer(readFixture(SIM_PAIR, "leaf.pem"));
-        const leafKeyPem = readFixture(SIM_PAIR, "leaf-key.pem");
+        const leafDer = pemToDer(readFixture(this.pair, "leaf.pem"));
+        const leafKeyPem = this.leafKeyPem;
         const clientRandom = this.clientHello.subarray(6, 38);
 
         const flight: Uint8Array[] = [];
@@ -409,7 +584,10 @@ export class Tls12ServerSim {
                 flight.push(handshakeRecord(HS_CERTIFICATE_STATUS, statusBody));
             }
         }
-        if (this.options.omitServerKeyExchange !== true) {
+        // RFC 5246 §7.4.3: the ServerKeyExchange is illegal for the RSA key
+        // exchange, so a static-RSA flight omits it (unless a test injects the
+        // defect with forceServerKeyExchange).
+        if (this.options.omitServerKeyExchange !== true && (this.suiteSpec.keyExchange === "ECDHE" || this.options.forceServerKeyExchange === true)) {
             const simPublicKey = new Uint8Array(this.simX25519.publicKey.export({ format: "der", type: "spki" }).subarray(12));
             const params = concatBytes(new Uint8Array([3, 0x00, 0x1d, 32]), simPublicKey);
             const signer = createSign("sha384");
@@ -509,24 +687,53 @@ export class Tls12ServerSim {
             return;
         }
         const clientRandom = this.clientHello.subarray(6, 38);
-        const pointLength = keyExchangeMessage.whole[4];
-        if (pointLength === undefined) {
-            return;
-        }
-        const clientPublicKey = keyExchangeMessage.whole.subarray(5, 5 + pointLength);
+        const spec = this.suiteSpec;
 
-        // Independent key schedule: node:crypto ECDHE + the reference PRF.
-        const shared = new Uint8Array(diffieHellman({
-            privateKey: this.simX25519.privateKey,
-            publicKey: createPublicKey({ key: Buffer.from(x25519Spki(clientPublicKey).slice()), format: "der", type: "spki" }),
-        }));
-        const masterSecret = referencePrf(shared, "master secret", concatBytes(clientRandom, this.serverRandom), 48, "sha256");
-        const keys = keyBlock(masterSecret, this.serverRandom, clientRandom);
+        // Independent key schedule, by key-exchange method.
+        let masterSecret: Uint8Array;
+        if (spec.keyExchange === "RSA") {
+            // RFC 5246 §7.4.7.1: the body is a u16-length-prefixed
+            // EncryptedPreMasterSecret. Decrypt it with the leaf private key
+            // and check the structure the RFC fixes: 48 bytes starting with
+            // client_version 0x0303.
+            const lengthHi = keyExchangeMessage.whole[4];
+            const lengthLo = keyExchangeMessage.whole[5];
+            if (lengthHi === undefined || lengthLo === undefined) {
+                return;
+            }
+            const length = (lengthHi << 8) | lengthLo;
+            const ciphertext = keyExchangeMessage.whole.subarray(6, 6 + length);
+            let preMaster: Uint8Array;
+            try {
+                preMaster = new Uint8Array(privateDecrypt(
+                    { key: createPrivateKey(this.leafKeyPem), padding: constants.RSA_PKCS1_PADDING },
+                    Buffer.from(ciphertext),
+                ));
+            } catch {
+                return;
+            }
+            this.rsaPreMasterSecretLength = preMaster.length;
+            this.rsaPreMasterSecretPrefix = new Uint8Array(preMaster.subarray(0, 2));
+            masterSecret = referencePrf(preMaster, "master secret", concatBytes(clientRandom, this.serverRandom), 48, spec.prfHash);
+        } else {
+            const pointLength = keyExchangeMessage.whole[4];
+            if (pointLength === undefined) {
+                return;
+            }
+            const clientPublicKey = keyExchangeMessage.whole.subarray(5, 5 + pointLength);
+            // node:crypto ECDHE + the reference PRF.
+            const shared = new Uint8Array(diffieHellman({
+                privateKey: this.simX25519.privateKey,
+                publicKey: createPublicKey({ key: Buffer.from(x25519Spki(clientPublicKey).slice()), format: "der", type: "spki" }),
+            }));
+            masterSecret = referencePrf(shared, "master secret", concatBytes(clientRandom, this.serverRandom), 48, spec.prfHash);
+        }
+        const keys = keyBlock(spec, masterSecret, this.serverRandom, clientRandom);
 
         // Open and verify the CLIENT's Finished (write sequence 0).
         let clientFinishedPlaintext: Uint8Array | undefined;
         try {
-            clientFinishedPlaintext = openGcm(keys.clientKey, keys.clientIv, 0n, 22, fragment);
+            clientFinishedPlaintext = openRecord(spec, keys, "client", 0n, 22, fragment);
         } catch {
             this.clientFinishedVerified = false;
             return;
@@ -539,7 +746,7 @@ export class Tls12ServerSim {
                 transcript.push(message.whole);
             }
         }
-        const expected = referencePrf(masterSecret, "client finished", transcriptHash(transcript), 12, "sha256");
+        const expected = referencePrf(masterSecret, "client finished", transcriptHash(transcript, spec.prfHash), 12, spec.prfHash);
         // The record fragment carries the whole handshake message (type +
         // u24 length + verify_data) — the verify_data starts at offset 4.
         const seenVerifyData = clientFinishedPlaintext.length >= 16 ? clientFinishedPlaintext.subarray(4) : clientFinishedPlaintext;
@@ -583,7 +790,7 @@ export class Tls12ServerSim {
         if (newSessionTicketBody !== undefined) {
             transcript.push(handshakeMessage(HS_NEW_SESSION_TICKET, newSessionTicketBody));
         }
-        const serverVerifyData = referencePrf(masterSecret, "server finished", transcriptHash(transcript), 12, "sha256");
+        const serverVerifyData = referencePrf(masterSecret, "server finished", transcriptHash(transcript, spec.prfHash), 12, spec.prfHash);
         const verifyData = this.options.corruptServerFinished === true
             ? serverVerifyData.map((byte, index) => (index === 0 ? byte ^ 0xff : byte))
             : serverVerifyData;
@@ -591,15 +798,15 @@ export class Tls12ServerSim {
         // Finished is a type-22 record (no TLS 1.3 application_data wrapping).
         const finishedMessage = concatBytes(new Uint8Array([HS_FINISHED, 0, 0, 12]), verifyData);
         if (post === "protectedAlert") {
-            this.outgoing.push(record(21, sealGcm(keys.serverKey, keys.serverIv, 0n, 21, new Uint8Array([2, 80]))));
+            this.outgoing.push(record(21, sealRecord(spec, keys, "server", 0n, 21, new Uint8Array([2, 80]))));
             return;
         }
         if (post === "closeNotifyProtected") {
-            this.outgoing.push(record(21, sealGcm(keys.serverKey, keys.serverIv, 0n, 21, new Uint8Array([1, 0]))));
+            this.outgoing.push(record(21, sealRecord(spec, keys, "server", 0n, 21, new Uint8Array([1, 0]))));
             return;
         }
         if (post === "wrongProtectedHandshakeType") {
-            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, handshakeMessage(14, new Uint8Array(0)))));
+            this.outgoing.push(record(22, sealRecord(spec, keys, "server", 0n, 22, handshakeMessage(14, new Uint8Array(0)))));
             return;
         }
         if (post === "fragmentServerFinished") {
@@ -608,8 +815,8 @@ export class Tls12ServerSim {
             // number (RFC 5246 §6.2.1 allows fragmenting messages across
             // records).
             const split = 8;
-            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage.subarray(0, split))));
-            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 1n, 22, finishedMessage.subarray(split))));
+            this.outgoing.push(record(22, sealRecord(spec, keys, "server", 0n, 22, finishedMessage.subarray(0, split))));
+            this.outgoing.push(record(22, sealRecord(spec, keys, "server", 1n, 22, finishedMessage.subarray(split))));
             return;
         }
         // A duplicate ChangeCipherSpec where the protected Finished belongs:
@@ -631,12 +838,12 @@ export class Tls12ServerSim {
             while (offset < finishedMessage.length) {
                 const size = 1 + Math.floor(rng() * Math.max(1, finishedMessage.length - offset));
                 const fragment = finishedMessage.subarray(offset, Math.min(offset + size, finishedMessage.length));
-                this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, seq, 22, fragment), finishedVersion));
+                this.outgoing.push(record(22, sealRecord(spec, keys, "server", seq, 22, fragment), finishedVersion));
                 seq += 1n;
                 offset += fragment.length;
             }
         } else {
-            this.outgoing.push(record(22, sealGcm(keys.serverKey, keys.serverIv, 0n, 22, finishedMessage), finishedVersion));
+            this.outgoing.push(record(22, sealRecord(spec, keys, "server", 0n, 22, finishedMessage), finishedVersion));
         }
     }
 }

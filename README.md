@@ -752,13 +752,27 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 `runTls12Handshake()` and completes the full RFC 5246 flight through the same
 `connectTls` API:
 
-- The eight supported suites: the six ECDHE AEAD suites (RFC 5288 §8 /
+- The twelve supported suites: the six ECDHE AEAD suites (RFC 5288 §8 /
   RFC 7905 §4: ECDHE_RSA and ECDHE_ECDSA × AES-128-GCM, AES-256-GCM,
-  ChaCha20-Poly1305) plus the two ECDHE_RSA AES-CBC fallback suites
-  (RFC 4492 §6: 0xC013/0xC014; HMAC-SHA1, RFC 5289 §1). The AES-GCM records carry the RFC 5288 §3
-  nonce and the RFC 5246 §6.2.3.3 additional data, ChaCha20-Poly1305 records
-  follow RFC 7905 §2, and the CBC records use HMAC-SHA1 (RFC 5246 §6.2.3.1)
-  with the RFC 5246 §6.2.3.2 padding and record IV.
+  ChaCha20-Poly1305), the two ECDHE_RSA AES-CBC fallback suites
+  (RFC 4492 §6: 0xC013/0xC014; HMAC-SHA1, RFC 5289 §1), and the four
+  static-RSA suites Chrome advertises (RFC 5288 §3: 0x009C/0x009D AES-GCM;
+  RFC 5246 Appendix C: 0x002F/0x0035 AES-CBC + HMAC-SHA1). The AES-GCM
+  records carry the RFC 5288 §3 nonce and the RFC 5246 §6.2.3.3 additional
+  data, ChaCha20-Poly1305 records follow RFC 7905 §2, and the CBC records use
+  HMAC-SHA1 (RFC 5246 §6.2.3.1) with the RFC 5246 §6.2.3.2 padding and record
+  IV.
+- The static-RSA key exchange (RFC 5246 §7.4.7.1): the server sends
+  Certificate then ServerHelloDone — NO ServerKeyExchange ("It is not legal
+  to send the ServerKeyExchange message for the following key exchange
+  methods: RSA …", RFC 5246 §7.4.3) — and the client's ClientKeyExchange
+  carries a `uint16 length ||` RSA-encrypted 48-byte pre-master secret
+  (`client_version 0x0303 || 46 random bytes`, the version offered in the
+  ClientHello, not the negotiated one). The provider method is
+  `rsaEncryptPkcs1` (contracts 0.2.12): a provider without it fails at the
+  ServerHello with `TlsHandshakeError` at phase `server_hello`, naming the
+  method, before another byte is read or sent — exactly where the CBC
+  primitives are checked.
 - The CBC suites need three optional provider methods (contracts 0.2.12:
   `aesCbcEncrypt`, `aesCbcDecrypt`, `hmacSha1`). A provider that does not
   carry them fails at the ServerHello with `TlsHandshakeError` at phase
@@ -816,11 +830,12 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
   (SSL_R_UNEXPECTED_RECORD, ssl/s3_both.cc:490-495).
 
 Where it stops (tracked in #59): no TLS 1.2 session resumption (session
-tickets are parsed and discarded), no client certificates, no static-RSA /
-DHE suites and none of the other CBC suites (the ECDHE_ECDSA and ECDH CBC
-suites of RFC 4492 section 6, the AES-CBC-SHA256/384 suites of RFC 5289
-section 3.1 such as 0xC027/0xC028, and the 3DES CBC suites), no renegotiation (a post-handshake HelloRequest is answered
-fatal no_renegotiation, ssl_lib.cc:773-797), no record splitting for CBC.
+tickets are parsed and discarded), no client certificates, no DHE suites and
+none of the other CBC suites (the ECDHE_ECDSA and ECDH CBC suites of RFC 4492
+section 6, the AES-CBC-SHA256/384 suites of RFC 5289 section 3.1 such as
+0xC027/0xC028 and the static-RSA 0x003C/0x003D, and the 3DES CBC suites), no
+renegotiation (a post-handshake HelloRequest is answered fatal
+no_renegotiation, ssl_lib.cc:773-797), no record splitting for CBC.
 
 ## Resumed handshake (PSK + DHE)
 

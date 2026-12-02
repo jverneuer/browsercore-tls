@@ -426,3 +426,65 @@ describe("TLS 1.2 CBC fallback suites on loopback TLS 1.2 (node:tls server)", ()
         }, 20_000);
     }
 });
+
+// ---------------------------------------------------------------------------
+// The four static-RSA suites (tls #54 step 2): each test pins the node:tls
+// server to ONE OpenSSL cipher name and checks the negotiated name, at least
+// three application records each way, and the server's own getCipher() report.
+// ---------------------------------------------------------------------------
+
+describe("TLS 1.2 static-RSA suites on loopback TLS 1.2 (node:tls server)", () => {
+    const RSA_MATRIX: readonly {
+        readonly suite: ClientHelloConfig["cipherSuites"][number];
+        readonly serverCipher: string;
+    }[] = [
+        { suite: "TLS_RSA_WITH_AES_128_GCM_SHA256", serverCipher: "AES128-GCM-SHA256" },
+        { suite: "TLS_RSA_WITH_AES_256_GCM_SHA384", serverCipher: "AES256-GCM-SHA384" },
+        { suite: "TLS_RSA_WITH_AES_128_CBC_SHA", serverCipher: "AES128-SHA" },
+        { suite: "TLS_RSA_WITH_AES_256_CBC_SHA", serverCipher: "AES256-SHA" },
+    ];
+
+    for (const entry of RSA_MATRIX) {
+        it(`completes ${entry.suite} and exchanges at least three records each way`, async () => {
+            const server = await startLoopbackServer({
+                pair: RSA_PAIR,
+                ciphers: entry.serverCipher,
+                echoAll: true,
+            });
+            try {
+                const profile = tls12Profile(entry.suite, ["rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384"]);
+                const { transport, connection } = await connectToLoopback(server, profile, RSA_PAIR);
+                expect(connection.state.state).toBe("open");
+                expect(connection.protocolVersion).toEqual(TLS_1_2);
+                expect(connection.cipherSuite).toBe(entry.suite);
+                expect(server.cipher()).toBe(entry.serverCipher);
+
+                // 40 000 bytes spans THREE client records (2^14 + 2^14 + 7 232)
+                // and the server's echo spans three records back — the record
+                // protection must hold across every record boundary.
+                const payload = new Uint8Array(40_000).map((_, i) => i & 0xff);
+                await connection.write(payload);
+                const chunks: Uint8Array[] = [];
+                let received = 0;
+                while (received < payload.length) {
+                    const data = await connection.read();
+                    chunks.push(data.payload);
+                    received += data.payload.length;
+                }
+                expect(chunks.length).toBeGreaterThanOrEqual(3);
+                const combined = new Uint8Array(received);
+                let offset = 0;
+                for (const chunk of chunks) {
+                    combined.set(chunk, offset);
+                    offset += chunk.length;
+                }
+                expect(combined).toEqual(payload);
+
+                await connection.close();
+                await transport.close();
+            } finally {
+                await server.close();
+            }
+        }, 20_000);
+    }
+});

@@ -229,7 +229,7 @@ function wireToSignatureSchemeOrUndefined(wire: number): SignatureScheme | undef
  *
  * An EMPTY list is a typed error here: this parser is the SERVER side of the
  * exchange, and a TLS 1.2 server MUST send a certificate for every suite this
- * package negotiates (the eight ECDHE suites carry certificate authentication —
+ * package negotiates (the twelve suites carry certificate authentication —
  * RFC 4492 §2.1; BoringSSL's client rejects a server certificate_list that
  * carries no certificate for a certificate-authenticated suite,
  * SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE). The client's OWN Certificate
@@ -386,7 +386,7 @@ function resolveNamedGroup(wire: number): Tls12EcdheGroup {
 }
 
 /**
- * Parse a TLS 1.2 ServerKeyExchange body for the eight ECDHE suites (RFC 4492
+ * Parse a TLS 1.2 ServerKeyExchange body for the ECDHE suites (RFC 4492
  * §5.4):
  *
  * ```
@@ -668,7 +668,7 @@ export function parseTls12NewSessionTicket(body: Uint8Array): Tls12ParsedNewSess
  * {@link TLS12_VERIFY_DATA_LENGTH} (12) bytes (RFC 5246 §7.4.9: "Any cipher
  * suite which does not explicitly specify verify_data_length has a
  * verify_data_length equal to 12. This includes all existing cipher suites" —
- * all eight suites in scope are such suites). Any other length is a typed error,
+ * all twelve suites in scope are such suites). Any other length is a typed error,
  * including the 11- and 13-byte truncation/extension cases.
  */
 export function parseTls12Finished(body: Uint8Array): Uint8Array {
@@ -735,5 +735,43 @@ export function buildClientKeyExchangeMessage(clientPublicKey: Uint8Array): Uint
     message[3] = bodyLength & 0xff;
     message[4] = clientPublicKey.length;
     message.set(clientPublicKey, 5);
+    return message;
+}
+
+/**
+ * Serialize a TLS 1.2 ClientKeyExchange message for the static-RSA key
+ * exchange (RFC 5246 §7.4.7.1): the handshake header (type 16 + uint24
+ * length) followed by the body `EncryptedPreMasterSecret`, which is
+ * `opaque<0..2^16-1>` — a 2-byte length then the RSA-encrypted pre-master
+ * secret.
+ *
+ * The length bytes are REQUIRED by TLS even though the ciphertext length is
+ * implied by the key size: "Public-key-encrypted data is represented as an
+ * opaque vector <0..2^16-1> … Thus, the RSA-encrypted PreMasterSecret in a
+ * ClientKeyExchange is preceded by two length bytes" (RFC 5246 §7.4.7.1).
+ * BoringSSL writes the same shape with `CBB_add_u16_length_prefixed`
+ * (ssl/handshake_client.cc `do_send_client_key_exchange`).
+ *
+ * @throws TlsHandshakeError (phase "client_key_exchange") if `encryptedPreMasterSecret`
+ *         is empty or longer than 65 535 bytes — the single uint16 length
+ *         field cannot express anything outside `<0..2^16-1>`, and an empty
+ *         ciphertext is not a valid RSA encryption of a 48-byte secret.
+ */
+export function buildRsaClientKeyExchangeMessage(encryptedPreMasterSecret: Uint8Array): Uint8Array {
+    if (encryptedPreMasterSecret.length === 0 || encryptedPreMasterSecret.length > 0xffff) {
+        throw malformed(
+            "client_key_exchange",
+            `EncryptedPreMasterSecret length must be 1..65535 (RFC 5246 §7.4.7.1 opaque<0..2^16-1>), got ${encryptedPreMasterSecret.length}`,
+        );
+    }
+    const message = new Uint8Array(4 + 2 + encryptedPreMasterSecret.length);
+    message[0] = HandshakeType.CLIENT_KEY_EXCHANGE;
+    const bodyLength = 2 + encryptedPreMasterSecret.length;
+    message[1] = (bodyLength >> 16) & 0xff;
+    message[2] = (bodyLength >> 8) & 0xff;
+    message[3] = bodyLength & 0xff;
+    message[4] = (encryptedPreMasterSecret.length >> 8) & 0xff;
+    message[5] = encryptedPreMasterSecret.length & 0xff;
+    message.set(encryptedPreMasterSecret, 6);
     return message;
 }

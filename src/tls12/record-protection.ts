@@ -133,7 +133,7 @@ function seqToBytes(seq: bigint): Uint8Array {
 }
 
 /**
- * Build the 13-byte AEAD additional-data block shared by all eight suites
+ * Build the 13-byte AEAD additional-data block shared by all twelve suites
  * (the CBC suites use the identical prefix for their HMAC, RFC 5246 §6.2.3.1):
  * seq_num (8, big-endian) || type (1) || version (2, 0x0303) || length (2,
  * big-endian) — RFC 5288 §3 and RFC 7905 §2 use this identical layout, which
@@ -195,7 +195,7 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
  * Enforce the seal-side plaintext cap. RFC 5246 §6.2.1 caps
  * TLSCompressed.fragment at 2^14 + 2048; the brief fixes the stricter 2^14
  * bound, which keeps TLSCiphertext.fragment (plaintext + explicit nonce + tag,
- * or plaintext + MAC + padding for CBC) inside that envelope for all eight
+ * or plaintext + MAC + padding for CBC) inside that envelope for all twelve
  * suites and matches the existing TLS 1.3
  * path's MAX_PLAINTEXT_FRAGMENT in `../record/record.ts`.
  */
@@ -505,6 +505,28 @@ export function providerSupportsTls12Cbc(crypto: CryptoProvider): crypto is Tls1
 }
 
 /**
+ * A CryptoProvider that carries the one primitive the static-RSA suites need
+ * (contracts 0.2.12: `rsaEncryptPkcs1`).
+ *
+ * The four static-RSA suites encrypt the 48-byte pre-master secret under the
+ * server certificate's RSA public key (RFC 5246 §7.4.7.1). A provider without
+ * the optional method cannot complete them, exactly as a provider without the
+ * CBC primitives cannot complete the CBC suites.
+ */
+type Tls12RsaCapableProvider = CryptoProvider & {
+    rsaEncryptPkcs1: NonNullable<CryptoProvider["rsaEncryptPkcs1"]>;
+}
+
+/**
+ * Type guard: does the provider carry the static-RSA primitive? The TLS 1.2
+ * handshake driver runs the same check at the ServerHello, before another byte
+ * is read or sent; this guard keeps the factory/direct callers fail-closed too.
+ */
+export function providerSupportsTls12Rsa(crypto: CryptoProvider): crypto is Tls12RsaCapableProvider {
+    return crypto.rsaEncryptPkcs1 !== undefined;
+}
+
+/**
  * Fail closed unless the provider carries all three CBC primitives. The
  * TLS 1.2 handshake driver makes the same check at the ServerHello
  * (`runTls12Handshake`), where a provider without them used to be told the
@@ -738,7 +760,7 @@ function makeChaChaProtection(
 
 /**
  * Create a TLS 1.2 record protector for one negotiated suite, both directions.
- * Fails closed with typed errors on any suite outside the eight supported
+ * Fails closed with typed errors on any suite outside the twelve supported
  * suites and on any key material whose lengths do not match the row.
  *
  * The suite's full parameter row comes straight from THE table

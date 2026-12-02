@@ -11,8 +11,11 @@
  *   certificate_status_expected, and even then the server may "change its
  *   mind", do_read_certificate_status] → ServerKeyExchange (REQUIRED for the
  *   ECDHE suites — `ssl_cipher_requires_server_key_exchange` is true exactly
- *   for SSL_kECDHE, ssl/ssl_cipher.cc:1157-1161, so a flight that moves on
- *   without one aborts unexpected_message, ssl/handshake_client.cc:1073-1081)
+ *   for SSL_kECDHE, ssl/ssl_cipher.cc:1341-1345, so a flight that moves on
+ *   without one aborts unexpected_message, ssl/handshake_client.cc:1073-1081;
+ *   FORBIDDEN for the static-RSA suites — RFC 5246 §7.4.3: "It is not legal
+ *   to send the ServerKeyExchange message for the following key exchange
+ *   methods: RSA …", so one arriving anyway aborts unexpected_message)
  *   → [CertificateRequest] → ServerHelloDone, which must END the flight —
  *   buffered excess data aborts unexpected_message (SSL_R_EXCESS_HANDSHAKE_DATA,
  *   ssl/handshake_client.cc:1232-1238).
@@ -20,7 +23,9 @@
  *   `ssl_send_tls12_certificate` with no credential writes exactly the
  *   u24-list-length-0 message, ssl/handshake.cc:463-486; omitted entirely
  *   when none was requested, do_send_client_certificate:1247-1253) →
- *   ClientKeyExchange → ChangeCipherSpec → Finished. No CertificateVerify
+ *   ClientKeyExchange (ECDHE: the u8-length-prefixed ephemeral point; RSA:
+ *   the u16-length-prefixed RSA-encrypted 48-byte pre-master secret of
+ *   RFC 5246 §7.4.7.1) → ChangeCipherSpec → Finished. No CertificateVerify
  *   without a client certificate (do_send_client_certificate_verify:1508-1512).
  * - server tail: [NewSessionTicket, only while ticket_expected] → server
  *   ChangeCipherSpec → server Finished, whose verify_data must equal
@@ -66,8 +71,9 @@ import {
 import { validateParsedCertificateChainForPolicy, type Certificate } from "../connection/handshake-messages.js";
 import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { ContentType, readHeaderBytes, readRawRecord, serializeRecordHeader } from "../connection/record-layer.js";
-import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildTls12FinishedMessage } from "./messages.js";
-import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection, providerSupportsTls12Cbc, type Tls12RecordProtection } from "./record-protection.js";
+import { constantTimeEqual, HandshakeType, parseCertificateRequest, parseServerHelloDone, parseServerKeyExchange, parseTls12Certificate, parseTls12Finished, parseTls12NewSessionTicket, buildClientKeyExchangeMessage, buildEmptyCertificateMessage, buildRsaClientKeyExchangeMessage, buildTls12FinishedMessage, type Tls12ParsedServerKeyExchange } from "./messages.js";
+import { assertTls12IncomingRecord, assertTls12OpenedPlaintext, createTls12RecordProtection, providerSupportsTls12Cbc, providerSupportsTls12Rsa, type Tls12RecordProtection } from "./record-protection.js";
+import { parseSubjectPublicKeyInfo } from "../certificates/key-algorithms.js";
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite, type Tls12CbcCipherSuite, type Tls12SupportedCipherSuite } from "./suites.js";
 import { verifyServerKeyExchange, type Tls12ServerHelloAccepted } from "./server-key-exchange.js";
 
@@ -189,7 +195,7 @@ export interface Tls12HandshakeOutcome {
     readonly peerCertificate: Certificate;
     /** The negotiated ALPN protocol, echoed from the ServerHello policy. */
     readonly alpn: string | undefined;
-    /** The negotiated suite (one of the eight supported TLS 1.2 suites). */
+    /** The negotiated suite (one of the twelve supported TLS 1.2 suites). */
     readonly cipherSuite: Tls12SupportedCipherSuite;
 }
 
@@ -748,6 +754,38 @@ async function readServerFinished(
 }
 
 /**
+ * The static-RSA pre-master secret length: RFC 5246 §7.4.7.1 fixes
+ * `PreMasterSecret` at `ProtocolVersion client_version || opaque random[46]`
+ * — exactly 48 bytes. BoringSSL uses the same constant
+ * (`SSL_MAX_MASTER_KEY_LENGTH`, include/openssl/ssl.h:2151-2152) in
+ * `do_send_client_key_exchange` (ssl/handshake_client.cc:1424-1429).
+ */
+const TLS12_RSA_PRE_MASTER_SECRET_LENGTH = 48;
+
+/**
+ * The static-RSA suites encrypt the pre-master secret under the server
+ * certificate's RSA public key (RFC 5246 §7.4.7.1), so the leaf key must be an
+ * RSA key. BoringSSL reaches the same requirement in
+ * `do_send_client_key_exchange` through
+ * `EVP_PKEY_get0_RSA(hs->peer_pubkey.get())` returning null for a non-RSA key
+ * (ssl/handshake_client.cc:1417-1422), reported as `ERR_R_INTERNAL_ERROR`.
+ * An EC (or Ed25519) certificate is rejected here with a typed
+ * client_key_exchange error before any ciphertext is built. Both
+ * `rsaEncryption` and `id-RSASSA-PSS` SPKI carry an RSA public key (RFC 4055
+ * §3.1), the same key-type rule the ServerKeyExchange path applies.
+ */
+function assertRsaCertificateKey(suiteName: Tls12SupportedCipherSuite, leaf: Certificate): void {
+    const peerKey = parseSubjectPublicKeyInfo(leaf.subjectPublicKeyInfo);
+    if (peerKey.kind !== "rsa" && peerKey.kind !== "rsa-pss") {
+        throw new TlsHandshakeError("client_key_exchange", {
+            cause: new Error(
+                `suite ${suiteName} requires an RSA certificate to encrypt the pre-master secret (RFC 5246 §7.4.7.1), but the server certificate key is ${peerKey.kind}`,
+            ),
+        });
+    }
+}
+
+/**
  * Drive the TLS 1.2 handshake from the accepted ServerHello to the verified
  * server Finished. See the module header for the flight order and its
  * BoringSSL citations.
@@ -775,6 +813,15 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
     if (suite.kind === "CBC" && !providerSupportsTls12Cbc(crypto)) {
         throw new TlsHandshakeError("server_hello", {
             cause: new Error(`${suite.name} needs the crypto provider's aesCbcEncrypt, aesCbcDecrypt and hmacSha1, and this provider does not carry them`),
+        });
+    }
+    // The static-RSA suites need the provider's optional RSA PKCS#1 v1.5
+    // encryption method (contracts 0.2.12) for the ClientKeyExchange
+    // (RFC 5246 §7.4.7.1). Same place and same shape as the CBC check above:
+    // fail at the ServerHello, before the flight is read or the reply is sent.
+    if (suite.keyExchange === "RSA" && !providerSupportsTls12Rsa(crypto)) {
+        throw new TlsHandshakeError("server_hello", {
+            cause: new Error(`${suite.name} needs the crypto provider's rsaEncryptPkcs1, and this provider does not carry it`),
         });
     }
     const prfHash = suite.prfHash;
@@ -834,25 +881,45 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
         }
     }
 
-    // ---- ServerKeyExchange: REQUIRED for the ECDHE suites (every suite this
-    // client offers is ECDHE). Signature verified against the leaf key with
-    // the offered-scheme gate (do_read_server_key_exchange →
+    // ---- ServerKeyExchange: REQUIRED for the ECDHE suites, FORBIDDEN for the
+    // static-RSA suites. Signature verified against the leaf key with the
+    // offered-scheme gate (do_read_server_key_exchange →
     // tls12_check_peer_sigalg → ssl_public_key_verify).
-    input.setPhase("server_key_exchange");
-    onDebug?.("TLS 1.2 flight: expecting ServerKeyExchange (ECDHE always carries one)");
-    const skeMessage = await expectMessage(reader, HandshakeType.SERVER_KEY_EXCHANGE, "server_key_exchange", "ServerKeyExchange");
-    transcript.push(skeMessage.whole);
-    const ske = parseServerKeyExchange(skeMessage.body);
-    verifyServerKeyExchange({
-        ske,
-        serverCertificate: leaf,
-        negotiatedSuite: suite.name,
-        clientRandom,
-        serverRandom,
-        offeredSchemes,
-        provider: crypto,
-    });
-    onDebug?.(`TLS 1.2 flight: ServerKeyExchange verified (group ${ske.group}, scheme ${ske.scheme})`);
+    let ske: Tls12ParsedServerKeyExchange | undefined;
+    if (suite.keyExchange === "RSA") {
+        input.setPhase("server_key_exchange");
+        onDebug?.("TLS 1.2 flight: RSA key exchange carries no ServerKeyExchange");
+        // RFC 5246 §7.4.3: "It is not legal to send the ServerKeyExchange
+        // message for the following key exchange methods: RSA …". The flight
+        // position is the same; one arriving anyway is unexpected_message
+        // (BoringSSL ssl_cipher_requires_server_key_exchange is false for
+        // SSL_kRSA, ssl/ssl_cipher.cc:1341-1345).
+        const next = await reader.next();
+        if (next.type === HandshakeType.SERVER_KEY_EXCHANGE) {
+            throw new Tls12UnexpectedMessageError(
+                "server_key_exchange",
+                "server sent a ServerKeyExchange in a static-RSA handshake — RFC 5246 §7.4.3 makes the message illegal for the RSA key exchange (BoringSSL ssl_cipher_requires_server_key_exchange is false for SSL_kRSA, ssl/ssl_cipher.cc:1341-1345)",
+                next.type,
+            );
+        }
+        reader.unread(next);
+    } else {
+        input.setPhase("server_key_exchange");
+        onDebug?.("TLS 1.2 flight: expecting ServerKeyExchange (ECDHE always carries one)");
+        const skeMessage = await expectMessage(reader, HandshakeType.SERVER_KEY_EXCHANGE, "server_key_exchange", "ServerKeyExchange");
+        transcript.push(skeMessage.whole);
+        ske = parseServerKeyExchange(skeMessage.body);
+        verifyServerKeyExchange({
+            ske,
+            serverCertificate: leaf,
+            negotiatedSuite: suite.name,
+            clientRandom,
+            serverRandom,
+            offeredSchemes,
+            provider: crypto,
+        });
+        onDebug?.(`TLS 1.2 flight: ServerKeyExchange verified (group ${ske.group}, scheme ${ske.scheme})`);
+    }
 
     // ---- CertificateRequest (optional) then ServerHelloDone (mandatory). ----
     input.setPhase("certificate_request");
@@ -899,18 +966,58 @@ export async function runTls12Handshake(input: Tls12HandshakeInput): Promise<Tls
     }
 
     input.setPhase("client_key_exchange");
-    const keyShare = generateTls12KeyShare(ske.group, crypto);
-    const clientKeyExchange = buildClientKeyExchangeMessage(keyShare.publicKey);
+    let clientKeyExchange: Uint8Array;
+    let preMasterSecret: Uint8Array;
+    if (suite.keyExchange === "RSA") {
+        // ---- Static-RSA ClientKeyExchange (RFC 5246 §7.4.7.1). ----
+        // PreMasterSecret = client_version (2) || random (46); client_version
+        // is "the version offered by the client in ClientHello.client_version,
+        // not the version negotiated for the connection" — this client's
+        // ClientHello carries legacy_version 0x0303 (TLS 1.2). BoringSSL fills
+        // the same 48 bytes in do_send_client_key_exchange:
+        // `pms.InitForOverwrite(SSL_MAX_MASTER_KEY_LENGTH)` (= 48),
+        // `pms[0] = hs->client_version >> 8; pms[1] = hs->client_version &
+        // 0xff;` and `RAND_bytes(&pms[2], SSL_MAX_MASTER_KEY_LENGTH - 2)`
+        // (ssl/handshake_client.cc:1424-1431), then RSA-encrypts with
+        // RSA_PKCS1_PADDING into a u16-length-prefixed vector (:1435-1440).
+        assertRsaCertificateKey(suite.name, leaf);
+        const preMaster = new Uint8Array(TLS12_RSA_PRE_MASTER_SECRET_LENGTH);
+        preMaster[0] = 0x03;
+        preMaster[1] = 0x03;
+        preMaster.set(crypto.randomBytes(TLS12_RSA_PRE_MASTER_SECRET_LENGTH - 2), 2);
+        const encrypted = crypto.rsaEncryptPkcs1?.(leaf.subjectPublicKeyInfo, preMaster);
+        if (encrypted === undefined) {
+            // Unreachable: the ServerHello guard already rejected a provider
+            // without rsaEncryptPkcs1. The explicit branch keeps the optional
+            // provider method's type honest.
+            throw new TlsHandshakeError("client_key_exchange", {
+                cause: new Error(`${suite.name} needs the crypto provider's rsaEncryptPkcs1`),
+            });
+        }
+        clientKeyExchange = buildRsaClientKeyExchangeMessage(encrypted);
+        preMasterSecret = preMaster;
+        onDebug?.(`TLS 1.2 flight: RSA ClientKeyExchange built (pre-master secret encrypted, ${encrypted.length} bytes)`);
+    } else {
+        if (ske === undefined) {
+            // Unreachable: the ECDHE branch above always parses a
+            // ServerKeyExchange; the guard keeps the narrowed type honest.
+            throw new TlsHandshakeError("client_key_exchange", {
+                cause: new Error(`ECDHE suite ${suite.name} reached the client key exchange without a ServerKeyExchange`),
+            });
+        }
+        const keyShare = generateTls12KeyShare(ske.group, crypto);
+        clientKeyExchange = buildClientKeyExchangeMessage(keyShare.publicKey);
+        preMasterSecret = tls12PreMasterSecret(ske.group, keyShare, ske.serverPublicKey, crypto);
+        onDebug?.(`TLS 1.2 flight: ClientKeyExchange sent (${keyShare.group}, ${keyShare.publicKey.length} bytes)`);
+    }
     transcript.push(clientKeyExchange);
     await writePlaintextRecord(transport, ContentType.HANDSHAKE, clientKeyExchange);
-    onDebug?.(`TLS 1.2 flight: ClientKeyExchange sent (${keyShare.group}, ${keyShare.publicKey.length} bytes)`);
 
     // The master secret is derived right after the ClientKeyExchange —
     // do_send_client_key_exchange tail calls tls1_generate_master_secret with
     // the transcript hash through ClientKeyExchange (the RFC 7627 §4 session
     // hash and the RFC 5246 §8.1 hello-random seed cover exactly those
     // messages).
-    const preMasterSecret = tls12PreMasterSecret(ske.group, keyShare, ske.serverPublicKey, crypto);
     const masterSecret = deriveTls12MasterSecret(
         preMasterSecret,
         accepted.extendedMasterSecret

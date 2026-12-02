@@ -34,8 +34,9 @@ import type { Tls12CbcCipher } from "./types.js";
 import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite, type Tls12CbcCipherSuite, type Tls12SupportedCipherSuite } from "./suites.js";
 
 /**
- * Type guard: is a negotiated suite one of the six TLS 1.2 ECDHE AEAD suites
- * this module protects? Membership is tested against the single suite table in
+ * Type guard: is a negotiated suite one of the eight TLS 1.2 AEAD suites
+ * this module protects (the six ECDHE AEAD suites and the two static-RSA
+ * AES-GCM suites)? Membership is tested against the single suite table in
  * `./suites.js` (RFC 5288 §2, RFC 7905 §2), NOT a local list — one source of
  * truth for both the key-derivation and record-protection consumers.
  *
@@ -50,9 +51,10 @@ export function isTls12AeadCipherSuite(suite: CipherSuite): suite is Tls12AeadCi
 }
 
 /**
- * Type guard: is a negotiated suite one of the two TLS 1.2 ECDHE_RSA AES-CBC
- * fallback suites (RFC 4492 §6)? Membership is tested against the single suite
- * table in `./suites.js`, NOT a local list.
+ * Type guard: is a negotiated suite one of the four TLS 1.2 AES-CBC suites
+ * (the two ECDHE_RSA fallback suites of RFC 4492 §6 and the two static-RSA
+ * suites of RFC 5246 Appendix C)? Membership is tested against the single
+ * suite table in `./suites.js`, NOT a local list.
  */
 export function isTls12CbcCipherSuite(suite: CipherSuite): suite is Tls12CbcCipherSuite {
     return TLS12_SUPPORTED_CIPHER_SUITES.some((row) => row.kind === "CBC" && row.name === suite);
