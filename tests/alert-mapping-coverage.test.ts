@@ -24,6 +24,8 @@
  *   Tls12UnexpectedMessageError → UNEXPECTED_MESSAGE) — pinned with
  *   substring-free messages so disabling the class branch fails
  * - errorToAlertDescription: TlsHandshakeError phase "certificate_request" → DECODE_ERROR
+ * - errorToAlertDescription: TlsMlDsaUnsupportedError (both certificate_verify
+ *   and server_key_exchange phases) → ILLEGAL_PARAMETER
  * - handleKeyUpdate: body.length === 0 → throws TlsHandshakeError
  */
 
@@ -45,6 +47,7 @@ import {
     Tls13WrongSignatureSchemeError,
     TlsError,
     TlsHandshakeError,
+    TlsMlDsaUnsupportedError,
     TlsDecryptError,
     AlertDescription,
     type TlsError as TlsErrorType,
@@ -326,5 +329,52 @@ describe("errorToAlertDescription — TLS 1.2 classes route before legacy substr
         expect(handshakeError.message).not.toContain("illegal");
         expect(handshakeError.message).not.toContain("downgrade");
         expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// TlsMlDsaUnsupportedError routes by CLASS, like the typed classes above: the
+// message names the scheme and the missing backend but carries NEITHER the
+// "illegal" nor the "downgrade" substring, so only the class branch can produce
+// the pinned alert. The class spans both handshake phases it is thrown from —
+// certificate_verify (TLS 1.3) and server_key_exchange (TLS 1.2) — and BoringSSL
+// answers both with tls12_check_peer_sigalg's SSL_R_WRONG_SIGNATURE_TYPE +
+// SSL_AD_ILLEGAL_PARAMETER.
+// ---------------------------------------------------------------------------
+
+describe("errorToAlertDescription — TlsMlDsaUnsupportedError routes to ILLEGAL_PARAMETER for both phases", () => {
+    const envelope = (handshakeError: TlsHandshakeError): TlsErrorType =>
+        new TlsError("ML-DSA handshake failed", {}, { cause: handshakeError });
+
+    it("maps a certificate_verify-phase ML-DSA rejection to ILLEGAL_PARAMETER (47)", () => {
+        const handshakeError = new TlsMlDsaUnsupportedError(
+            "certificate_verify",
+            "mldsa44",
+            0x0904,
+            "non-ML-DSA certificate key",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("certificate_verify");
+        expect(handshakeError.scheme).toBe("mldsa44");
+        expect(handshakeError.schemeWire).toBe(0x0904);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
+        expect(AlertDescription.ILLEGAL_PARAMETER).toBe(47);
+    });
+
+    it("maps a server_key_exchange-phase ML-DSA rejection to ILLEGAL_PARAMETER (47)", () => {
+        const handshakeError = new TlsMlDsaUnsupportedError(
+            "server_key_exchange",
+            "mldsa65",
+            0x0905,
+            "non-ML-DSA certificate key",
+        );
+        expect(handshakeError.message).not.toContain("illegal");
+        expect(handshakeError.message).not.toContain("downgrade");
+        expect(handshakeError.phase).toBe("server_key_exchange");
+        expect(handshakeError.scheme).toBe("mldsa65");
+        expect(handshakeError.schemeWire).toBe(0x0905);
+        expect(errorToAlertDescription(envelope(handshakeError))).toBe(AlertDescription.ILLEGAL_PARAMETER);
+        expect(AlertDescription.ILLEGAL_PARAMETER).toBe(47);
     });
 });
