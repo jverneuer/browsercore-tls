@@ -20,16 +20,9 @@ import { TLS_1_3 } from "../src/types.js";
 import type { ClientHelloConfig } from "../src/types.js";
 import { TlsHandshakeError } from "../src/errors.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
+import { TRUST_ANCHORS_BODY } from "./fixtures/chrome-158/trust-anchors.js";
 
 const provider = createTestCryptoProvider();
-
-/** The captured trust_anchors body (186 bytes, byte-identical in all 39 connections). */
-const TRUST_ANCHORS_BODY = new Uint8Array(
-    Buffer.from(
-        "00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f",
-        "hex",
-    ),
-);
 
 const KEY_PAIR = { algorithm: "x25519" as const, privateKey: new Uint8Array(32), publicKey: new Uint8Array(32) };
 

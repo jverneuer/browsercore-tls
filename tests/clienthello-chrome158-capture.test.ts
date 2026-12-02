@@ -28,6 +28,7 @@ import { generateKeyShares, TLS_1_2, TLS_1_3 } from "../src/index.js";
 import { ExtensionType } from "../src/extensions/extensions.js";
 import type { CipherSuite, ClientHelloConfig, NamedGroup, SignatureScheme } from "../src/types.js";
 import { createTestCryptoProvider } from "./test-helpers.js";
+import { TRUST_ANCHORS_BODY } from "./fixtures/chrome-158/trust-anchors.js";
 
 const provider = createTestCryptoProvider();
 
@@ -289,6 +290,10 @@ describe("T1: the built ClientHello equals Chrome 158 connection 0", () => {
         expect(trustAnchors).toBeDefined();
         expect(trustAnchors!.body.length).toBe(186);
         const captured = FIXTURE.extensions.find((e) => e.type === 0xca34)!;
-        expect(Buffer.from(trustAnchors!.body).equals(Buffer.from(hexToBytes(captured.bodyHex)))).toBe(true);
+        // Independent oracle: the fixture's own body must equal the known
+        // capture literal, so a mutated fixture cannot be both input and oracle.
+        expect(TRUST_ANCHORS_BODY.length).toBe(186);
+        expect(Buffer.from(hexToBytes(captured.bodyHex)).equals(TRUST_ANCHORS_BODY)).toBe(true);
+        expect(Buffer.from(trustAnchors!.body).equals(TRUST_ANCHORS_BODY)).toBe(true);
     });
 });
