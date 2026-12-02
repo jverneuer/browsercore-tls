@@ -4,9 +4,9 @@
  * The expected parameters below are hard-coded from the RFCs (RFC 5289 §5 for
  * the AES-GCM suite codes, RFC 5288 §3 for the 4-octet AES-GCM fixed IV,
  * RFC 7905 §3 for the ChaCha20-Poly1305 suite codes and its 12-byte fixed IV
- * / 256-bit key, RFC 4492 §5 Table 5 for the CBC suite codes, RFC 5246 §5 for
- * the PRF hashes and §6.2.3.1/§6.2.3.2 for the HMAC-SHA1 / 16-byte IV CBC
- * parameters) — independently of the implementation's table — so any wrong
+ * / 256-bit key, RFC 4492 §6 for the CBC suite codes, RFC 5246 §5 for
+ * the PRF hashes, Appendix C for the HMAC-SHA1 key and MAC lengths and
+ * §6.2.3.2 for the 16-byte CBC record IV) — independently of the implementation's table — so any wrong
  * entry fails. The suite codes are additionally cross-checked against the
  * package's IANA registry (src/iana/cipher-suites.ts) so the two tables cannot
  * drift.

@@ -755,7 +755,7 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 - The eight supported suites: the six ECDHE AEAD suites (RFC 5288 §8 /
   RFC 7905 §4: ECDHE_RSA and ECDHE_ECDSA × AES-128-GCM, AES-256-GCM,
   ChaCha20-Poly1305) plus the two ECDHE_RSA AES-CBC fallback suites
-  (RFC 4492 §5: 0xC013/0xC014). The AES-GCM records carry the RFC 5288 §3
+  (RFC 4492 §6: 0xC013/0xC014; HMAC-SHA1, RFC 5289 §1). The AES-GCM records carry the RFC 5288 §3
   nonce and the RFC 5246 §6.2.3.3 additional data, ChaCha20-Poly1305 records
   follow RFC 7905 §2, and the CBC records use HMAC-SHA1 (RFC 5246 §6.2.3.1)
   with the RFC 5246 §6.2.3.2 padding and record IV.

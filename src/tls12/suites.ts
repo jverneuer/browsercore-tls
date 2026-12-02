@@ -40,10 +40,13 @@ import type { Tls12CipherSuiteInfo } from "./types.js";
  *   bytes ("SecurityParameters.fixed_iv_length is twelve bytes", RFC 7905 §3;
  *   AEAD_CHACHA20_POLY1305 takes a 256-bit key, RFC 7905 §2).
  *
- * CBC rows (RFC 4492 §5 Table 5): TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (0xC013)
- * and TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA (0xC014) — HMAC-SHA1 (20-byte key),
- * 16/32-byte encryption key, 16-byte record IV (the AES block size, RFC 5246
- * §6.2.3.2), PRF SHA-256 (RFC 5246 §5).
+ * CBC rows (RFC 4492 §6: TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA = {0xC0, 0x13},
+ * TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA = {0xC0, 0x14}) — HMAC-SHA1 ("all of
+ * the RFC 4492 suites use HMAC-SHA1 as their MAC algorithm", RFC 5289 §1;
+ * 20-byte key and 20-byte MAC, the `SHA` row of RFC 5246 Appendix C's MAC
+ * table), 16/32-byte encryption key, 16-byte record IV (the AES block size,
+ * RFC 5246 §6.2.3.2), PRF SHA-256 (RFC 5246 §5: the SHA-256 PRF serves
+ * suites defined in documents published before it under TLS 1.2).
  *
  * Certificate key type follows the suite name: ECDHE_ECDSA_* requires an EC
  * certificate, ECDHE_RSA_* an RSA certificate (RFC 4492 §2.1 semantics of the
@@ -156,7 +159,7 @@ export type Tls12AeadCipherSuite = Extract<Tls12SupportedCipherSuiteRow, { reado
 
 /**
  * The TLS 1.2 CBC suite names, DERIVED from the table above — the `name`
- * literals of the rows whose `kind` is "CBC" (RFC 4492 §5: the ECDHE_RSA
+ * literals of the rows whose `kind` is "CBC" (RFC 4492 §6: the ECDHE_RSA
  * AES-CBC fallback suites).
  */
 export type Tls12CbcCipherSuite = Extract<Tls12SupportedCipherSuiteRow, { readonly kind: "CBC" }>["name"];

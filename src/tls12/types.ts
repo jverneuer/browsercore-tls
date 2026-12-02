@@ -137,7 +137,7 @@ export interface Tls12CbcCipherSuiteInfo {
     readonly kind: "CBC";
     /** Canonical IANA suite name (a member of the package's CipherSuite union). */
     readonly name: CipherSuite;
-    /** IANA 16-bit suite code (RFC 4492 §5, Table 5). */
+    /** IANA 16-bit suite code (RFC 4492 §6). */
     readonly code: number;
     /** Hash of the suite's PRF (RFC 5246 §5: SHA-256 for every suite that does not say otherwise). */
     readonly prfHash: HashId;

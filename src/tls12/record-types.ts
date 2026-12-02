@@ -51,7 +51,7 @@ export function isTls12AeadCipherSuite(suite: CipherSuite): suite is Tls12AeadCi
 
 /**
  * Type guard: is a negotiated suite one of the two TLS 1.2 ECDHE_RSA AES-CBC
- * fallback suites (RFC 4492 §5)? Membership is tested against the single suite
+ * fallback suites (RFC 4492 §6)? Membership is tested against the single suite
  * table in `./suites.js`, NOT a local list.
  */
 export function isTls12CbcCipherSuite(suite: CipherSuite): suite is Tls12CbcCipherSuite {
@@ -222,7 +222,8 @@ export const TLS12_CBC_BLOCK_SIZE = 16 as const;
 export const TLS12_CBC_IV_LENGTH = 16 as const;
 
 /**
- * RFC 5246 §6.2.3.1: HMAC-SHA1 output is 20 octets, the CBC suites' MAC length.
+ * RFC 5246 Appendix C (MAC table: `SHA` is HMAC-SHA1, mac_length 20): the CBC
+ * suites' MAC length.
  */
 export const TLS12_CBC_MAC_LENGTH = 20 as const;
 

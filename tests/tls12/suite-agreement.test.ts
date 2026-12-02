@@ -15,8 +15,9 @@
  *
  * The RFC expectation below is stated ONCE (EXPECTED_AEAD / EXPECTED_CBC)
  * from RFC 5288 §3 (4-octet AES-GCM fixed IV, 16/32-byte keys per the suite
- * names), RFC 7905 §2/§3 (12-byte write_iv, 256-bit key), RFC 4492 §5 and
- * RFC 5246 §6.2.3.1/§6.2.3.2 (CBC: 20-byte HMAC-SHA1 key, 16-byte record IV) —
+ * names), RFC 7905 §2/§3 (12-byte write_iv, 256-bit key), RFC 4492 §6 and
+ * RFC 5246 Appendix C/§6.2.3.2 (CBC: 20-byte HMAC-SHA1 key and MAC length,
+ * 16-byte record IV) —
  * it is NOT derived from the implementation table, so a wrong table entry
  * cannot pass vacuously.
  */
