@@ -1,7 +1,7 @@
 {
     "name": "@browsercore/tls",
-    "version": "0.6.0",
-    "description": "TLS 1.3 client implemented entirely in TypeScript, with the RFC 5246 TLS 1.2 fallback the server selects (six ECDHE AEAD suites). Depends on @browsercore/transport and @browsercore/crypto — never node:crypto directly.",
+    "version": "0.6.1",
+    "description": "TLS 1.3 client implemented entirely in TypeScript, with the RFC 5246 TLS 1.2 fallback the server selects (six ECDHE AEAD suites and two ECDHE_RSA AES-CBC fallbacks). Depends on @browsercore/transport and @browsercore/crypto — never node:crypto directly.",
     "repository": {
         "type": "git",
         "url": "https://github.com/jverneuer/browsercore-tls.git"
@@ -48,7 +48,7 @@
         "registry": "https://registry.npmjs.org/"
     },
     "dependencies": {
-        "@browsercore/contracts": "^0.2.10",
+        "@browsercore/contracts": "^0.2.12",
         "@browsercore/transport": "^0.2.14",
         "@browsercore/crypto": "^0.2.6"
     },

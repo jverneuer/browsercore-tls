@@ -254,29 +254,54 @@ describe("key block slicing (RFC 5246 §6.3)", () => {
         const keyBlock = deriveTls12KeyBlock(masterSecret, serverRandom, clientRandom, suite, provider);
 
         // Expected total and offsets computed HERE from the table fields —
-        // RFC 5246 §6.3 order: two empty MAC slots, then client key, server
-        // key, client IV, server IV. AEAD suites have no MAC key.
-        const macKeyLength = 0;
-        const total = 2 * macKeyLength + 2 * suite.keyLength + 2 * suite.fixedIvLength;
-        const clientKeyStart = macKeyLength;
+        // RFC 5246 §6.3 order: two MAC slots, then client key, server key,
+        // client IV, server IV. AEAD rows have a zero MAC-key length; CBC rows
+        // carry 20 bytes (HMAC-SHA1) and a 16-byte record IV.
+        const macKeyLength = suite.kind === "AEAD" ? 0 : suite.macKeyLength;
+        const ivLength = suite.kind === "AEAD" ? suite.fixedIvLength : suite.ivLength;
+        const total = 2 * macKeyLength + 2 * suite.keyLength + 2 * ivLength;
+        const serverMacStart = macKeyLength;
+        const clientKeyStart = serverMacStart + macKeyLength;
         const serverKeyStart = clientKeyStart + suite.keyLength;
         const clientIvStart = serverKeyStart + suite.keyLength;
-        const serverIvStart = clientIvStart + suite.fixedIvLength;
+        const serverIvStart = clientIvStart + ivLength;
 
         // Reference PRF over the full block — the slices must match exactly.
         const seed = new Uint8Array([...serverRandom, ...clientRandom]);
         const full = referencePrf(masterSecret, "key expansion", seed, total, suite.prfHash === "SHA-256" ? "sha256" : "sha384");
 
-        expect(keyBlock.clientWriteMacKey.length).toBe(0);
-        expect(keyBlock.serverWriteMacKey.length).toBe(0);
+        expect(keyBlock.clientWriteMacKey.length).toBe(macKeyLength);
+        expect(keyBlock.serverWriteMacKey.length).toBe(macKeyLength);
+        expect(hex(keyBlock.clientWriteMacKey)).toBe(hex(full.subarray(0, macKeyLength)));
+        expect(hex(keyBlock.serverWriteMacKey)).toBe(hex(full.subarray(serverMacStart, clientKeyStart)));
         expect(hex(keyBlock.clientWriteKey)).toBe(hex(full.subarray(clientKeyStart, serverKeyStart)));
         expect(hex(keyBlock.serverWriteKey)).toBe(hex(full.subarray(serverKeyStart, clientIvStart)));
         expect(hex(keyBlock.clientWriteIv)).toBe(hex(full.subarray(clientIvStart, serverIvStart)));
         expect(hex(keyBlock.serverWriteIv)).toBe(hex(full.subarray(serverIvStart, total)));
         expect(keyBlock.clientWriteKey.length).toBe(suite.keyLength);
         expect(keyBlock.serverWriteKey.length).toBe(suite.keyLength);
-        expect(keyBlock.clientWriteIv.length).toBe(suite.fixedIvLength);
-        expect(keyBlock.serverWriteIv.length).toBe(suite.fixedIvLength);
+        expect(keyBlock.clientWriteIv.length).toBe(ivLength);
+        expect(keyBlock.serverWriteIv.length).toBe(ivLength);
+    });
+
+    it("CBC rows: 20-byte MAC keys at the exact RFC 5246 §6.3 offsets", () => {
+        // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (0xC013): the key block is
+        // client_MAC(20) || server_MAC(20) || client_key(16) || server_key(16)
+        // || client_IV(16) || server_IV(16) = 104 bytes. The MAC keys must be
+        // the FIRST two slots, not appended after the keys.
+        const masterSecret = patternBytes(48, 0x60);
+        const serverRandom = patternBytes(32, 0x01);
+        const clientRandom = patternBytes(32, 0x02);
+        const suite = lookupTls12CipherSuite(0xc013);
+        const keyBlock = deriveTls12KeyBlock(masterSecret, serverRandom, clientRandom, suite, provider);
+        const seed = new Uint8Array([...serverRandom, ...clientRandom]);
+        const full = referencePrf(masterSecret, "key expansion", seed, 104, "sha256");
+        expect(hex(keyBlock.clientWriteMacKey)).toBe(hex(full.subarray(0, 20)));
+        expect(hex(keyBlock.serverWriteMacKey)).toBe(hex(full.subarray(20, 40)));
+        expect(hex(keyBlock.clientWriteKey)).toBe(hex(full.subarray(40, 56)));
+        expect(hex(keyBlock.serverWriteKey)).toBe(hex(full.subarray(56, 72)));
+        expect(hex(keyBlock.clientWriteIv)).toBe(hex(full.subarray(72, 88)));
+        expect(hex(keyBlock.serverWriteIv)).toBe(hex(full.subarray(88, 104)));
     });
 
     it("server write key follows client write key (order pinned by distinct bytes)", () => {
@@ -287,6 +312,9 @@ describe("key block slicing (RFC 5246 §6.3)", () => {
         const serverRandom = patternBytes(32, 0x01);
         const clientRandom = patternBytes(32, 0x02);
         const suite = lookupTls12CipherSuite(0xc02f);
+        if (suite.kind !== "AEAD") {
+            throw new Error("0xc02f is not an AEAD table row");
+        }
         const keyBlock = deriveTls12KeyBlock(masterSecret, serverRandom, clientRandom, suite, provider);
         const seed = new Uint8Array([...serverRandom, ...clientRandom]);
         const full = referencePrf(masterSecret, "key expansion", seed, 2 * suite.keyLength + 2 * suite.fixedIvLength, "sha256");

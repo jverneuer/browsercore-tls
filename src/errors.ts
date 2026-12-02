@@ -534,12 +534,14 @@ export class Tls12PrfError extends Error {
 }
 
 /**
- * A TLS 1.2 cipher-suite code outside the supported set was looked up.
+ * A TLS 1.2 cipher-suite code outside the supported set was looked up, or a
+ * CBC suite was selected that the crypto provider cannot complete.
  *
- * The six TLS 1.2 ECDHE AEAD suites (RFC 5288 §8, RFC 7905 §4) are the only
- * TLS 1.2 suites this programme accepts; the CBC and static-RSA suites some
- * browsers advertise are deliberately out of scope, so the lookup fails with
- * this typed error instead of accepting the suite silently.
+ * The eight TLS 1.2 suites this programme accepts are the six ECDHE AEAD
+ * suites (RFC 5288 §8, RFC 7905 §4) and the two ECDHE_RSA AES-CBC-SHA
+ * fallbacks (RFC 5246 §6.2.3); the static-RSA and ECDSA-CBC suites some
+ * browsers advertise stay out of scope, so the lookup fails with this typed
+ * error instead of accepting the suite silently.
  */
 export class Tls12UnsupportedSuiteError extends Error {
     public readonly kind = "Tls12UnsupportedSuiteError" as const;
@@ -1014,7 +1016,7 @@ export class Tls12RecordOverflowError extends TlsHandshakeError {
  *
  * - a REQUIRED ServerKeyExchange that never arrives —
  *   `ssl_cipher_requires_server_key_exchange` is true exactly for the ECDHE
- *   suites (ssl/ssl_cipher.cc:1157-1161), so for this client's six ECDHE AEAD
+ *   suites (ssl/ssl_cipher.cc:1157-1161), so for this client's eight ECDHE
  *   suites a flight that moves on without one aborts:
  *   ```
  *   if (msg.type != SSL3_MT_SERVER_KEY_EXCHANGE) {

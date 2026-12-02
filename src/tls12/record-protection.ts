@@ -1,6 +1,6 @@
 /**
- * TLS 1.2 AEAD record protection — pure functions over the injected
- * CryptoProvider (RFC 5246 §6.2.3.3, RFC 5288, RFC 7905).
+ * TLS 1.2 record protection — pure functions over the injected
+ * CryptoProvider (RFC 5246 §6.2.3.1–§6.2.3.3, RFC 5288, RFC 7905).
  *
  * WHY this file exists: it is the record-protection building block of the TLS
  * 1.2 handshake. Nothing here touches the handshake
@@ -17,6 +17,13 @@
  * - ChaCha20-Poly1305 suites (RFC 7905 §2–§3): nonce = write_iv (12) XOR
  *   (four zero bytes || seq_num (8, big-endian)); NO explicit nonce on the
  *   wire; identical AAD layout; fragment = ciphertext || tag (16).
+ * - CBC suites (RFC 5246 §6.2.3.1/§6.2.3.2): MAC-then-encrypt with HMAC-SHA1
+ *   over seq_num || type || 0x0303 || length || fragment, then
+ *   plaintext || MAC || padding || padding_length padded to a whole 16-byte
+ *   block, and the fragment is IV (16) || AES-CBC ciphertext. Every record
+ *   carries a fresh random IV ("SHOULD be chosen at random, and MUST be
+ *   unpredictable", RFC 5246 §6.2.3.2); the chaining to the previous record's
+ *   last ciphertext block is the TLS 1.0 "CBC residue" that rule removed.
  *
  * EXPLICIT-NONCE POLICY (established from BoringSSL, not preference — the
  * bytes are visible on the wire and fingerprintable): BoringSSL
@@ -49,8 +56,8 @@
  */
 
 import type { CryptoProvider } from "@browsercore/contracts";
-import { Tls12ProtocolVersionError, Tls12RecordOverflowError, TlsDecryptError, TlsError, type HandshakePhase } from "../errors.js";
-import { assertNever } from "../utils.js";
+import { Tls12ProtocolVersionError, Tls12RecordOverflowError, Tls12UnsupportedSuiteError, TlsDecryptError, TlsError, type HandshakePhase } from "../errors.js";
+import { assertNever, constantTimeEqual } from "../utils.js";
 import {
     MAX_PLAINTEXT_FRAGMENT,
     decryptRecord,
@@ -61,6 +68,11 @@ export type { Tls12RecordProtection } from "./record-types.js";
 import {
     TLS12_AEAD_TAG_LENGTH,
     TLS12_AAD_LENGTH,
+    TLS12_CBC_BLOCK_SIZE,
+    TLS12_CBC_IV_LENGTH,
+    TLS12_CBC_MAC_LENGTH,
+    TLS12_CBC_MAX_CIPHERTEXT_LENGTH,
+    TLS12_CBC_MAX_PLAINTEXT_LENGTH,
     TLS12_CHACHA20_IV_LENGTH,
     TLS12_GCM_EXPLICIT_NONCE_LENGTH,
     TLS12_RECORD_VERSION,
@@ -70,19 +82,26 @@ import {
     type Tls12RecordProtectionOptions,
 } from "./record-types.js";
 // The ONE cipher-suite table (suites.ts) is this module's ONLY source for the
-// per-suite AEAD algorithm, key length and fixed-IV length — nothing about a
-// suite is restated here (single-source rule); the union type comes from the
-// same table, and the row interface from tls12/types.ts.
-import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite } from "./suites.js";
-import type { Tls12CipherSuiteInfo } from "./types.js";
+// per-suite record-protection algorithm, key length and IV length — nothing
+// about a suite is restated here (single-source rule); the union types come
+// from the same table, and the row interfaces from tls12/types.ts.
+import { TLS12_SUPPORTED_CIPHER_SUITES, type Tls12AeadCipherSuite, type Tls12CbcCipherSuite } from "./suites.js";
+import type { Tls12CbcCipherSuiteInfo, Tls12CipherSuiteInfo } from "./types.js";
+
+/** One row of the suite table (AEAD or CBC). */
+type Tls12Row = (typeof TLS12_SUPPORTED_CIPHER_SUITES)[number];
 
 /**
- * The AEAD algorithms the table's rows actually name, DERIVED from the table —
- * the dispatch switch and the seal/open helpers parameterise on exactly this
- * union, so a new table row with a new algorithm fails compilation here until
- * it is dispatched (and there is no second hand-written algorithm list).
+ * The AEAD algorithms the table's AEAD rows actually name, DERIVED from the
+ * table — the dispatch switch and the seal/open helpers parameterise on
+ * exactly this union, so a new table row with a new algorithm fails
+ * compilation here until it is dispatched (and there is no second hand-written
+ * algorithm list).
  */
-type Tls12RowAeadAlgorithm = (typeof TLS12_SUPPORTED_CIPHER_SUITES)[number]["aeadAlgorithm"];
+type Tls12RowAeadAlgorithm = Extract<Tls12Row, { readonly kind: "AEAD" }>["aeadAlgorithm"];
+
+/** The CBC ciphers the table's CBC rows actually name, DERIVED from the table. */
+type Tls12RowCbcCipher = Extract<Tls12Row, { readonly kind: "CBC" }>["cipher"];
 
 /** 2^64 — exclusive upper bound of the uint64 sequence-number space (RFC 5246 §6.1). */
 const TLS12_SEQUENCE_MODULUS: bigint = 2n ** 64n;
@@ -114,7 +133,8 @@ function seqToBytes(seq: bigint): Uint8Array {
 }
 
 /**
- * Build the 13-byte AEAD additional-data block shared by all six suites:
+ * Build the 13-byte AEAD additional-data block shared by all eight suites
+ * (the CBC suites use the identical prefix for their HMAC, RFC 5246 §6.2.3.1):
  * seq_num (8, big-endian) || type (1) || version (2, 0x0303) || length (2,
  * big-endian) — RFC 5288 §3 and RFC 7905 §2 use this identical layout, which
  * is NOT the TLS 1.3 "whole record header" AAD (RFC 8446 §5.2).
@@ -174,11 +194,12 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
 /**
  * Enforce the seal-side plaintext cap. RFC 5246 §6.2.1 caps
  * TLSCompressed.fragment at 2^14 + 2048; the brief fixes the stricter 2^14
- * bound, which keeps TLSCiphertext.fragment (plaintext + explicit nonce + tag)
- * inside that envelope for all six suites and matches the existing TLS 1.3
+ * bound, which keeps TLSCiphertext.fragment (plaintext + explicit nonce + tag,
+ * or plaintext + MAC + padding for CBC) inside that envelope for all eight
+ * suites and matches the existing TLS 1.3
  * path's MAX_PLAINTEXT_FRAGMENT in `../record/record.ts`.
  */
-function assertSealablePlaintext(algorithm: Tls12RowAeadAlgorithm, plaintext: Uint8Array): void {
+function assertSealablePlaintext(algorithm: Tls12RowAeadAlgorithm | Tls12RowCbcCipher, plaintext: Uint8Array): void {
     if (plaintext.length > MAX_PLAINTEXT_FRAGMENT) {
         throw new TlsError("TLSCompressed.fragment exceeds the 2^14 seal limit", {
             algorithm,
@@ -293,6 +314,255 @@ function openTls12ChaChaFragment(
 }
 
 /**
+ * A CryptoProvider that carries the three primitives the CBC suites need
+ * (contracts 0.2.12: `aesCbcEncrypt`, `aesCbcDecrypt`, `hmacSha1`). They are
+ * optional on the provider; the factory fails closed with
+ * Tls12UnsupportedSuiteError when one is absent, so a provider that predates
+ * them keeps rejecting the CBC suites.
+ */
+type Tls12CbcCapableProvider = CryptoProvider & {
+    aesCbcEncrypt: NonNullable<CryptoProvider["aesCbcEncrypt"]>;
+    aesCbcDecrypt: NonNullable<CryptoProvider["aesCbcDecrypt"]>;
+    hmacSha1: NonNullable<CryptoProvider["hmacSha1"]>;
+};
+
+/**
+ * HMAC-SHA1 over the RFC 5246 §6.2.3.1 MAC input:
+ * seq_num (8) || type (1) || version (2, 0x0303) || length (2) || fragment.
+ * {@link buildTls12Aad} already encodes the first four fields (the AEAD
+ * suites use the identical layout), so the CBC MAC is that 13-byte prefix
+ * concatenated with the fragment.
+ */
+function tls12CbcMac(
+    hmacSha1: Tls12CbcCapableProvider["hmacSha1"],
+    macKey: Uint8Array,
+    seq: bigint,
+    contentType: ContentType,
+    fragment: Uint8Array,
+): Uint8Array {
+    return hmacSha1(macKey, concatBytes(buildTls12Aad(seq, contentType, fragment.length), fragment));
+}
+
+/**
+ * The trailing padding bytes of one sealed record, BoringSSL's rule
+ * (`aead_tls_seal_scatter`, crypto/cipher/e_tls.cc):
+ * `padding_len = block_size - ((in_len + mac_len) % block_size)` bytes, each
+ * carrying `padding_len - 1`. The last byte is the RFC 5246 §6.2.3.2
+ * padding_length field, so padding_length runs 0..15 and every padding byte
+ * holds that value ("Each uint8 in the padding data vector MUST be filled with
+ * the padding length value"). Content and MAC that end one byte short of a
+ * block therefore get padding_length 0, the minimum the RFC allows; the
+ * record's wire length matches Chrome's that way.
+ */
+function tls12CbcPaddingBytes(contentPlusMacLength: number): number {
+    return TLS12_CBC_BLOCK_SIZE - (contentPlusMacLength % TLS12_CBC_BLOCK_SIZE);
+}
+
+/**
+ * RFC 5246 §6.2.3.2 CBC seal: MAC = HMAC-SHA1(seq_num || type || 0x0303 ||
+ * length || fragment); plaintext = fragment || MAC || padding ||
+ * padding_length; wire fragment = IV (16) || AES-CBC(key, plaintext). The IV
+ * is fresh random material for every record (RFC 5246 §6.2.3.2).
+ */
+function sealTls12CbcFragment(
+    crypto: Tls12CbcCapableProvider,
+    key: Uint8Array,
+    macKey: Uint8Array,
+    algorithm: Tls12RowCbcCipher,
+    seq: bigint,
+    contentType: ContentType,
+    plaintext: Uint8Array,
+): Uint8Array {
+    assertSealablePlaintext(algorithm, plaintext);
+    const mac = tls12CbcMac(crypto.hmacSha1, macKey, seq, contentType, plaintext);
+    const paddingBytes = tls12CbcPaddingBytes(plaintext.length + mac.length);
+    const body = new Uint8Array(plaintext.length + mac.length + paddingBytes);
+    body.set(plaintext, 0);
+    body.set(mac, plaintext.length);
+    // The padding bytes and the padding_length byte all carry padding_length,
+    // which is one less than their count.
+    body.fill(paddingBytes - 1, plaintext.length + mac.length);
+    const iv = crypto.randomBytes(TLS12_CBC_IV_LENGTH);
+    const ciphertext = crypto.aesCbcEncrypt(key, iv, body);
+    return concatBytes(iv, ciphertext);
+}
+
+/**
+ * 0xff when `a >= b`, 0x00 otherwise, computed as arithmetic instead of a
+ * comparison operator so the result can be used as a mask: `a - b` has its
+ * sign bit set exactly when `a < b`.
+ */
+function maskIfNotLessThan(a: number, b: number): number {
+    return ~((a - b) >> 31) & 0xff;
+}
+
+/**
+ * RFC 5246 §6.2.3.2 CBC open. The IV comes from the wire; the ciphertext must
+ * be a whole number of blocks with room for the MAC and padding; every byte of
+ * the declared padding must carry the padding length; the MAC must verify.
+ *
+ * Everything after the size checks reads decrypted bytes, so none of it may
+ * branch on the verdict before the MAC check, index by their value, or repeat
+ * a secret number of times (the Lucky Thirteen family). The padding scan is
+ * BoringSSL's `EVP_tls_cbc_remove_padding` (crypto/cipher/tls_cbc.cc): a fixed
+ * number of positions, masks instead of branches. The MAC check is what a
+ * provider-level HMAC allows of BoringSSL's rule (crypto/cipher/e_tls.cc): both
+ * readings are MAC'd before the verdict is consulted, and only the declared
+ * reading can accept — a failed padding check rejects the record whatever the
+ * other MAC says. What this cannot hide, and BoringSSL does with
+ * `EVP_sha1_final_with_secret_suffix`: the declared reading's HMAC input
+ * length follows the padding byte, so its cost moves in 64-byte steps with it.
+ * EVERY failure throws the same {@link TlsDecryptError} the AEAD open path
+ * throws, and a padding failure carries the same cause text as a MAC failure.
+ */
+function openTls12CbcFragment(
+    crypto: Tls12CbcCapableProvider,
+    key: Uint8Array,
+    macKey: Uint8Array,
+    algorithm: Tls12RowCbcCipher,
+    seq: bigint,
+    contentType: ContentType,
+    fragment: Uint8Array,
+): Uint8Array {
+    const reject = (detail: string): never => {
+        throw new TlsDecryptError(algorithm, {
+            cause: new Error(`TLS 1.2 CBC record rejected: ${detail} (RFC 5246 §6.2.3.2)`),
+        });
+    };
+    // The record length is public, so these checks may branch on it.
+    if (fragment.length < TLS12_CBC_IV_LENGTH + 2 * TLS12_CBC_BLOCK_SIZE) {
+        reject(`fragment ${fragment.length} is shorter than IV + two blocks (${TLS12_CBC_IV_LENGTH + 2 * TLS12_CBC_BLOCK_SIZE})`);
+    }
+    const ciphertextLength = fragment.length - TLS12_CBC_IV_LENGTH;
+    if (ciphertextLength % TLS12_CBC_BLOCK_SIZE !== 0) {
+        reject(`ciphertext length ${ciphertextLength} is not a multiple of the ${TLS12_CBC_BLOCK_SIZE}-byte block`);
+    }
+    // RFC 5246 §6.2.1 caps TLSCiphertext.length — the whole fragment, record IV included.
+    if (fragment.length > TLS12_CBC_MAX_CIPHERTEXT_LENGTH) {
+        reject(`fragment length ${fragment.length} exceeds 2^14 + 2048 (${TLS12_CBC_MAX_CIPHERTEXT_LENGTH})`);
+    }
+    const iv = fragment.subarray(0, TLS12_CBC_IV_LENGTH);
+    const ciphertext = fragment.subarray(TLS12_CBC_IV_LENGTH);
+    // From here on every byte is decrypted, hence secret.
+    const body = crypto.aesCbcDecrypt(key, iv, ciphertext);
+    const declaredPadding = body.at(-1);
+    /* v8 ignore next 3 -- unreachable: the minimum-size check above guarantees body.length >= 32, so .at(-1) is always defined */
+    if (declaredPadding === undefined) {
+        throw new TlsDecryptError(algorithm, {
+            cause: new Error("TLS 1.2 CBC record rejected: empty CBC plaintext (RFC 5246 §6.2.3.2)"),
+        });
+    }
+    const overhead = 1 + TLS12_CBC_MAC_LENGTH; // padding_length byte + MAC
+    // Padding scan. The last declaredPadding + 1 bytes must all equal
+    // declaredPadding, and the padding must leave the MAC intact. Every
+    // position that could be padding is visited whatever the last byte says
+    // ("We can't check just `padding_length+1` bytes because that leaks
+    // decrypted information"), and each position only ANDs a mask.
+    let paddingGood = maskIfNotLessThan(body.length, overhead + declaredPadding);
+    // 256 = the widest padding_length (255) plus the length byte.
+    const positionsToCheck = Math.min(256, body.length);
+    for (let i = 0; i < positionsToCheck; i++) {
+        /* v8 ignore next -- unreachable: i < positionsToCheck <= body.length keeps the index in bounds */
+        const paddingByte = body[body.length - 1 - i] ?? 0;
+        const insidePadding = maskIfNotLessThan(declaredPadding, i);
+        paddingGood &= ~(insidePadding & (declaredPadding ^ paddingByte));
+    }
+    // paddingGood keeps 0xff only if no masked comparison differed.
+    const paddingOk = ((paddingGood & 0xff) + 1) >> 8;
+    // MAC check, BoringSSL's rule (crypto/cipher/e_tls.cc, the CBC open): the
+    // padding verdict decides where the content ends; a failed check reads as
+    // no padding removed (`good & (padding_length + 1)`), the MAC is computed
+    // for that reading too, and the record is then rejected whatever it says
+    // (`good &= padding_ok`). Both readings are therefore MAC'd on every
+    // record and the work never depends on the verdict, so "bad padding" and
+    // "bad MAC" end in the same error after the same computation (POODLE's
+    // padding oracle needs them to differ). The declared reading overruns the
+    // record when the padding is too long; it is clamped so it is still
+    // computed, and the bound in the scan guarantees it is never selected.
+    const declaredContentLength = body.length - overhead - declaredPadding;
+    // 1 when the MAC bytes at `offset` verify over the `offset` bytes before them.
+    const macOk = (offset: number): number => {
+        const received = body.subarray(offset, offset + TLS12_CBC_MAC_LENGTH);
+        return constantTimeEqual(received, tls12CbcMac(crypto.hmacSha1, macKey, seq, contentType, body.subarray(0, offset))) ? 1 : 0;
+    };
+    const macs = {
+        failure: macOk(body.length - TLS12_CBC_MAC_LENGTH), // padding_length byte counted as content
+        declared: macOk(Math.max(0, declaredContentLength)),
+    };
+    if ((paddingOk & macs.declared) !== 1) {
+        reject("MAC mismatch");
+    }
+    const contentLength = declaredContentLength;
+    if (contentLength > TLS12_CBC_MAX_PLAINTEXT_LENGTH) {
+        reject(`plaintext length ${contentLength} exceeds 2^14 (${TLS12_CBC_MAX_PLAINTEXT_LENGTH})`);
+    }
+    return body.subarray(0, contentLength);
+}
+
+/** Type guard: does the provider carry all three CBC primitives? */
+export function providerSupportsTls12Cbc(crypto: CryptoProvider): crypto is Tls12CbcCapableProvider {
+    return crypto.aesCbcEncrypt !== undefined && crypto.aesCbcDecrypt !== undefined && crypto.hmacSha1 !== undefined;
+}
+
+/**
+ * Fail closed unless the provider carries all three CBC primitives. The
+ * TLS 1.2 handshake driver makes the same check at the ServerHello
+ * (`runTls12Handshake`), where a provider without them used to be told the
+ * suite is unsupported; this guard keeps the factory safe for direct callers.
+ */
+function assertCbcPrimitives(suiteRow: Tls12CbcCipherSuiteInfo, crypto: CryptoProvider): Tls12CbcCapableProvider {
+    if (!providerSupportsTls12Cbc(crypto)) {
+        throw new Tls12UnsupportedSuiteError(suiteRow.code);
+    }
+    return crypto;
+}
+
+/** The direction's MAC key, required for a CBC row (validated for length in the factory). */
+function requireCbcMacKey(
+    suite: Tls12CbcCipherSuite,
+    direction: "client" | "server",
+    material: Tls12KeyMaterial["client"],
+): Uint8Array {
+    const macKey = material.macKey;
+    /* v8 ignore next 2 -- unreachable: assertDirectionKeyMaterial rejects a missing (or wrong-length) MAC key above */
+    if (macKey === undefined) {
+        throw new TlsError(`missing ${direction} MAC key for TLS 1.2 CBC suite ${suite}`, { suite, direction });
+    }
+    return macKey;
+}
+
+/**
+ * Assemble the CBC union member. Each seal draws its own random record IV
+ * (RFC 5246 §6.2.3.2); the key-block write IVs are still derived, because the
+ * key block of section 6.3 has those slots, but no record uses them. The open
+ * closures read the IV from the wire, so any peer's IV choice is tolerated.
+ */
+function makeCbcProtection(
+    suite: Tls12CbcCipherSuite,
+    cipher: Tls12RowCbcCipher,
+    keys: Tls12KeyMaterial,
+    crypto: Tls12CbcCapableProvider,
+): Tls12RecordProtection {
+    const clientMacKey = requireCbcMacKey(suite, "client", keys.client);
+    const serverMacKey = requireCbcMacKey(suite, "server", keys.server);
+    return {
+        suite,
+        kind: "cbc",
+        algorithm: cipher,
+        sealClient: (seq, contentType, plaintext) => {
+            return sealTls12CbcFragment(crypto, keys.client.key, clientMacKey, cipher, seq, contentType, plaintext);
+        },
+        openServer: (seq, contentType, fragment) =>
+            openTls12CbcFragment(crypto, keys.server.key, serverMacKey, cipher, seq, contentType, fragment),
+        sealServer: (seq, contentType, plaintext) => {
+            return sealTls12CbcFragment(crypto, keys.server.key, serverMacKey, cipher, seq, contentType, plaintext);
+        },
+        openClient: (seq, contentType, fragment) =>
+            openTls12CbcFragment(crypto, keys.client.key, clientMacKey, cipher, seq, contentType, fragment),
+    };
+}
+
+/**
  * The record limits tls_open_record actually enforces (ssl/tls_record.cc —
  * version-agnostic across TLS 1.2 and 1.3): the ciphertext fragment is capped
  * at SSL3_RT_MAX_ENCRYPTED_LENGTH = 16 704 (SSL3_RT_MAX_PLAIN_LENGTH 16 384 +
@@ -320,9 +590,9 @@ const TLS12_MAX_ENCRYPTED_LENGTH = 16_704 as const;
  * - ciphertext fragment: over SSL3_RT_MAX_ENCRYPTED_LENGTH (2^14 + 2048) is
  *   SSL_R_ENCRYPTED_LENGTH_TOO_LONG + record_overflow (:134-136).
  *
- * CBC suites never negotiate with this client (the six in-scope suites are
- * AEAD per RFC 5288 §3 / RFC 7905 §2), so there is no padding-related
- * plaintext limit and no CBC record splitting to model.
+ * The two CBC suites (RFC 5246 §6.2.3.2) add no separate framing rule here:
+ * their record IV and MAC/padding are inside the fragment, and the CBC
+ * open path enforces its own block-multiple / 2^14 + 2048 ciphertext limits.
  */
 export function assertTls12IncomingRecord(
     phase: HandshakePhase,
@@ -395,13 +665,27 @@ function assertDirectionKeyMaterial(
             actualKeyLength: material.key.length,
         });
     }
-    if (material.fixedIv.length !== suiteRow.fixedIvLength) {
+    // AEAD rows name their implicit-nonce length `fixedIvLength`; CBC rows name
+    // the record-IV length `ivLength` (RFC 5246 §6.2.3.2).
+    const expectedIvLength = suiteRow.kind === "AEAD" ? suiteRow.fixedIvLength : suiteRow.ivLength;
+    if (material.fixedIv.length !== expectedIvLength) {
         throw new TlsError(`invalid ${direction} fixed IV length for TLS 1.2 suite ${suite}`, {
             suite,
             direction,
-            expectedFixedIvLength: suiteRow.fixedIvLength,
+            expectedFixedIvLength: expectedIvLength,
             actualFixedIvLength: material.fixedIv.length,
         });
+    }
+    if (suiteRow.kind === "CBC") {
+        const macKey = material.macKey;
+        if (macKey === undefined || macKey.length !== suiteRow.macKeyLength) {
+            throw new TlsError(`invalid ${direction} MAC key length for TLS 1.2 suite ${suite}`, {
+                suite,
+                direction,
+                expectedMacKeyLength: suiteRow.macKeyLength,
+                actualMacKeyLength: macKey?.length,
+            });
+        }
     }
 }
 
@@ -453,10 +737,9 @@ function makeChaChaProtection(
 }
 
 /**
- * Create a TLS 1.2 AEAD record protector for one negotiated suite, both
- * directions. Fails closed with typed errors on any suite outside the six
- * ECDHE AEAD suites and on any key material whose lengths do not match
- * RFC 5288 §2 / RFC 7905 §2.
+ * Create a TLS 1.2 record protector for one negotiated suite, both directions.
+ * Fails closed with typed errors on any suite outside the eight supported
+ * suites and on any key material whose lengths do not match the row.
  *
  * The suite's full parameter row comes straight from THE table
  * (TLS12_SUPPORTED_CIPHER_SUITES in suites.ts): the table lookup IS the
@@ -467,33 +750,44 @@ function makeChaChaProtection(
 export function createTls12RecordProtection(options: Tls12RecordProtectionOptions): Tls12RecordProtection {
     const { suite, keys, crypto } = options;
     // The table lookup doubles as the membership test: a suite without a row
-    // (TLS 1.3 suites, CBC, RSA-GCM, GREASE) fails closed here, identical to
-    // the former guard-then-lookup pair but with ONE table access.
+    // (TLS 1.3 suites, static-RSA, the other CBC suites, GREASE) fails closed
+    // here, identical to the former guard-then-lookup pair but with ONE table
+    // access.
     const suiteRow = TLS12_SUPPORTED_CIPHER_SUITES.find((candidate) => candidate.name === suite);
     if (suiteRow === undefined) {
-        throw new TlsError(`cipher suite ${suite} is not a TLS 1.2 ECDHE AEAD suite`, { suite });
+        throw new TlsError(`cipher suite ${suite} is not a supported TLS 1.2 suite`, { suite });
     }
-    // `suiteRow.name` is the row's literal name — the same value the typed
-    // Tls12AeadCipherSuite union members hold, used for the protection object
-    // and error details below instead of the broad negotiated `suite` string.
-    const name: Tls12AeadCipherSuite = suiteRow.name;
-    assertDirectionKeyMaterial(name, "client", keys.client, suiteRow);
-    assertDirectionKeyMaterial(name, "server", keys.server, suiteRow);
-    // Extracted so the exhaustive switch narrows the ALGORITHM (a plain
-    // Tls12RowAeadAlgorithm local) rather than the row object itself.
-    const algorithm: Tls12RowAeadAlgorithm = suiteRow.aeadAlgorithm;
-    switch (algorithm) {
-        case "AES-128-GCM":
-        case "AES-256-GCM":
-            return makeGcmProtection(name, algorithm, keys, crypto);
-        case "CHACHA20-POLY1305":
-            return makeChaChaProtection(name, keys, crypto);
+    assertDirectionKeyMaterial(suiteRow.name, "client", keys.client, suiteRow);
+    assertDirectionKeyMaterial(suiteRow.name, "server", keys.server, suiteRow);
+    switch (suiteRow.kind) {
+        case "AEAD": {
+            // Extracted so the exhaustive switch narrows the ALGORITHM (a
+            // plain Tls12RowAeadAlgorithm local) rather than the row object.
+            const algorithm: Tls12RowAeadAlgorithm = suiteRow.aeadAlgorithm;
+            switch (algorithm) {
+                case "AES-128-GCM":
+                case "AES-256-GCM":
+                    return makeGcmProtection(suiteRow.name, algorithm, keys, crypto);
+                case "CHACHA20-POLY1305":
+                    return makeChaChaProtection(suiteRow.name, keys, crypto);
+                default:
+                    // Unreachable by construction: the three cases above cover
+                    // the whole aeadAlgorithm union of the table's AEAD rows.
+                    // Kept per the code-standards exhaustive-switch rule
+                    // (default: assertNever) so a future AEAD algorithm fails
+                    // compilation here instead of silently mis-dispatching.
+                    return assertNever(algorithm);
+            }
+        }
+        case "CBC": {
+            const cbcCrypto = assertCbcPrimitives(suiteRow, crypto);
+            return makeCbcProtection(suiteRow.name, suiteRow.cipher, keys, cbcCrypto);
+        }
         default:
-            // Unreachable by construction: the three cases above cover the
-            // whole aeadAlgorithm union of the table's rows. Kept per the
-            // code-standards exhaustive-switch rule (default: assertNever) so
-            // a future AEAD algorithm fails compilation here instead of
-            // silently mis-dispatching.
-            return assertNever(algorithm);
+            // Unreachable by construction: the two cases cover the whole `kind`
+            // union of the table's rows. Kept per the code-standards
+            // exhaustive-switch rule so a future row kind fails compilation
+            // here instead of falling off the end of the function.
+            return assertNever(suiteRow);
     }
 }

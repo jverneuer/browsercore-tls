@@ -4,10 +4,12 @@
  * The expected parameters below are hard-coded from the RFCs (RFC 5289 §5 for
  * the AES-GCM suite codes, RFC 5288 §3 for the 4-octet AES-GCM fixed IV,
  * RFC 7905 §3 for the ChaCha20-Poly1305 suite codes and its 12-byte fixed IV
- * / 256-bit key, RFC 5246 §5 for the PRF hashes named in the suite names) —
- * independently of the implementation's table — so any wrong entry fails.
- * The suite codes are additionally cross-checked against the package's IANA
- * registry (src/iana/cipher-suites.ts) so the two tables cannot drift.
+ * / 256-bit key, RFC 4492 §6 for the CBC suite codes, RFC 5246 §5 for
+ * the PRF hashes, Appendix C for the HMAC-SHA1 key and MAC lengths and
+ * §6.2.3.2 for the 16-byte CBC record IV) — independently of the implementation's table — so any wrong
+ * entry fails. The suite codes are additionally cross-checked against the
+ * package's IANA registry (src/iana/cipher-suites.ts) so the two tables cannot
+ * drift.
  */
 
 import { describe, expect, it } from "vitest";
@@ -16,7 +18,7 @@ import { Tls12UnsupportedSuiteError } from "../../src/errors.js";
 import { CIPHER_SUITE_CODES } from "../../src/iana/cipher-suites.js";
 
 describe("supported TLS 1.2 suite table", () => {
-    it("contains exactly the six ECDHE AEAD suites", () => {
+    it("contains exactly the eight supported suites (six AEAD + two CBC)", () => {
         expect(TLS12_SUPPORTED_CIPHER_SUITES.map((s) => s.name).sort()).toEqual(
             [
                 "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
@@ -25,8 +27,12 @@ describe("supported TLS 1.2 suite table", () => {
                 "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
                 "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
                 "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+                "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
             ].sort(),
         );
+        expect(TLS12_SUPPORTED_CIPHER_SUITES.filter((s) => s.kind === "AEAD")).toHaveLength(6);
+        expect(TLS12_SUPPORTED_CIPHER_SUITES.filter((s) => s.kind === "CBC")).toHaveLength(2);
     });
 
     it.each([
@@ -36,14 +42,35 @@ describe("supported TLS 1.2 suite table", () => {
         [0xc030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "SHA-384", 32, 4, "AES-256-GCM", "RSA"],
         [0xcca9, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "SHA-256", 32, 12, "CHACHA20-POLY1305", "EC"],
         [0xcca8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "SHA-256", 32, 12, "CHACHA20-POLY1305", "RSA"],
-    ] as const)("entry 0x%s has the RFC-mandated parameters", (code, name, prfHash, keyLength, fixedIvLength, aead, certType) => {
+    ] as const)("AEAD entry 0x%s has the RFC-mandated parameters", (code, name, prfHash, keyLength, fixedIvLength, aead, certType) => {
         const suite = lookupTls12CipherSuite(code);
+        if (suite.kind !== "AEAD") {
+            throw new Error(`0x${code} is not an AEAD table row`);
+        }
         expect(suite.name).toBe(name);
         expect(suite.prfHash).toBe(prfHash);
         expect(suite.keyLength).toBe(keyLength);
         expect(suite.fixedIvLength).toBe(fixedIvLength);
         expect(suite.aeadAlgorithm).toBe(aead);
         expect(suite.certificateKeyType).toBe(certType);
+    });
+
+    it.each([
+        [0xc013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", "AES-128-CBC", 16],
+        [0xc014, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", "AES-256-CBC", 32],
+    ] as const)("CBC entry 0x%s has the RFC-mandated parameters", (code, name, cipher, keyLength) => {
+        const suite = lookupTls12CipherSuite(code);
+        if (suite.kind !== "CBC") {
+            throw new Error(`0x${code} is not a CBC table row`);
+        }
+        expect(suite.name).toBe(name);
+        expect(suite.prfHash).toBe("SHA-256");
+        expect(suite.cipher).toBe(cipher);
+        expect(suite.macAlgorithm).toBe("HMAC-SHA1");
+        expect(suite.macKeyLength).toBe(20);
+        expect(suite.keyLength).toBe(keyLength);
+        expect(suite.ivLength).toBe(16);
+        expect(suite.certificateKeyType).toBe("RSA");
     });
 
     it("every table code agrees with the package IANA registry (no drift)", () => {
@@ -55,7 +82,8 @@ describe("supported TLS 1.2 suite table", () => {
 
 describe("unsupported TLS 1.2 suite lookup", () => {
     it.each([
-        [0xc013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (out of scope CBC suite)"],
+        [0xc027, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 (out of scope CBC suite)"],
+        [0xc028, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 (out of scope CBC suite)"],
         [0x002f, "TLS_RSA_WITH_AES_128_CBC_SHA (out of scope static-RSA suite)"],
         [0x1301, "TLS_AES_128_GCM_SHA256 (a TLS 1.3 code, not a TLS 1.2 suite)"],
         // Neighbours of the supported codes: adjacent unassigned codes must
@@ -73,14 +101,14 @@ describe("unsupported TLS 1.2 suite lookup", () => {
 
     it("the typed error carries the code and a zero-padded message", () => {
         try {
-            lookupTls12CipherSuite(0xc013);
+            lookupTls12CipherSuite(0xc027);
             expect.unreachable("must throw");
         } catch (e) {
             expect(e).toBeInstanceOf(Tls12UnsupportedSuiteError);
             const err = e as Tls12UnsupportedSuiteError;
             expect(err.kind).toBe("Tls12UnsupportedSuiteError");
-            expect(err.code).toBe(0xc013);
-            expect(err.message).toContain("0xc013");
+            expect(err.code).toBe(0xc027);
+            expect(err.message).toContain("0xc027");
         }
     });
 });

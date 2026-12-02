@@ -99,7 +99,7 @@ import {
     CLIENT_HELLO_RECORD_VERSION,
     ContentType,
 } from "./record-layer.js";
-import { isTls12AeadCipherSuite, parseTls12ServerHello, runTls12Handshake, tls12ClientHelloSessionId, type Tls12AeadCipherSuite, type Tls12SessionState } from "../tls12/driver.js";
+import { isTls12SupportedCipherSuite, parseTls12ServerHello, runTls12Handshake, tls12ClientHelloSessionId, type Tls12SessionState, type Tls12SupportedCipherSuite } from "../tls12/driver.js";
 
 /**
  * The slice of connection state the handshake driver reads and mutates.
@@ -234,7 +234,7 @@ export type HandshakeOutcome =
           readonly session: Tls12SessionState;
           readonly peerCertificate: Certificate;
           readonly alpn: string | undefined;
-          readonly cipherSuite: Tls12AeadCipherSuite;
+          readonly cipherSuite: Tls12SupportedCipherSuite;
       };
 
 /**
@@ -486,7 +486,7 @@ export async function runClientHandshake(
     // all — is a TLS 1.2 negotiation; anything selecting 0x0304 continues into
     // the TLS 1.3 flow below.
     const negotiated = parseTls12ServerHello(shMessage.whole.subarray(4), {
-        cipherSuites: profile.cipherSuites.filter(isTls12AeadCipherSuite),
+        cipherSuites: profile.cipherSuites.filter(isTls12SupportedCipherSuite),
         alpnProtocols: profile.alpnProtocols ?? [],
         clientHelloSessionId: tls12ClientHelloSessionId(clientHello),
         sessionOffered: false,

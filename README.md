@@ -752,10 +752,33 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 `runTls12Handshake()` and completes the full RFC 5246 flight through the same
 `connectTls` API:
 
-- The six ECDHE AEAD suites (RFC 5288 §8 / RFC 7905 §4: ECDHE_RSA and
-  ECDHE_ECDSA × AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), the AES-GCM
-  records with the RFC 5288 §3 nonce and the RFC 5246 §6.2.3.3 additional
-  data, ChaCha20-Poly1305 records per RFC 7905 §2.
+- The eight supported suites: the six ECDHE AEAD suites (RFC 5288 §8 /
+  RFC 7905 §4: ECDHE_RSA and ECDHE_ECDSA × AES-128-GCM, AES-256-GCM,
+  ChaCha20-Poly1305) plus the two ECDHE_RSA AES-CBC fallback suites
+  (RFC 4492 §6: 0xC013/0xC014; HMAC-SHA1, RFC 5289 §1). The AES-GCM records carry the RFC 5288 §3
+  nonce and the RFC 5246 §6.2.3.3 additional data, ChaCha20-Poly1305 records
+  follow RFC 7905 §2, and the CBC records use HMAC-SHA1 (RFC 5246 §6.2.3.1)
+  with the RFC 5246 §6.2.3.2 padding and record IV.
+- The CBC suites need three optional provider methods (contracts 0.2.12:
+  `aesCbcEncrypt`, `aesCbcDecrypt`, `hmacSha1`). A provider that does not
+  carry them fails at the ServerHello with `TlsHandshakeError` at phase
+  `server_hello`, before another byte is read or sent — where the
+  unsupported-suite rejection happened before the suites existed. The error
+  maps to the handshake_failure alert, and like every early handshake failure
+  of this client that alert is not written: `sendAlert` drops alerts until a
+  session exists (tracked in #130), so the peer sees the connection close.
+- CBC records are opened by BoringSSL's rules. The padding scan is
+  `EVP_tls_cbc_remove_padding` (crypto/cipher/tls_cbc.cc): a fixed number of
+  positions whatever the padding_length says, masks instead of branches. The
+  MAC check follows the CBC open in crypto/cipher/e_tls.cc as far as a
+  provider-level HMAC allows: both readings are MAC'd before the verdict is
+  consulted, a failed padding check rejects the record whatever the other MAC
+  says, and "bad padding" and "bad MAC" end in the same error after the same
+  computation. What BoringSSL hides further with
+  `EVP_sha1_final_with_secret_suffix` stays visible here: the declared
+  reading's HMAC input length follows the padding byte, so its cost moves in
+  64-byte steps with it. The second HMAC costs about 12–20 µs per record for
+  1–16 KiB under node:crypto.
 - The RFC 5246 §6.3 key block and the RFC 7627 extended master secret (the
   `extended_master_secret` echo switches the derivation).
 - ServerKeyExchange signatures verified against the certificate key with the
@@ -794,7 +817,9 @@ When the ServerHello negotiates TLS 1.2, the handshake driver branches to
 
 Where it stops (tracked in #59): no TLS 1.2 session resumption (session
 tickets are parsed and discarded), no client certificates, no static-RSA /
-DHE / CBC suites, no renegotiation (a post-handshake HelloRequest is answered
+DHE suites and none of the other CBC suites (the ECDHE_ECDSA and ECDH CBC
+suites of RFC 4492 section 6, the AES-CBC-SHA256/384 suites of RFC 5289
+section 3.1 such as 0xC027/0xC028, and the 3DES CBC suites), no renegotiation (a post-handshake HelloRequest is answered
 fatal no_renegotiation, ssl_lib.cc:773-797), no record splitting for CBC.
 
 ## Resumed handshake (PSK + DHE)

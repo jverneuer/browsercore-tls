@@ -43,7 +43,7 @@ export const TLS12_MASTER_SECRET_LENGTH = 48;
  * verify_data length for every TLS 1.2 cipher suite that does not explicitly
  * specify a shorter/longer one — "Any cipher suite which does not explicitly
  * specify verify_data_length has a verify_data_length equal to 12. This
- * includes all existing cipher suites." (RFC 5246 §7.4.9); all six suites in
+ * includes all existing cipher suites." (RFC 5246 §7.4.9); all eight suites in
  * scope are such suites.
  */
 export const TLS12_VERIFY_DATA_LENGTH = 12;
@@ -58,10 +58,11 @@ const EXTENDED_MASTER_SECRET_LABEL = "extended master secret";
 const KEY_EXPANSION_LABEL = "key expansion";
 
 /**
- * MAC-key length for the supported suites: all six are AEAD suites, and with
- * AEAD "No MAC key is used" (RFC 5246 §6.2.3.3) — the authentication is part
- * of the AEAD operation — so the two MAC-key slots of the RFC 5246 §6.3
- * partition are unused: "Unused values are empty" (RFC 5246 §6.3).
+ * MAC-key length for the AEAD rows: with AEAD "No MAC key is used"
+ * (RFC 5246 §6.2.3.3) — the authentication is part of the AEAD operation — so
+ * the two MAC-key slots of the RFC 5246 §6.3 partition are unused: "Unused
+ * values are empty" (RFC 5246 §6.3). The CBC rows carry their own
+ * `macKeyLength` (20 for HMAC-SHA1).
  */
 const AEAD_MAC_KEY_LENGTH = 0;
 
@@ -78,7 +79,7 @@ const AEAD_MAC_KEY_LENGTH = 0;
  *   `PRF(pre_master_secret, "master secret", ClientHello.random + ServerHello.random)[0..47]`.
  *
  * The pre-master secret is whatever the negotiated key exchange produced —
- * for the six ECDHE suites in scope, the raw shared x-coordinate from the
+ * for the ECDHE suites in scope, the raw shared x-coordinate from the
  * ECDH computation (caller-supplied; this layer does no point arithmetic).
  *
  * @throws Tls12KeyDerivationError if the session hash length does not match
@@ -126,17 +127,19 @@ export function deriveTls12MasterSecret(
  * NOTE the reversed random order versus §8.1: the SERVER random comes first
  * here. The block is partitioned, in order, into client_write_MAC_key,
  * server_write_MAC_key, client_write_key, server_write_key, client_write_IV,
- * server_write_IV; for the AEAD suites in scope the two MAC-key slots are
- * empty ("Unused values are empty", RFC 5246 §6.3 — with AEAD "No MAC key is
- * used", RFC 5246 §6.2.3.3). The IV lengths are the implicit-nonce
- * ("fixed IV") lengths: 4 bytes for AES-GCM (RFC 5288 §3) and 12 bytes for
- * ChaCha20-Poly1305 (RFC 7905 §3).
+ * server_write_IV; for the AEAD rows the two MAC-key slots are empty ("Unused
+ * values are empty", RFC 5246 §6.3 — with AEAD "No MAC key is used",
+ * RFC 5246 §6.2.3.3), while the CBC rows carry `macKeyLength` (20) bytes each.
+ * The IV lengths come from the row: the AEAD implicit-nonce ("fixed IV")
+ * lengths — 4 bytes for AES-GCM (RFC 5288 §3) and 12 bytes for
+ * ChaCha20-Poly1305 (RFC 7905 §3) — or the CBC record-IV length (16, the AES
+ * block size, RFC 5246 §6.2.3.2).
  *
  * The six returned fields are DISJOINT subarrays of one underlying key-block
- * buffer (the single PRF output), not copies: safe to hand directly to AEAD
- * encrypt/decrypt, but zeroizing one field would need an explicit copy, and
- * each field's `.buffer` exposes the whole key block — keep that in mind
- * before serializing or wiping.
+ * buffer (the single PRF output), not copies: safe to hand directly to the
+ * record-protection primitives, but zeroizing one field would need an explicit
+ * copy, and each field's `.buffer` exposes the whole key block — keep that in
+ * mind before serializing or wiping.
  *
  * @throws Tls12KeyDerivationError if the master secret is not 48 bytes
  *         (RFC 5246 §8.1 fixes the master secret at bytes [0..47]).
@@ -160,24 +163,29 @@ export function deriveTls12KeyBlock(
     seed.set(serverRandom, 0);
     seed.set(clientRandom, serverRandom.length);
 
+    // Per-row slot lengths: the AEAD rows have no MAC key ("No MAC key is
+    // used", RFC 5246 §6.2.3.3) and name their implicit-nonce length
+    // `fixedIvLength`; the CBC rows carry `macKeyLength` and `ivLength`.
+    const macKeyLength = suite.kind === "AEAD" ? AEAD_MAC_KEY_LENGTH : suite.macKeyLength;
+    const ivLength = suite.kind === "AEAD" ? suite.fixedIvLength : suite.ivLength;
+
     // Total = the six partition slots summed; unused (zero-length) slots
     // contribute nothing. The PRF is asked for exactly this many bytes.
-    const keyBlockLength =
-        2 * AEAD_MAC_KEY_LENGTH + 2 * suite.keyLength + 2 * suite.fixedIvLength;
+    const keyBlockLength = 2 * macKeyLength + 2 * suite.keyLength + 2 * ivLength;
     const keyBlock = tls12Prf(masterSecret, KEY_EXPANSION_LABEL, seed, keyBlockLength, suite.prfHash, provider);
 
-    // Partition offsets in the exact RFC 5246 §6.3 order: the two (empty)
-    // MAC-key slots come first, then client key, server key, client IV,
-    // server IV. Offsets advance by each field's length; the empty MAC fields
+    // Partition offsets in the exact RFC 5246 §6.3 order: the two MAC-key
+    // slots come first, then client key, server key, client IV, server IV.
+    // Offsets advance by each field's length; the empty AEAD MAC fields
     // advance by zero but still pin client-before-server ordering.
-    const serverMacStart = AEAD_MAC_KEY_LENGTH;
-    const clientKeyStart = serverMacStart + AEAD_MAC_KEY_LENGTH;
+    const serverMacStart = macKeyLength;
+    const clientKeyStart = serverMacStart + macKeyLength;
     const serverKeyStart = clientKeyStart + suite.keyLength;
     const clientIvStart = serverKeyStart + suite.keyLength;
-    const serverIvStart = clientIvStart + suite.fixedIvLength;
+    const serverIvStart = clientIvStart + ivLength;
     return {
-        clientWriteMacKey: keyBlock.subarray(0, AEAD_MAC_KEY_LENGTH),
-        serverWriteMacKey: keyBlock.subarray(serverMacStart, serverMacStart + AEAD_MAC_KEY_LENGTH),
+        clientWriteMacKey: keyBlock.subarray(0, macKeyLength),
+        serverWriteMacKey: keyBlock.subarray(serverMacStart, serverMacStart + macKeyLength),
         clientWriteKey: keyBlock.subarray(clientKeyStart, serverKeyStart),
         serverWriteKey: keyBlock.subarray(serverKeyStart, clientIvStart),
         clientWriteIv: keyBlock.subarray(clientIvStart, serverIvStart),

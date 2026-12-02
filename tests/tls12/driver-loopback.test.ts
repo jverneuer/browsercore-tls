@@ -1,10 +1,11 @@
 /**
  * End-to-end TLS 1.2 handshake tests over real loopback TCP (127.0.0.1).
  *
- * The server is node:tls pinned to TLSv1.2 (ECDHE + AES-GCM, RSA and ECDSA
- * certificates from the committed fixture set — no Node trust store: the
- * client validates against the fixtures' own CA). These are HERMETIC tests:
- * loopback only, no external network, deterministic fixtures.
+ * The server is node:tls pinned to TLSv1.2 (ECDHE + AES-GCM and the two CBC
+ * fallback suites, RSA and ECDSA certificates from the committed fixture set —
+ * no Node trust store: the client validates against the fixtures' own CA).
+ * These are HERMETIC tests: loopback only, no external network, deterministic
+ * fixtures.
  *
  * A server that is capable of TLS 1.3 but negotiates TLS 1.2 sets the RFC
  * 8446 §4.1.3 downgrade sentinel in ServerHello.random; node:tls cannot be
@@ -49,6 +50,8 @@ interface LoopbackServer {
     readonly close: () => Promise<void>;
     /** Peer-certificate subject the server saw ("" when the client sent none). */
     readonly seenClientCertSubject: () => string;
+    /** Negotiated suite name the server reports ("" before the handshake). */
+    readonly cipher: () => string;
 }
 
 interface LoopbackServerOptions {
@@ -67,6 +70,7 @@ interface LoopbackServerOptions {
  */
 async function startLoopbackServer(options: LoopbackServerOptions): Promise<LoopbackServer> {
     let clientCertSubject = "";
+    let cipher = "";
     const server: TlsServer = createTlsServer(
         {
             key: readFixture(options.pair, "leaf-key.pem"),
@@ -80,6 +84,7 @@ async function startLoopbackServer(options: LoopbackServerOptions): Promise<Loop
         (socket) => {
             const peer = socket.getPeerCertificate();
             clientCertSubject = peer && "subject" in peer ? JSON.stringify(peer.subject) : "";
+            cipher = socket.getCipher().name;
             socket.on("error", () => {
                 // Client-side aborts (negative tests) close the socket from
                 // under the server — not a test failure by itself.
@@ -105,6 +110,7 @@ async function startLoopbackServer(options: LoopbackServerOptions): Promise<Loop
     return {
         port: address.port,
         seenClientCertSubject: () => clientCertSubject,
+        cipher: () => cipher,
         close: () =>
             new Promise<void>((resolve, reject) => {
                 server.close((error) => (error === undefined ? resolve() : reject(error)));
@@ -357,4 +363,66 @@ describe("TLS 1.2 handshake over loopback TCP (node:tls server, TLSv1.2)", () =>
             await server.close();
         }
     }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// The two CBC fallback suites (tls #54): a server that accepts only the
+// fallback suites (Windows Server 2012 R2 / IIS 8.5) selects 0xC014 for a
+// Chrome-shaped offer. Each test pins the server to ONE suite and checks the
+// negotiated name, three application records each way, and the server's own
+// getCipher() report.
+// ---------------------------------------------------------------------------
+
+describe("TLS 1.2 CBC fallback suites on loopback TLS 1.2 (node:tls server)", () => {
+    const CBC_MATRIX: readonly {
+        readonly suite: ClientHelloConfig["cipherSuites"][number];
+        readonly serverCipher: string;
+    }[] = [
+        { suite: "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", serverCipher: "ECDHE-RSA-AES128-SHA" },
+        { suite: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", serverCipher: "ECDHE-RSA-AES256-SHA" },
+    ];
+
+    for (const entry of CBC_MATRIX) {
+        it(`completes ${entry.suite} and exchanges at least three records each way`, async () => {
+            const server = await startLoopbackServer({
+                pair: RSA_PAIR,
+                ciphers: entry.serverCipher,
+                echoAll: true,
+            });
+            try {
+                const profile = tls12Profile(entry.suite, ["rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384"]);
+                const { transport, connection } = await connectToLoopback(server, profile, RSA_PAIR);
+                expect(connection.state.state).toBe("open");
+                expect(connection.protocolVersion).toEqual(TLS_1_2);
+                expect(connection.cipherSuite).toBe(entry.suite);
+                expect(server.cipher()).toBe(entry.serverCipher);
+
+                // 40 000 bytes spans THREE client records (2^14 + 2^14 + 7 232)
+                // and the server's echo spans three records back — the record
+                // protection must hold across every record boundary.
+                const payload = new Uint8Array(40_000).map((_, i) => i & 0xff);
+                await connection.write(payload);
+                const chunks: Uint8Array[] = [];
+                let received = 0;
+                while (received < payload.length) {
+                    const data = await connection.read();
+                    chunks.push(data.payload);
+                    received += data.payload.length;
+                }
+                expect(chunks.length).toBeGreaterThanOrEqual(3);
+                const combined = new Uint8Array(received);
+                let offset = 0;
+                for (const chunk of chunks) {
+                    combined.set(chunk, offset);
+                    offset += chunk.length;
+                }
+                expect(combined).toEqual(payload);
+
+                await connection.close();
+                await transport.close();
+            } finally {
+                await server.close();
+            }
+        }, 20_000);
+    }
 });

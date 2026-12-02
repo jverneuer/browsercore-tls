@@ -31,7 +31,7 @@ import { fileURLToPath } from "node:url";
 const SIM_ANCHORS: readonly Uint8Array[] = [
     pemToDer(readFileSync(fileURLToPath(new URL("../fixtures/certs/rsa-pss-sha384/ca.pem", import.meta.url)), "utf8")),
 ];
-import type { HashId } from "@browsercore/contracts";
+import type { CryptoProvider, HashId } from "@browsercore/contracts";
 
 const crypto = createTestCryptoProvider();
 
@@ -87,12 +87,15 @@ function makeContext(transport: FakeTransport): HandshakeContext {
 }
 
 /** Build a ServerHello MESSAGE (header + body) the policy module will accept. */
-function serverHelloMessage(serverRandom: Uint8Array, options: { readonly extensions?: readonly { readonly type: number; readonly data: Uint8Array }[] } = {}): Uint8Array {
+function serverHelloMessage(
+    serverRandom: Uint8Array,
+    options: { readonly extensions?: readonly { readonly type: number; readonly data: Uint8Array }[]; readonly cipherSuite?: readonly [number, number] } = {},
+): Uint8Array {
     const body: number[] = [
         0x03, 0x03, // legacy_version
         ...serverRandom,
         0x00, // empty session_id
-        0xc0, 0x2f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        ...(options.cipherSuite ?? [0xc0, 0x2f]), // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 unless a test says otherwise
         0x00, // compression null
     ];
     if (options.extensions !== undefined) {
@@ -235,6 +238,34 @@ describe("TLS 1.2 handshake driver against the independent sim", () => {
         const { outcome, sim } = await drive({ fragmentCertificate: true });
         expect(outcome.kind).toBe("tls12");
         expect(sim.result().clientFinishedVerified).toBe(true);
+    });
+
+    it("a provider without the CBC primitives rejects a CBC ServerHello at once: nothing else is read, nothing else is sent", async () => {
+        const providerWithoutCbc: CryptoProvider = { ...createTestCryptoProvider() };
+        delete providerWithoutCbc.aesCbcEncrypt;
+        delete providerWithoutCbc.aesCbcDecrypt;
+        delete providerWithoutCbc.hmacSha1;
+        const transport = new FakeTransport();
+        // Only the ServerHello is ever queued: the flight stops there.
+        transport.write = async (data: Uint8Array): Promise<void> => {
+            transport.written.push(data);
+            transport.readQueue.push(handshakeToRecord(serverHelloMessage(new Uint8Array(32).fill(0x5a), { cipherSuite: [0xc0, 0x14] })));
+        };
+        const context = makeContext(transport);
+        context.crypto = providerWithoutCbc;
+        const error = await runClientHandshake(
+            context,
+            { ...PROFILE, cipherSuites: ["TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"] },
+            "example.com",
+            SIM_ANCHORS,
+            (groups) => generateKeyShares(groups, providerWithoutCbc),
+            1_800_000_000,
+        ).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(TlsHandshakeError);
+        expect((error as TlsHandshakeError).phase).toBe("server_hello");
+        expect((error as TlsHandshakeError).message).toContain("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA needs the crypto provider's aesCbcEncrypt, aesCbcDecrypt and hmacSha1");
+        // The ClientHello is the only client write: no ClientKeyExchange went out.
+        expect(transport.written).toHaveLength(1);
     });
 
     it("rejects a ServerKeyExchange signed with the wrong key (decrypt_error class)", async () => {

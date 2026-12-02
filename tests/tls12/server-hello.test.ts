@@ -21,10 +21,12 @@ import {
     TlsHandshakeError,
 } from "../../src/errors.js";
 
-/** The full six-suite offer (the profile default for TLS 1.2). */
+/** The full eight-suite offer (the profile default for TLS 1.2). */
 const OFFERED_SUITES = TLS12_SUPPORTED_CIPHER_SUITES.map((suite) => suite.name);
 const ECDHE_RSA_AES128 = TLS12_SUPPORTED_CIPHER_SUITES.find((suite) => suite.code === 0xc02f)!.name;
 const ECDHE_ECDSA_AES128 = TLS12_SUPPORTED_CIPHER_SUITES.find((suite) => suite.code === 0xc02b)!.name;
+const ECDHE_RSA_CBC128 = TLS12_SUPPORTED_CIPHER_SUITES.find((suite) => suite.code === 0xc013)!.name;
+const ECDHE_RSA_CBC256 = TLS12_SUPPORTED_CIPHER_SUITES.find((suite) => suite.code === 0xc014)!.name;
 
 const OFFERED: Tls12ServerHelloOffered = {
     cipherSuites: OFFERED_SUITES,
@@ -256,6 +258,27 @@ describe("parseTls12ServerHello — cipher suite (illegal_parameter)", () => {
         const thrown = parseThrows(buildServerHello({ cipherSuite: 0xc02f }), {
             ...OFFERED,
             cipherSuites: [ECDHE_ECDSA_AES128],
+        });
+        expect(thrown).toBeInstanceOf(Tls12IllegalParameterError);
+        expect((thrown as Tls12IllegalParameterError).message).toContain("was not offered");
+    });
+
+    it.each([
+        [0xc013, ECDHE_RSA_CBC128],
+        [0xc014, ECDHE_RSA_CBC256],
+    ] as const)("accepts the CBC fallback suite 0x%s when it was offered", (code, name) => {
+        const accepted = parseTls12ServerHello(buildServerHello({ cipherSuite: code }), OFFERED);
+        expect(accepted.kind).toBe("tls12");
+        if (accepted.kind !== "tls12") {
+            throw new Error("expected an accepted TLS 1.2 ServerHello");
+        }
+        expect(accepted.cipherSuite).toBe(name);
+    });
+
+    it("rejects a CBC suite this client did NOT offer", () => {
+        const thrown = parseThrows(buildServerHello({ cipherSuite: 0xc014 }), {
+            ...OFFERED,
+            cipherSuites: [ECDHE_RSA_CBC128],
         });
         expect(thrown).toBeInstanceOf(Tls12IllegalParameterError);
         expect((thrown as Tls12IllegalParameterError).message).toContain("was not offered");

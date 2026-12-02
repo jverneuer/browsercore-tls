@@ -235,8 +235,9 @@ function ecdhCurveToNode(curve: EcdhCurve): string {
 /**
  * Create a COMPLETE `CryptoProvider` backed by `node:crypto`.
  *
- * TLS uses crypto for AEAD encryption (AES-GCM/CCM, ChaCha20-Poly1305), HKDF
- * key derivation, X25519 key exchange, ECDH, hashing (SHA-256/384), HMAC, and
+ * TLS uses crypto for AEAD encryption (AES-GCM/CCM, ChaCha20-Poly1305), CBC
+ * encryption (AES-128/256-CBC for the TLS 1.2 fallback suites), HMAC-SHA1,
+ * HKDF key derivation, X25519 key exchange, ECDH, hashing (SHA-256/384), and
  * signature verification — so every method is implemented, not stubbed. This
  * mirrors the production `NodeCryptoProvider` that was extracted to browsersmith.
  *
@@ -413,6 +414,35 @@ export function createTestCryptoProvider(
             result.set(out, 0);
             result.set(final, out.length);
             return result;
+        },
+        // TLS 1.2 CBC record protection (RFC 5246 §6.2.3.2): raw AES-CBC with
+        // NO padding of its own — TLS pads the plaintext before calling (the
+        // contracts 0.2.12 optional primitives). `setAutoPadding(false)` is
+        // load-bearing: node:crypto's PKCS#7 would add a second padding layer.
+        aesCbcEncrypt(key: Uint8Array, iv: Uint8Array, plaintext: Uint8Array): Uint8Array {
+            const algorithm = key.length === 16 ? "aes-128-cbc" : "aes-256-cbc";
+            const cipher = createCipheriv(algorithm, key, iv);
+            cipher.setAutoPadding(false);
+            const out = new Uint8Array(cipher.update(plaintext));
+            const final = new Uint8Array(cipher.final());
+            const result = new Uint8Array(out.length + final.length);
+            result.set(out, 0);
+            result.set(final, out.length);
+            return result;
+        },
+        aesCbcDecrypt(key: Uint8Array, iv: Uint8Array, ciphertext: Uint8Array): Uint8Array {
+            const algorithm = key.length === 16 ? "aes-128-cbc" : "aes-256-cbc";
+            const decipher = createDecipheriv(algorithm, key, iv);
+            decipher.setAutoPadding(false);
+            const out = new Uint8Array(decipher.update(ciphertext));
+            const final = new Uint8Array(decipher.final());
+            const result = new Uint8Array(out.length + final.length);
+            result.set(out, 0);
+            result.set(final, out.length);
+            return result;
+        },
+        hmacSha1(key: Uint8Array, data: Uint8Array): Uint8Array {
+            return new Uint8Array(createHmac("sha1", key).update(data).digest());
         },
     };
 }
