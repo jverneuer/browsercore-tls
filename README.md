@@ -795,6 +795,19 @@ record is not encrypted, so it consumes no AEAD sequence number and leaves
 `tests/tls13-compat-ccs.test.ts` case (e) completes the handshake and echoes
 data, which would fail if the record consumed a sequence number.
 
+The same §5 rule governs the reverse direction: a compatibility-mode server
+sends its own dummy `change_cipher_spec` immediately after its first handshake
+message (bing.com sends `HelloRetryRequest + ChangeCipherSpec` in one flight,
+Appendix D.4), and this client drops it wherever it appears — in the plaintext
+ServerHello/HelloRetryRequest reads and, detected by outer content type before
+any deprotection attempt, in the encrypted-flight and post-handshake readers —
+without feeding it to the reassembler or consuming an AEAD sequence number. A
+CCS whose body is not exactly the single byte `01` (wrong value or wrong
+length) aborts with fatal `unexpected_message` (10), never `handshake_failure`.
+The enforcing tests are `tests/tls13-server-ccs.test.ts` (the bing.com wire
+shape and the alert bytes) together with `tests/ccs-filter.test.ts` and
+`tests/handshake-reassembly.test.ts`.
+
 ### TLS 1.3 ServerHello alerts
 
 A rejected TLS 1.3 ServerHello is the typed `Tls13ServerHelloError` carrying

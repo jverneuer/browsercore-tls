@@ -219,9 +219,53 @@ export async function readRawRecord(
 }
 
 /**
+ * Classify an incoming record as the middlebox-compatibility
+ * ChangeCipherSpec (RFC 8446 §5 third paragraph / Appendix D.4).
+ *
+ * Returns true ONLY for an unencrypted CCS whose body is exactly the single
+ * byte `0x01` — the dummy record a compatibility-mode peer sends, which the
+ * receiver MUST drop "without further processing". The check runs BEFORE any
+ * deprotection attempt (§5: "it is necessary to detect this condition prior to
+ * attempting to deprotect the record"), so a dropped record consumes no AEAD
+ * sequence number and never reaches the reassembler/transcript.
+ *
+ * Any other CCS value or length aborts with fatal `unexpected_message` (10):
+ * §5 — "An implementation which receives any other change_cipher_spec value …
+ * MUST abort the handshake with an 'unexpected_message' alert." A non-CCS
+ * record returns false so the caller keeps its existing framing checks.
+ *
+ * @param phase  Handshake phase for error attribution (timeout reporting).
+ * @throws TlsHandshakeFramingError carrying {@link AlertDescription.UNEXPECTED_MESSAGE}.
+ */
+export function dropCompatibilityChangeCipherSpec(
+    type: ContentType,
+    fragment: Uint8Array,
+    phase: HandshakePhase,
+): boolean {
+    if (type !== ContentType.CHANGE_CIPHER_SPEC) {
+        return false;
+    }
+    if (fragment.length === 1 && fragment[0] === 0x01) {
+        return true;
+    }
+    const hex = Array.from(fragment, (byte) => byte.toString(16).padStart(2, "0")).join(" ");
+    throw new TlsHandshakeFramingError(
+        phase,
+        AlertDescription.UNEXPECTED_MESSAGE,
+        `invalid change_cipher_spec record: RFC 8446 §5 allows only the single byte 0x01 ` +
+            `(got ${fragment.length} byte(s): ${hex === "" ? "empty" : hex}) — aborting with unexpected_message`,
+    );
+}
+
+/**
  * Read and decrypt one record, returning its inner content type and content.
  * TLS 1.3 wraps encrypted handshake messages in records whose outer type is
  * application_data; the real type is the last non-zero byte of the plaintext.
+ *
+ * A compatibility ChangeCipherSpec may arrive at a point where protected
+ * records are expected (RFC 8446 §5); it is detected by outer content type
+ * BEFORE deprotection, dropped, and the next record is read — so the AEAD
+ * sequence number is consumed only by the real record that follows.
  */
 export async function readEncryptedRecord(
     readBuffer: Uint8Array,
@@ -232,24 +276,36 @@ export async function readEncryptedRecord(
     provider: CryptoProvider,
     onDebug?: (msg: string) => void,
 ): Promise<{ innerType: ContentType; content: Uint8Array; readBuffer: Uint8Array }> {
-    const header = await readHeaderBytes(readBuffer, transport, onDebug);
-    const record = await readRawRecord(header.readBuffer, transport, header, onDebug);
-    if (record.type !== ContentType.APPLICATION_DATA) {
-        // A protected TLS 1.3 record must carry the outer type application_data;
-        // BoringSSL rejects any other outer type with decode_error
-        // (ssl/tls_record.cc:212-218).
-        throw new TlsHandshakeFramingError(
-            "application",
-            AlertDescription.DECODE_ERROR,
-            `expected encrypted APPLICATION_DATA record, got ${record.type}`,
-        );
+    let buffer = readBuffer;
+    for (;;) {
+        // Sequential by necessity: each iteration consumes a prefix of the
+        // buffer, and a dropped CCS leaves the rest for the next record.
+        // eslint-disable-next-line no-await-in-loop
+        const header = await readHeaderBytes(buffer, transport, onDebug);
+        // eslint-disable-next-line no-await-in-loop
+        const record = await readRawRecord(header.readBuffer, transport, header, onDebug);
+        if (dropCompatibilityChangeCipherSpec(record.type, record.fragment, "application")) {
+            onDebug?.("CCS record detected (middlebox compatibility) — dropping before deprotection, AEAD seq not advanced");
+            buffer = record.readBuffer;
+            continue;
+        }
+        if (record.type !== ContentType.APPLICATION_DATA) {
+            // A protected TLS 1.3 record must carry the outer type application_data;
+            // BoringSSL rejects any other outer type with decode_error
+            // (ssl/tls_record.cc:212-218).
+            throw new TlsHandshakeFramingError(
+                "application",
+                AlertDescription.DECODE_ERROR,
+                `expected encrypted APPLICATION_DATA record, got ${record.type}`,
+            );
+        }
+        const nonce = xorNonce(traffic.iv, seq);
+        onDebug?.(`AEAD decrypt: algorithm=${aead}, seq=${seq}, ciphertext_len=${record.fragment.length}`);
+        const plaintext = decryptRecord(record.fragment, traffic.key, nonce, header.raw, aead, provider);
+        onDebug?.(`AEAD decrypt: success, plaintext_len=${plaintext.length}`);
+        const { innerType, content } = stripInnerContentType(plaintext, "application");
+        return { innerType, content, readBuffer: record.readBuffer };
     }
-    const nonce = xorNonce(traffic.iv, seq);
-    onDebug?.(`AEAD decrypt: algorithm=${aead}, seq=${seq}, ciphertext_len=${record.fragment.length}`);
-    const plaintext = decryptRecord(record.fragment, traffic.key, nonce, header.raw, aead, provider);
-    onDebug?.(`AEAD decrypt: success, plaintext_len=${plaintext.length}`);
-    const { innerType, content } = stripInnerContentType(plaintext, "application");
-    return { innerType, content, readBuffer: record.readBuffer };
 }
 
 /**

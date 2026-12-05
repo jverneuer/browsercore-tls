@@ -27,7 +27,7 @@ export type { Certificate, ParsedCertificate };
 import { validateHostnameChrome } from "../certificates/hostname.js";
 import { resolveCertificatePolicy, type ResolvedCertificatePolicy } from "../certificates/certificate-policy.js";
 import { certificateVerifySchemeAcceptable, transcriptHash } from "./key-exchange.js";
-import { concat, readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, stripInnerContentType, xorNonce } from "./record-layer.js";
+import { concat, dropCompatibilityChangeCipherSpec, readHeaderBytes as readHeaderBytesFromRecord, readRawRecord as readRawRecordFromRecord, stripInnerContentType, xorNonce } from "./record-layer.js";
 
 /** Extract the negotiated certificate-compression algorithm (RFC 8879) from EncryptedExtensions, if any. */
 export function parseCertCompressionFromEncryptedExtensions(body: Uint8Array): number | undefined {
@@ -1077,9 +1077,10 @@ export interface EncryptedHandshakeMessage {
  * — decrypting each with its own AEAD sequence number, stripping the inner
  * content type, and feeding the content to {@link reassembly} — until at least
  * one complete message emerges; the trailing partial message (if any) stays in
- * the reassembly buffer for the next call. CCS records (middlebox
- * compatibility) are skipped at any point in the loop without advancing the
- * sequence number.
+ * the reassembly buffer for the next call. A middlebox-compatibility CCS record
+ * (body exactly 0x01, RFC 8446 §5) is dropped at any point in the loop before
+ * deprotection, without advancing the sequence number; a malformed CCS aborts
+ * with `unexpected_message` (10).
  *
  * @param readBuffer  Transport bytes not yet consumed by the record framer.
  * @param seq         AEAD sequence number of the NEXT encrypted record.
@@ -1107,19 +1108,20 @@ export async function readEncryptedHandshakeMessage(
     // one AEAD sequence number, and the loop continues only while a fragmented
     // handshake message is still incomplete (RFC 8446 §5.1).
     for (;;) {
-        // RFC 8446 §5: a TLS 1.3 server may send change_cipher_spec records
-        // (content type 20) anywhere in the handshake for middlebox
-        // compatibility. Clients MUST silently ignore them. CCS records are
-        // unencrypted, so they do NOT advance the AEAD sequence number — only
-        // the real encrypted record that follows consumes `nextSeq`.
+        // RFC 8446 §5: a TLS 1.3 server may send the dummy compatibility
+        // change_cipher_spec record (body exactly 0x01) anywhere in the
+        // handshake; the check runs BEFORE deprotection, and a dropped record
+        // does NOT advance the AEAD sequence number — only the real encrypted
+        // record that follows consumes `nextSeq`. A malformed CCS aborts with
+        // unexpected_message (dropCompatibilityChangeCipherSpec).
         // Sequential reads: each consumes a prefix of the buffer and returns
         // the remainder, so the next read must wait for it.
         // eslint-disable-next-line no-await-in-loop
         let header = await readHeaderBytesFromRecord(buffer, transport, onDebug, phase);
         // eslint-disable-next-line no-await-in-loop
         let record = await readRawRecordFromRecord(header.readBuffer, transport, header, onDebug);
-        while (record.type === ContentType.CHANGE_CIPHER_SPEC) {
-            onDebug?.(`CCS record detected (middlebox compatibility) — skipping, seq not advanced`);
+        while (dropCompatibilityChangeCipherSpec(record.type, record.fragment, phase)) {
+            onDebug?.(`CCS record detected (middlebox compatibility) — dropping, seq not advanced`);
             // Every skipped CCS counts against the same budget as zero-length
             // handshake records (BoringSSL's shared empty_record_count,
             // ssl/tls_record.cc:151-164) — without this bound each CCS record
