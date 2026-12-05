@@ -12,7 +12,9 @@
  *   2. Parse the HRR extensions — `key_share` carries only `selected_group`
  *      (2 bytes, no key-exchange data), and `cookie` is an opaque anti-DoS blob.
  *   3. Generate a fresh key share for `selected_group`.
- *   4. Rebuild the ClientHello with the new key share and the echoed cookie.
+ *   4. Derive ClientHello_2 from ClientHello_1's bytes, changing only the
+ *      key_share (single entry for the indicated group), the echoed cookie,
+ *      and dropping early_data (RFC 8446 §4.1.2).
  *   5. Read the *real* ServerHello that follows.
  *
  * The transcript hash after HRR is:

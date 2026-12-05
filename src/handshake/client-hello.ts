@@ -393,6 +393,235 @@ export function buildClientHello(
 }
 
 /**
+ * One extension of a serialized ClientHello, split WITHOUT type validation.
+ *
+ * Deliberately NOT {@link parseExtensions}: profiles may carry opaque
+ * extensions whose 16-bit type is outside the known set (BoringSSL's
+ * provisional `trust_anchors`, 0xca34, is one), and ClientHello_2 must carry
+ * those bytes over verbatim. Only the wire framing (type/length/data) is read.
+ */
+interface RawClientHelloExtension {
+    readonly type: number;
+    readonly data: Uint8Array;
+}
+
+/** The pieces of ClientHello_1 {@link deriveClientHelloAfterHelloRetryRequest} reuses. */
+interface SplitClientHello {
+    /**
+     * Bytes from the 4-byte handshake header through the compression methods —
+     * everything before the 2-byte extensions-length field, copied verbatim.
+     */
+    readonly prefix: Uint8Array;
+    /** Extensions in wire order. */
+    readonly extensions: readonly RawClientHelloExtension[];
+}
+
+/**
+ * Split a serialized ClientHello into its carried-over prefix and raw
+ * extensions (see {@link RawClientHelloExtension}). Throws a typed
+ * `client_hello` error on truncation or a length that disagrees with the
+ * message; the driver only ever feeds it bytes this module built, so these
+ * guards exist for direct callers and tests.
+ */
+function malformedClientHelloForRetry(detail: string): TlsHandshakeError {
+    return new TlsHandshakeError("client_hello", {
+        cause: new Error(`cannot derive ClientHello_2 from a malformed ClientHello: ${detail}`),
+    });
+}
+
+function splitClientHelloForRetry(clientHello: Uint8Array): SplitClientHello {
+    if (clientHello.length < 4) {
+        throw malformedClientHelloForRetry(`message shorter than a handshake header (${clientHello.length} bytes)`);
+    }
+    // The length guard above proves bytes 0..3 exist, so the reads need no
+    // undefined fallback (a `?? 0` here would be an unreachable branch).
+    const type = clientHello[0] as number;
+    if (type !== HandshakeType.CLIENT_HELLO) {
+        throw malformedClientHelloForRetry(`handshake type 0x${type.toString(16)} is not client_hello`);
+    }
+    const declaredLength = ((clientHello[1] as number) << 16) | ((clientHello[2] as number) << 8) | (clientHello[3] as number);
+    if (declaredLength !== clientHello.length - 4) {
+        throw malformedClientHelloForRetry(
+            `handshake length ${declaredLength} does not match the ${clientHello.length - 4}-byte body`,
+        );
+    }
+
+    const byteAt = (offset: number): number => {
+        const value = clientHello[offset];
+        if (value === undefined) {
+            throw malformedClientHelloForRetry(`body truncated at offset ${offset}`);
+        }
+        return value;
+    };
+
+    // legacy_version(2) + random(32)
+    let o = 4 + 2 + 32;
+    const sessionIdLength = byteAt(o);
+    o += 1 + sessionIdLength;
+    const cipherSuitesLength = (byteAt(o) << 8) | byteAt(o + 1);
+    o += 2 + cipherSuitesLength;
+    const compressionMethodsLength = byteAt(o);
+    o += 1 + compressionMethodsLength;
+    const extensionsLengthOffset = o;
+    const extensionsLength = (byteAt(o) << 8) | byteAt(o + 1);
+    o += 2;
+    if (o + extensionsLength > clientHello.length) {
+        throw malformedClientHelloForRetry(
+            `extensions length ${extensionsLength} exceeds the ${clientHello.length - o} bytes that follow`,
+        );
+    }
+    const end = o + extensionsLength;
+    const extensions: RawClientHelloExtension[] = [];
+    while (o < end) {
+        if (o + 4 > end) {
+            throw malformedClientHelloForRetry(`extension header truncated at offset ${o}`);
+        }
+        const extType = (byteAt(o) << 8) | byteAt(o + 1);
+        const dataLength = (byteAt(o + 2) << 8) | byteAt(o + 3);
+        o += 4;
+        if (o + dataLength > end) {
+            throw malformedClientHelloForRetry(`extension type 0x${extType.toString(16)} data truncated at offset ${o}`);
+        }
+        extensions.push({ type: extType, data: clientHello.subarray(o, o + dataLength) });
+        o += dataLength;
+    }
+    return { prefix: clientHello.subarray(0, extensionsLengthOffset), extensions };
+}
+
+/**
+ * Where `buildClientHello` would place the HRR cookie among the carried-over
+ * extensions: after every profile-ordered extension and BEFORE the tail the
+ * builder appends itself (the appended PADDING, the trailing GREASE extension,
+ * and the pre_shared_key, which RFC 8446 §4.2.11 requires to stay last).
+ *
+ * The tail items are recognised structurally: PSK by its type; the trailing
+ * GREASE by a GREASE type whose body is the single 0x00 byte the builder
+ * emits; PADDING by its type. An in-order PADDING at the very end of a profile
+ * is indistinguishable from an appended one, so it is skipped too — the cookie
+ * still lands after the profile's other extensions, which is what the wire
+ * contract (cookie present, PSK last) requires.
+ */
+function cookieInsertionIndex(extensions: readonly RawClientHelloExtension[]): number {
+    let index = extensions.length;
+    const last = extensions[index - 1];
+    if (last !== undefined && last.type === ExtensionType.PRE_SHARED_KEY) {
+        index--;
+    }
+    const trailingGrease = extensions[index - 1];
+    if (trailingGrease !== undefined && isGreaseValue(trailingGrease.type) && trailingGrease.data.length === 1) {
+        index--;
+    }
+    const appendedPadding = extensions[index - 1];
+    if (appendedPadding !== undefined && appendedPadding.type === ExtensionType.PADDING) {
+        index--;
+    }
+    return index;
+}
+
+/**
+ * Derive the second ClientHello of a HelloRetryRequest from the first one's
+ * ENCODED BYTES (RFC 8446 §4.1.2).
+ *
+ * The RFC is literal: "the client MUST send the same ClientHello without
+ * modification, except as follows: … replacing the list of shares with a list
+ * containing a single KeyShareEntry from the indicated group … Removing the
+ * early_data extension … Including a cookie extension if one was provided".
+ * Rebuilding with fresh randomness (the pre-0.6.8 behaviour) regenerates the
+ * `legacy_session_id`, every GREASE slot and the ECH GREASE payload, which
+ * real servers reject — Chrome 158's captured CH2 is byte-identical to its
+ * CH1 except the key_share body.
+ *
+ * Carried over unchanged: handshake random, session id, cipher suites,
+ * compression methods, and every extension except key_share/early_data/cookie
+ * — including all GREASE values, extension order and lengths, the ECH GREASE
+ * bytes, ALPS/SCT/EMS, and any opaque profile extension. The 4-byte handshake
+ * header and both length prefixes are re-encoded for the new size; the record
+ * header is the caller's (`writeRecord`), unchanged.
+ *
+ * @param firstClientHello   The exact ClientHello_1 handshake message sent.
+ * @param selectedGroup      The group named by the HRR key_share. When
+ *                           undefined (a nonconformant HRR that omitted it),
+ *                           the original share list is kept.
+ * @param keyPairs           The fresh pair(s) for `selectedGroup`
+ *                           (`generateKeyShares([selectedGroup])`); exactly
+ *                           one KeyShareEntry is emitted — no GREASE entry.
+ * @param cookie             The HRR cookie to echo, if one was provided.
+ * @param dropPreSharedKey   Remove the carried `pre_shared_key` extension.
+ *                           The driver sets this when the HRR selected a
+ *                           cipher whose PRF hash differs from the ticket's:
+ *                           the binder could never verify, so the offer must
+ *                           not stay on the wire (bssl:extensions.cc
+ *                           `should_offer_psk`). Without this the stale CH1
+ *                           binder would draw a fatal `decrypt_error`.
+ */
+export function deriveClientHelloAfterHelloRetryRequest(
+    firstClientHello: Uint8Array,
+    selectedGroup: NamedGroup | undefined,
+    keyPairs: readonly KeyPair[],
+    cookie?: Uint8Array,
+    dropPreSharedKey = false,
+): Uint8Array {
+    const { prefix, extensions } = splitClientHelloForRetry(firstClientHello);
+
+    const carried: RawClientHelloExtension[] = [];
+    for (const extension of extensions) {
+        // RFC 8446 §4.1.2: remove early_data from the retry ClientHello. This
+        // client offers none today; the branch keeps the rule explicit.
+        if (extension.type === ExtensionType.EARLY_DATA) {
+            continue;
+        }
+        if (extension.type === ExtensionType.PRE_SHARED_KEY && dropPreSharedKey) {
+            continue;
+        }
+        if (extension.type === ExtensionType.KEY_SHARE && selectedGroup !== undefined) {
+            const pair = keyPairs[0];
+            if (pair === undefined) {
+                throw new TlsHandshakeError("client_hello", {
+                    cause: new Error("no key share was generated for the HelloRetryRequest-selected group"),
+                });
+            }
+            // Single KeyShareEntry for the indicated group — no GREASE entry.
+            carried.push({ type: extension.type, data: encodeKeyShareClient([pair]) });
+            continue;
+        }
+        carried.push(extension);
+    }
+
+    // RFC 8446 §4.2.2: echo the cookie when the HRR carried one. Zero-length
+    // cookies are ignored, matching buildClientHello's own guard.
+    if (cookie !== undefined && cookie.length > 0) {
+        carried.splice(cookieInsertionIndex(carried), 0, {
+            type: ExtensionType.COOKIE,
+            data: encodeCookie(cookie),
+        });
+    }
+
+    const wrapped = carried.map((extension) => wrapExtension(extension.type, extension.data));
+    let extensionsTotal = 0;
+    for (const part of wrapped) {
+        extensionsTotal += part.length;
+    }
+    const extensionBlock = new Uint8Array(2 + extensionsTotal);
+    extensionBlock[0] = (extensionsTotal >> 8) & 0xff;
+    extensionBlock[1] = extensionsTotal & 0xff;
+    let offset = 2;
+    for (const part of wrapped) {
+        extensionBlock.set(part, offset);
+        offset += part.length;
+    }
+
+    const bodyLength = prefix.length - 4 + extensionBlock.length;
+    const message = new Uint8Array(4 + bodyLength);
+    message[0] = HandshakeType.CLIENT_HELLO;
+    message[1] = (bodyLength >> 16) & 0xff;
+    message[2] = (bodyLength >> 8) & 0xff;
+    message[3] = bodyLength & 0xff;
+    message.set(prefix.subarray(4), 4);
+    message.set(extensionBlock, prefix.length);
+    return message;
+}
+
+/**
  * Validate {@link ClientHelloConfig.opaqueExtensions} and return them as a
  * type → body map for the emission loop.
  *
@@ -867,7 +1096,7 @@ function encodeSupportedVersionsClient(versions: readonly ProtocolVersion[], gre
 
 function encodeKeyShareClient(
     keyPairs: readonly KeyPair[],
-    greaseGroup: number | undefined,
+    greaseGroup?: number,
 ): Uint8Array {
     // Emit ALL offered key pairs — including post-quantum hybrid groups like
     // X25519MLKEM768 (0x11ec). They must appear in the key_share extension for

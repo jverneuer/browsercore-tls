@@ -41,6 +41,7 @@ import type { ClientHelloConfig, KeyPair, PskIdentity, SignatureScheme } from ".
 import {
     advanceHandshake,
     buildClientHello,
+    deriveClientHelloAfterHelloRetryRequest,
     parseServerHello,
     recordServerHello,
     HandshakeType,
@@ -67,7 +68,10 @@ import {
     acceptServerHelloPsk,
     buildOfferedClientHello,
     buildPskIdentity,
+    computePskBinder,
     mayOfferTicket,
+    patchPskBinder,
+    truncateClientHelloForBinder,
 } from "../session/index.js";
 
 // Import from the individual submodules (not the ./index.js barrel) to avoid a
@@ -670,15 +674,33 @@ export async function runClientHandshake(
         // (bssl:extensions.cc `should_offer_psk`, "skip offering the session
         // if the selected cipher in HelloRetryRequest does not match").
         const rewrittenTranscript = [ch1MessageHash, shMessage.whole];
+        const offeredPsk = offering !== undefined;
         if (offering !== undefined && offering.identity.hash !== ctx.hash) {
             ctx.onDebug?.("phase: server_hello — dropping the PSK offer: HRR selected a different PRF hash");
             offering = undefined;
         }
-        const clientHello2 = offering === undefined
-            ? (hrr.cookie === undefined
-                ? buildClientHello(profile, effectiveKeyPairs, greaseRandom, ctx.crypto)
-                : buildClientHello(profile, effectiveKeyPairs, greaseRandom, ctx.crypto, hrr.cookie))
-            : buildOfferedClientHello(ctx.crypto, profile, effectiveKeyPairs, greaseRandom, offering.identity, offering.psk, hrr.cookie, rewrittenTranscript);
+        // RFC 8446 §4.1.2: ClientHello_2 MUST be ClientHello_1 "without
+        // modification" except key_share (a single entry for the indicated
+        // group), the echoed cookie, and the removed early_data. Deriving from
+        // the bytes actually sent keeps the legacy_session_id, every GREASE
+        // value, the ECH GREASE payload, extension order/lengths, ALPS/SCT/EMS
+        // and the opaque profile extensions byte-identical — Chrome 158's CH2
+        // is identical to its CH1 except the key_share body (tls#145).
+        let clientHello2 = deriveClientHelloAfterHelloRetryRequest(
+            clientHello,
+            hrr.selectedGroup,
+            effectiveKeyPairs,
+            hrr.cookie,
+            offeredPsk && offering === undefined,
+        );
+        if (offering !== undefined) {
+            // The retained PSK identity rides along unchanged; only its binder
+            // moves, because it commits to the (now different) truncated
+            // ClientHello_2 over the message_hash-rewritten transcript.
+            const truncated = truncateClientHelloForBinder(clientHello2, offering.identity.hash);
+            const binder = computePskBinder(offering.psk, offering.identity.hash, ctx.crypto, rewrittenTranscript, truncated);
+            clientHello2 = patchPskBinder(clientHello2, binder);
+        }
         ctx.transcript.push(clientHello2);
         await writeRecord(ctx.transport, ContentType.HANDSHAKE, clientHello2);
         ctx.clientHelloSent = true;
