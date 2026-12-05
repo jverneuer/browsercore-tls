@@ -795,6 +795,30 @@ record is not encrypted, so it consumes no AEAD sequence number and leaves
 `tests/tls13-compat-ccs.test.ts` case (e) completes the handshake and echoes
 data, which would fail if the record consumed a sequence number.
 
+The second ClientHello is derived, not rebuilt. RFC 8446 §4.1.2 requires that
+after a HelloRetryRequest "the client MUST send the same ClientHello without
+modification, except as follows": replace `key_share` with a single
+KeyShareEntry for the indicated group, include the `cookie` extension if one
+was provided, and remove `early_data`. Rebuilding with fresh randomness (the
+pre-0.6.8 behaviour) regenerated the `legacy_session_id`, every GREASE value
+and the ECH GREASE payload, which real servers reject — Chrome 158's captured
+ClientHello_2 is byte-identical to its first except the `key_share` body
+(tls#145). `runClientHandshake` therefore keeps the first ClientHello's
+encoded bytes and calls `deriveClientHelloAfterHelloRetryRequest`
+(`src/handshake/client-hello.ts`), which carries the session id, cipher
+suites, compression methods, all GREASE values, the ECH GREASE bytes,
+extension order and lengths, ALPS/SCT/EMS and any opaque profile extension
+over unchanged, re-encodes the handshake header/lengths, and leaves the PSK
+identity in place (only its binder moves, being recomputed over the
+message_hash-rewritten transcript); when the HRR-selected cipher's PRF hash no
+longer matches the ticket's, the offer is dropped and the carried
+`pre_shared_key` extension is removed instead of left with a stale binder.
+The transcript hashes the bytes actually sent. The identity rule, the cookie
+echo, the builder unit shapes and the malformed-input guards are asserted in
+`tests/clienthello-hrr-identity.test.ts`
+(loopback forced-HRR server) together with the existing HRR coverage in
+`tests/hello-retry-request.test.ts` and `tests/resumed-handshake.test.ts`.
+
 The same §5 rule governs the reverse direction: a compatibility-mode server
 sends its own dummy `change_cipher_spec` immediately after its first handshake
 message (bing.com sends `HelloRetryRequest + ChangeCipherSpec` in one flight,

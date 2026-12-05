@@ -29,6 +29,7 @@ export {
 export {
     buildClientHello,
     cipherSuiteToWire,
+    deriveClientHelloAfterHelloRetryRequest,
     GREASE_VALUES,
     generateGreaseValue,
     isGreaseValue,
