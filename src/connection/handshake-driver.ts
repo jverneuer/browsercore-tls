@@ -92,6 +92,7 @@ import {
 } from "./handshake-messages.js";
 import {
     concat,
+    dropCompatibilityChangeCipherSpec,
     readHeaderBytes,
     readRawRecord,
     writeEncryptedRecord,
@@ -376,11 +377,13 @@ interface PlaintextHandshakeMessage {
 
 /**
  * The typed error for a record that is not a handshake message where the
- * ServerHello belongs. A 2-byte ALERT fragment is decoded so the server's
- * rejection reason is actionable (RFC 8446 §6): the error carries it both
- * rendered and as structured {@link ReceivedAlert} data, so a consumer can
- * branch on e.g. `no_application_protocol` without parsing messages. Any other
- * content type (or a short fragment) is the generic framing fault.
+ * ServerHello belongs. A compatibility ChangeCipherSpec never reaches this
+ * helper — {@link readPlaintextHandshakeMessage} drops (or rejects) it first.
+ * A 2-byte ALERT fragment is decoded so the server's rejection reason is
+ * actionable (RFC 8446 §6): the error carries it both rendered and as
+ * structured {@link ReceivedAlert} data, so a consumer can branch on e.g.
+ * `no_application_protocol` without parsing messages. Any other content type
+ * (or a short fragment) is the generic framing fault.
  */
 function nonHandshakeRecordError(type: ContentType, fragment: Uint8Array): TlsHandshakeError {
     if (type !== ContentType.ALERT) {
@@ -423,6 +426,12 @@ function nonHandshakeRecordError(type: ContentType, fragment: Uint8Array): TlsHa
  * remaining complete siblings and any trailing partial message are returned
  * too, so the caller hands them to their next consumer instead of losing them
  * with the consumed record.
+ *
+ * A server's middlebox-compatibility ChangeCipherSpec (RFC 8446 §5 third
+ * paragraph / Appendix D.4 — bing.com sends `HelloRetryRequest + CCS` in one
+ * flight) is dropped here before the handshake-record check, and the read loop
+ * continues: the record is never fed to the reassembler and consumes no state.
+ * A malformed CCS aborts with `unexpected_message` (10).
  */
 async function readPlaintextHandshakeMessage(
     ctx: HandshakeContext,
@@ -436,6 +445,10 @@ async function readPlaintextHandshakeMessage(
         // eslint-disable-next-line no-await-in-loop
         const record = await readRawRecord(buffer, ctx.transport, header, ctx.onDebug);
         buffer = record.readBuffer;
+        if (dropCompatibilityChangeCipherSpec(record.type, record.fragment, ctx.currentPhase)) {
+            ctx.onDebug?.("phase: server_hello — dropping the server's compatibility ChangeCipherSpec (RFC 8446 §5 / D.4)");
+            continue;
+        }
         if (record.type !== ContentType.HANDSHAKE) {
             throw nonHandshakeRecordError(record.type, record.fragment);
         }

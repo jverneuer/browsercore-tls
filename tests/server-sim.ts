@@ -96,6 +96,28 @@ export interface ServerOptions {
      */
     sendCcs?: boolean;
     /**
+     * Body bytes of the compatibility CCS {@link sendCcs} inserts (default
+     * `[0x01]`, RFC 8446 §5). A malformed body (`[0x02]`, `[0x01, 0x00]`, …)
+     * exercises the client's `unexpected_message` abort in the protected
+     * phase.
+     */
+    sendCcsBody?: readonly number[];
+    /**
+     * Raw record bytes appended to the HelloRetryRequest flight, immediately
+     * after the HRR record — the bing.com shape of `HelloRetryRequest +
+     * ChangeCipherSpec` in ONE flight (RFC 8446 §5 / Appendix D.4). Pass a CCS
+     * record to exercise the plaintext drop; pass a malformed CCS to exercise
+     * the `unexpected_message` abort before any key material is derived.
+     */
+    extraRecordsAfterHelloRetryRequest?: readonly Uint8Array[];
+    /**
+     * Raw record bytes inserted immediately BEFORE the ServerHello record (in
+     * the post-HRR flight when {@link helloRetryRequest} is set, otherwise in
+     * the single flight) — a CCS that arrives alone ahead of the handshake
+     * message it precedes.
+     */
+    recordsBeforeServerHello?: readonly Uint8Array[];
+    /**
      * X25519 backend for the server-side shared secret. When set, the server
      * uses this independent backend rather than the shared `crypto` provider
      * the client drives — breaking the circular masking where both sides call
@@ -801,7 +823,8 @@ export class TlsServerSim {
                 serializeRecordHeader(ContentType.HANDSHAKE, this.hrrMsg.length),
                 this.hrrMsg,
             );
-            this.responses = [hrrRecord];
+            // The bing.com shape: HRR + CCS in one flight (RFC 8446 §5/D.4).
+            this.responses = [hrrRecord, ...(this.opts.extraRecordsAfterHelloRetryRequest ?? [])];
             return;
         }
 
@@ -887,12 +910,13 @@ export class TlsServerSim {
                 encrypted = [this.encryptHandshakeRecord(concatBytes(ee, fin), serverHsTraffic, 0)];
             }
             const ccsRecord = concatBytes(
-                serializeRecordHeader(ContentType.CHANGE_CIPHER_SPEC, 1),
-                new Uint8Array([0x01]),
+                serializeRecordHeader(ContentType.CHANGE_CIPHER_SPEC, this.opts.sendCcsBody?.length ?? 1),
+                new Uint8Array(this.opts.sendCcsBody ?? [0x01]),
             );
+            const beforeHello = this.opts.recordsBeforeServerHello ?? [];
             this.responses = this.opts.sendCcs
-                ? [shRecord, ccsRecord, ...encrypted]
-                : [shRecord, ...encrypted];
+                ? [...beforeHello, shRecord, ccsRecord, ...encrypted]
+                : [...beforeHello, shRecord, ...encrypted];
             // ALPS on a RESUMED flight is legal: BoringSSL carries
             // has_application_settings across the resume
             // (ssl/tls13_client.cc SSL_SESSION_DUP_AUTH_ONLY) and the client
@@ -993,15 +1017,17 @@ export class TlsServerSim {
         // RFC 8446 §5 middlebox-compatibility CCS record: content type 0x14,
         // version 0x0303, length 1, payload 0x01. The client MUST silently
         // ignore it. Real TLS 1.3 servers insert this between ServerHello and
-        // the encrypted flight.
+        // the encrypted flight (a malformed body is a test hook for the
+        // unexpected_message abort).
         const ccsRecord = concatBytes(
-            serializeRecordHeader(ContentType.CHANGE_CIPHER_SPEC, 1),
-            new Uint8Array([0x01]),
+            serializeRecordHeader(ContentType.CHANGE_CIPHER_SPEC, this.opts.sendCcsBody?.length ?? 1),
+            new Uint8Array(this.opts.sendCcsBody ?? [0x01]),
         );
+        const beforeHello = this.opts.recordsBeforeServerHello ?? [];
 
         this.responses = this.opts.sendCcs
-            ? [shRecord, ccsRecord, ...encrypted]
-            : [shRecord, ...encrypted];
+            ? [...beforeHello, shRecord, ccsRecord, ...encrypted]
+            : [...beforeHello, shRecord, ...encrypted];
 
         // When ALPS is negotiated, remember the client-flight verification
         // state: the client's application_settings + Finished arrive AFTER the
