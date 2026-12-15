@@ -253,10 +253,16 @@ function decodeReader(body: Uint8Array): ReturnType<typeof bodyReader> {
  * - a bare {@link TlsHandshakeError} → handshake_failure: a NON-EMPTY
  *   renegotiation_info payload on the initial handshake
  *   (SSL_R_RENEGOTIATION_MISMATCH, ext_ri_parse_serverhello:756-774).
+ *
+ * `onVersionSelected` fires once the version seam has accepted a supported
+ * version, before any TLS 1.2 policy gate can throw — the caller records it to
+ * pick the plaintext alert record version (see the version-selection note
+ * below).
  */
 export function parseTls12ServerHello(
     body: Uint8Array,
     offered: Tls12ServerHelloOffered,
+    onVersionSelected?: () => void,
 ): Tls12ServerHello {
     const reader = decodeReader(body);
 
@@ -309,18 +315,28 @@ export function parseTls12ServerHello(
     // ssl/handshake_client.cc:596-600). This client speaks exactly TLS 1.2 and
     // TLS 1.3: anything else — 0x0302/0x0301/0x0300 (below the TLS 1.2 floor)
     // or a value no wire version at all — is protocol_version.
+    if (negotiatedVersionWire !== TLS13_VERSION_WIRE && negotiatedVersionWire !== TLS12_VERSION_WIRE) {
+        throw new Tls12ProtocolVersionError(
+            negotiatedVersionWire,
+            `ServerHello negotiated version 0x${negotiatedVersionWire.toString(16).padStart(4, "0")} — this client supports only TLS 1.2 and TLS 1.3 (BoringSSL SSL_R_UNSUPPORTED_PROTOCOL)`,
+        );
+    }
+    // BoringSSL assigns `ssl->s3->version` here (ssl/handshake_client.cc:608),
+    // after `ssl_supports_version` and BEFORE the TLS 1.2 policy gates below
+    // (downgrade sentinel, cipher suite, session-id echo, compression,
+    // extensions). The plaintext alert record version reads that assignment —
+    // `tls_record_version` (ssl/tls_record.cc:78-88) returns TLS 1.0 (0x0301)
+    // while it is unset — so a rejection at the version seam itself (truncated
+    // ServerHello, malformed or unsupported version) writes 0x0301, while a
+    // rejection after it (an unoffered TLS 1.2 cipher suite, a TLS 1.3
+    // ServerHello policy violation) writes 0x0303. Signal the assignment.
+    onVersionSelected?.();
     if (negotiatedVersionWire === TLS13_VERSION_WIRE) {
         // BoringSSL's seam: do_read_server_hello branches to state_tls13
         // BEFORE the TLS 1.2 policy gates (ssl/handshake_client.cc:648-657);
         // the TLS 1.3 machine re-parses with its own rules
         // (ssl/tls13_client.cc:379). Hand the raw body over the same way.
         return { kind: "tls13-candidate", body };
-    }
-    if (negotiatedVersionWire !== TLS12_VERSION_WIRE) {
-        throw new Tls12ProtocolVersionError(
-            negotiatedVersionWire,
-            `ServerHello negotiated version 0x${negotiatedVersionWire.toString(16).padStart(4, "0")} — this client supports only TLS 1.2 and TLS 1.3 (BoringSSL SSL_R_UNSUPPORTED_PROTOCOL)`,
-        );
     }
 
     // ---- TLS 1.2 policy gates, in do_read_server_hello's order. ----

@@ -157,6 +157,16 @@ export interface HandshakeContext {
      * {@link TlsHandshakeContext} (which does not carry it) stays assignable.
      */
     clientHelloSent?: boolean | undefined;
+    /**
+     * True once the ServerHello's version seam has selected a supported
+     * version (TLS 1.2 or TLS 1.3). BoringSSL assigns `ssl->s3->version` at
+     * that point (ssl/handshake_client.cc:608), BEFORE the TLS 1.2 policy
+     * gates, and the plaintext alert record version reads it
+     * (`tls_record_version`, ssl/tls_record.cc:78-88): while it is unset
+     * outgoing records use TLS 1.0 (0x0301). Optional so the contracts
+     * {@link TlsHandshakeContext} (which does not carry it) stays assignable.
+     */
+    versionNegotiated?: boolean | undefined;
     /** Set when the server negotiates ALPN in EncryptedExtensions. */
     alpnProtocol?: string | undefined;
     /**
@@ -584,6 +594,13 @@ export async function runClientHandshake(
         alpnProtocols: profile.alpnProtocols ?? [],
         clientHelloSessionId: tls12ClientHelloSessionId(clientHello),
         sessionOffered: false,
+    }, () => {
+        // BoringSSL assigns ssl->s3->version the moment the seam accepts a
+        // supported version (ssl/handshake_client.cc:608), before the TLS 1.2
+        // policy gates — record it there so a later policy rejection (an
+        // unoffered TLS 1.2 cipher suite) still writes its plaintext alert
+        // with the negotiated record version.
+        ctx.versionNegotiated = true;
     });
     if (negotiated.kind === "tls12") {
         ctx.onDebug?.(`phase: server_hello — server negotiated TLS 1.2 (${negotiated.cipherSuite}), driving the TLS 1.2 handshake`);

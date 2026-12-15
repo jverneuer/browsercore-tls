@@ -783,9 +783,18 @@ real Chrome 158.0.8127.91 does: a truncated ServerHello draws just
 `15 03 01 00 02 02 32` (fatal decode_error) and an unoffered version just
 `15 03 01 00 02 02 46` (fatal protocol_version), while only a rejection after
 the seam draws `14 03 03 00 01 01` first (an unoffered cipher suite: `14 03 03
-00 01 01` then `15 03 03 00 02 02 2f`). The record is written exactly ONCE — a
-normal ServerHello transitions to `state_read_server_hello` (:245-248) and
-the real ServerHello after an HRR is read by `do_read_server_hello` (:431),
+00 01 01` then `15 03 03 00 02 02 2f`). The plaintext alert's
+`legacy_record_version` follows the same seam (tls#139): BoringSSL's
+`tls_record_version` (ssl/tls_record.cc:78-88) returns TLS 1.0 (`0x0301`)
+while `ssl->s3->version` is unset — the assignment happens at
+`ssl/handshake_client.cc:608`, after `ssl_supports_version` and BEFORE the TLS
+1.2 policy gates — and freezes TLS 1.3 at TLS 1.2 (`0x0303`). A TLS 1.2
+ServerHello therefore selects its version at the seam too: a rejection after
+that (an unoffered TLS 1.2 cipher suite, the CBC provider check) sends
+`15 03 03 …`, and only a rejection at the seam itself (truncated ServerHello,
+unoffered/unsupported version) sends `15 03 01 …`. The record is written exactly
+ONCE — a normal ServerHello transitions to `state_read_server_hello` (:245-248)
+and the real ServerHello after an HRR is read by `do_read_server_hello` (:431),
 which does not queue
 again — as the real-headless-Chrome captures confirm: after a HelloRetryRequest
 Chrome sends `14 03 03 00 01 01` then the second ClientHello, with no second

@@ -3,17 +3,22 @@
  *
  * Before record protection is active on the client's write side — TLS 1.3
  * before the client handshake traffic keys are derived, TLS 1.2 before the
- * client ChangeCipherSpec is sent — `TlsConnectionImpl.sendAlert` now writes a
- * FATAL alert as ONE plaintext record `15 03 03 00 02 02 <description>`
- * (RFC 8446 §5.2 fixes legacy_record_version at 0x0303), matching Chrome 158
- * and BoringSSL (the write cipher state is installed only at
+ * client ChangeCipherSpec is sent — `TlsConnectionImpl.sendAlert` writes a
+ * FATAL alert as ONE plaintext record `15 03 <version> 00 02 02 <description>`.
+ * `<version>` is 0x0301 until the ServerHello's version seam has selected a
+ * version and 0x0303 after (tls#139): BoringSSL's `tls_record_version`
+ * (ssl/tls_record.cc:78-88) returns TLS 1.0 while `ssl->s3->version` is unset
+ * and freezes TLS 1.3 at TLS 1.2, and Chrome 158 sends `15 03 01 …` for a
+ * truncated ServerHello or an unoffered version but `15 03 03 …` for a
+ * rejection after the seam. The write cipher state is still the null cipher at
+ * every ServerHello rejection (the seal key is installed only at
  * `tls13_set_traffic_key(..., evp_aead_seal, ...)`, ssl/tls13_client.cc:644,
  * AFTER every ServerHello rejection path).
  *
  * Every test drives the real `connectTls` entry point over a scripted
  * in-memory transport that records every write, so the asserted bytes are what
  * would go on the wire. After protection is active the alert is sealed and no
- * plaintext `15 03 03 00 02` record may appear.
+ * plaintext `15 03 0X 00 02` record may appear.
  */
 
 import { describe, expect, it, vi } from "vitest";
@@ -53,8 +58,18 @@ const PROFILE: ClientHelloConfig = {
 
 const SERVER_RANDOM = new Uint8Array(32).fill(0x5a);
 
-/** The plaintext fatal alert record this change must produce. */
+/**
+ * The plaintext fatal alert record AFTER the ServerHello's version seam has
+ * selected a version (TLS 1.2's own version, TLS 1.3's frozen TLS 1.2 value).
+ */
 const PLAINTEXT_ALERT_PREFIX = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02];
+
+/**
+ * The plaintext fatal alert record BEFORE the version seam selected a version
+ * (BoringSSL `tls_record_version`, ssl/tls_record.cc:78-88; Chrome 158's
+ * `15 03 01 …` for a truncated ServerHello or an unoffered version).
+ */
+const SEAM_ALERT_PREFIX = [0x15, 0x03, 0x01, 0x00, 0x02, 0x02];
 
 /** Build a handshake message (4-byte header + body). */
 function handshakeMessage(type: number, body: readonly number[]): Uint8Array {
@@ -126,12 +141,17 @@ function writeAt(transport: FakeTransport, index: number): Uint8Array {
     return write;
 }
 
-/** Every write that is a plaintext alert record (`15 03 03 00 02 …`). */
+/** Every write that is a plaintext fatal alert record (`15 03 0X 00 02 02 …`, either record version). */
 function plaintextAlertWrites(transport: FakeTransport): Uint8Array[] {
     return transport.written.filter(
         (write) =>
             write.length >= PLAINTEXT_ALERT_PREFIX.length &&
-            PLAINTEXT_ALERT_PREFIX.every((byte, i) => write[i] === byte),
+            write[0] === 0x15 &&
+            write[1] === 0x03 &&
+            (write[2] === 0x03 || write[2] === 0x01) &&
+            write[3] === 0x00 &&
+            write[4] === 0x02 &&
+            write[5] === 0x02,
     );
 }
 
@@ -228,19 +248,24 @@ describe("early handshake fatal alerts (tls#130)", () => {
         expect(error).toBeInstanceOf(Tls12IllegalParameterError);
         expect((error as Tls12IllegalParameterError).message).toContain("0x00ff");
         // The ClientHello plus exactly one more record: the plaintext alert.
+        // The ServerHello's legacy_version 0x0303 selected TLS 1.2 at the seam
+        // BEFORE the cipher gate, so the alert carries the negotiated record
+        // version 0x0303 (Chrome 158 captured the same bytes).
         expect(transport.written).toHaveLength(2);
         expect(Array.from(writeAt(transport, 1))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x2f]);
     });
 
-    it("2. TLS 1.2 ServerHello version outside the client's set → 15 03 03 00 02 02 46", async () => {
+    it("2. TLS 1.2 ServerHello version outside the client's set → 15 03 01 00 02 02 46", async () => {
         const transport = new ServerHelloTransport(() => [
             record(ContentType.HANDSHAKE, tls12ServerHelloMessage(SERVER_RANDOM, { legacyVersion: [0x03, 0x05] })),
         ]);
         const error = await connectWith(transport);
         expect(error).toBeInstanceOf(Tls12ProtocolVersionError);
         expect((error as Tls12ProtocolVersionError).versionWire).toBe(0x0305);
+        // Rejected AT the version seam: no version was selected, so the alert
+        // carries 0x0301 (Chrome 158's `15 03 01 00 02 02 46`).
         expect(transport.written).toHaveLength(2);
-        expect(Array.from(writeAt(transport, 1))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x46]);
+        expect(Array.from(writeAt(transport, 1))).toEqual([...SEAM_ALERT_PREFIX, 0x46]);
     });
 
     it("3. CBC provider check → 15 03 03 00 02 02 28 and the original error propagates", async () => {
@@ -261,6 +286,8 @@ describe("early handshake fatal alerts (tls#130)", () => {
         expect((error as TlsHandshakeError).message).toContain(
             "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA needs the crypto provider's aesCbcEncrypt, aesCbcDecrypt and hmacSha1",
         );
+        // The version seam accepted TLS 1.2 before the provider check ran, so
+        // the alert carries the negotiated record version 0x0303.
         expect(transport.written).toHaveLength(2);
         expect(Array.from(writeAt(transport, 1))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x28]);
     });
