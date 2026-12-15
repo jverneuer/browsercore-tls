@@ -109,6 +109,23 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const ALERT_WRITE_TIMEOUT_MS = 1_000;
 
 /**
+ * Record version of a plaintext alert sent BEFORE the ServerHello's version
+ * seam selected a version. BoringSSL's `tls_record_version` returns TLS 1.0
+ * (0x0301) while `ssl->s3->version` is unset (ssl/tls_record.cc:78-88);
+ * Chrome 158 writes `15 03 01 00 02 02 …` for a truncated ServerHello or an
+ * unoffered/unsupported version.
+ */
+const UNNEGOTIATED_ALERT_RECORD_VERSION = 0x0301;
+
+/**
+ * Record version of a plaintext alert sent AFTER the version seam selected a
+ * version: TLS 1.2's own version, and the value TLS 1.3 freezes the record
+ * layer at (ssl/tls_record.cc:85-88). Chrome 158 writes `15 03 03 …` for a
+ * rejection after the seam (unoffered cipher suite, PSK violation).
+ */
+const NEGOTIATED_ALERT_RECORD_VERSION = 0x0303;
+
+/**
  * Establish a TLS 1.3 connection over the given transport.
  *
  * Performs the full TLS 1.3 handshake, derives traffic secrets, and returns a
@@ -309,6 +326,14 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * is written.
      */
     public clientHelloSent = false;
+    /**
+     * True once the ServerHello's version seam has selected a supported
+     * version. Set by the handshake driver at the seam (BoringSSL assigns
+     * `ssl->s3->version` there, ssl/handshake_client.cc:608, before the TLS 1.2
+     * policy gates). {@link sendAlert} reads it to pick the plaintext alert
+     * record version: undetermined → TLS 1.0 (0x0301), determined → 0x0303.
+     */
+    public versionNegotiated = false;
     /** Optional debug trace callback, set from TlsOptions.onDebug. */
     public onDebug: ((msg: string) => void) | undefined;
 
@@ -928,18 +953,22 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
      * Before record protection is active on the write side (TLS 1.3 before the
      * client handshake traffic keys are derived; TLS 1.2 before the client
      * ChangeCipherSpec is sent), a FATAL alert is written as ONE plaintext
-     * record `15 03 03 00 02 02 <description>` — RFC 8446 §5.2 fixes
-     * legacy_record_version at 0x0303, and BoringSSL's write cipher state is
-     * still the null cipher at every ServerHello rejection (the seal key is
-     * installed only at `tls13_set_traffic_key(..., evp_aead_seal, ...)`,
-     * ssl/tls13_client.cc:644, after the ServerHello checks), so
-     * `tls_seal_record`/`do_seal_record` emit the record in clear
-     * (ssl/tls_record.cc:411, :266). This happens only once
-     * {@link clientHelloSent} is true — a failure before the ClientHello (the
-     * profile check, key-share generation, a ClientHello write error) has no
-     * peer to tell, so nothing is written. WARNING alerts are NEVER written in
-     * clear: a plaintext `close_notify` would be a wire-visible divergence, so
-     * they stay dropped until protection is active.
+     * record `15 03 <version> 00 02 02 <description>`, where `<version>` is
+     * 0x0301 until the ServerHello's version seam has selected a version and
+     * 0x0303 after. BoringSSL's `tls_record_version` (ssl/tls_record.cc:78-88)
+     * returns TLS 1.0 while `ssl->s3->version` is unset and freezes TLS 1.3 at
+     * TLS 1.2; Chrome 158 writes `15 03 01 …` for a truncated ServerHello or an
+     * unoffered version but `15 03 03 …` for a rejection after the seam. The
+     * write cipher state is still the null cipher at every ServerHello
+     * rejection (the seal key is installed only at
+     * `tls13_set_traffic_key(..., evp_aead_seal, ...)`, ssl/tls13_client.cc:644,
+     * after the ServerHello checks), so `tls_seal_record`/`do_seal_record`
+     * emit the record in clear (ssl/tls_record.cc:411, :266). This happens only
+     * once {@link clientHelloSent} is true — a failure before the ClientHello
+     * (the profile check, key-share generation, a ClientHello write error) has
+     * no peer to tell, so nothing is written. WARNING alerts are NEVER written
+     * in clear: a plaintext `close_notify` would be a wire-visible divergence,
+     * so they stay dropped until protection is active.
      *
      * After protection is active, behaviour is unchanged: TLS 1.2 alerts are
      * protected records under the client write keys (RFC 5246 §6.2.1), TLS 1.3
@@ -958,9 +987,11 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
                     await writeTls12ProtectedRecord(this.transport, session, ContentType.ALERT, alertBody);
                 } else {
                     // Before it, BoringSSL has no write keys and alerts go out
-                    // as plaintext records.
+                    // as plaintext records. A session exists only once the
+                    // version seam accepted TLS 1.2, so the negotiated record
+                    // version (0x0303) applies.
                     await withTimeout(ALERT_WRITE_TIMEOUT_MS, async () => {
-                        await writeRecord(this.transport, ContentType.ALERT, alertBody, 0x0303);
+                        await writeRecord(this.transport, ContentType.ALERT, alertBody, NEGOTIATED_ALERT_RECORD_VERSION);
                     }, this.clock);
                 }
                 return;
@@ -1001,8 +1032,18 @@ export class TlsConnectionImpl implements TlsConnection, HandshakeContext {
             // transport is closed; a warning is dropped (never a plaintext
             // warning record). Only once the ClientHello reached the peer.
             if (level === "fatal" && this.clientHelloSent) {
+                // The version seam may not have run at all (a truncated
+                // ServerHello, an unoffered version) or may have selected a
+                // version whose later policy gate rejected the message (an
+                // unoffered cipher suite, a TLS 1.3 ServerHello violation).
+                // `versionNegotiated` distinguishes the two: BoringSSL's
+                // tls_record_version is TLS 1.0 (0x0301) until the seam
+                // assigns ssl->s3->version, then TLS 1.2 (0x0303).
+                const recordVersion = this.versionNegotiated
+                    ? NEGOTIATED_ALERT_RECORD_VERSION
+                    : UNNEGOTIATED_ALERT_RECORD_VERSION;
                 await withTimeout(ALERT_WRITE_TIMEOUT_MS, async () => {
-                    await writeRecord(this.transport, ContentType.ALERT, alertBody, 0x0303);
+                    await writeRecord(this.transport, ContentType.ALERT, alertBody, recordVersion);
                 }, this.clock);
             }
         } catch {

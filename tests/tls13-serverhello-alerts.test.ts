@@ -13,6 +13,10 @@
  * transport and assert the alert byte; the parser tests assert the typed class,
  * its `reason` and its `alert` for every gate, including the ones the version
  * seam intercepts before `parseServerHello`.
+ *
+ * The plaintext record version follows the version seam (tls#139): a rejection
+ * after the seam (unoffered cipher suite) carries 0x0303, a rejection at the
+ * seam (unoffered version, truncated ServerHello) carries 0x0301.
  */
 
 import { describe, expect, it } from "vitest";
@@ -51,7 +55,17 @@ const OFFERED: ServerHelloValidation = {
 };
 
 const SERVER_RANDOM = new Uint8Array(32).fill(0x5a);
+/**
+ * The plaintext fatal alert record AFTER the version seam has selected TLS 1.3
+ * (TLS 1.3 freezes the record version at TLS 1.2; Chrome 158's `15 03 03 …`).
+ */
 const PLAINTEXT_ALERT_PREFIX = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02];
+/**
+ * The plaintext fatal alert record BEFORE the version seam selected a version
+ * (BoringSSL `tls_record_version`, ssl/tls_record.cc:78-88; Chrome 158's
+ * `15 03 01 …` for a truncated ServerHello or an unoffered version).
+ */
+const SEAM_ALERT_PREFIX = [0x15, 0x03, 0x01, 0x00, 0x02, 0x02];
 
 function handshakeMessage(type: number, body: readonly number[]): Uint8Array {
     const message = new Uint8Array(4 + body.length);
@@ -215,6 +229,8 @@ describe("TLS 1.3 ServerHello alert bytes on the wire (tls#134)", () => {
         expect((error as Tls13ServerHelloError).reason).toBe("cipher-suite-not-offered");
         expect((error as Tls13ServerHelloError).alert).toBe(AlertDescription.ILLEGAL_PARAMETER);
         expect((error as Tls13ServerHelloError).phase).toBe("server_hello");
+        // Rejected AFTER the version seam selected TLS 1.3, so the alert keeps
+        // the negotiated record version 0x0303 (Chrome 158's `15 03 03 …`).
         expect(Array.from(writeAt(transport, 2))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x2f]);
     });
 
@@ -236,7 +252,9 @@ describe("TLS 1.3 ServerHello alert bytes on the wire (tls#134)", () => {
         const error = await connectWith(transport);
         expect(error).toBeInstanceOf(TlsHandshakeError);
         expect((error as TlsHandshakeError).phase).toBe("server_hello");
-        expect(Array.from(lastWrite(transport))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x46]);
+        // Rejected AT the version seam: no version was selected, so the alert
+        // carries 0x0301 (Chrome 158's `15 03 01 00 02 02 46`).
+        expect(Array.from(lastWrite(transport))).toEqual([...SEAM_ALERT_PREFIX, 0x46]);
     });
 
     it("truncated ServerHello → plaintext fatal decode_error (… 02 32)", async () => {
@@ -249,7 +267,9 @@ describe("TLS 1.3 ServerHello alert bytes on the wire (tls#134)", () => {
         const error = await connectWith(transport);
         expect(error).toBeInstanceOf(TlsHandshakeError);
         expect((error as TlsHandshakeError).phase).toBe("server_hello");
-        expect(Array.from(lastWrite(transport))).toEqual([...PLAINTEXT_ALERT_PREFIX, 0x32]);
+        // The grammar read fails before the version is selected, so the alert
+        // carries 0x0301 (Chrome 158's `15 03 01 00 02 02 32`).
+        expect(Array.from(lastWrite(transport))).toEqual([...SEAM_ALERT_PREFIX, 0x32]);
     });
 });
 
